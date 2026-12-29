@@ -1,0 +1,158 @@
+/// SQL on Delta tables with decimals: a file has a column in just the precision and scale of the schema, or the query that reads it
+/// is refused. What Spark writes is in the repository's fixtures.
+namespace engine
+
+/// A table in `d` with the files `names`, whose column `p` is `x` of type `typ` in SQL, with and without a column mapping.
+priv fn decimal_table(d: str, typ: str, names: Vec<str>, mapped: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let field: str = if mapped { map_field("x", typ, "p", 1) } else { map_field("p", typ, "p", 1) }
+    let out: Vec<str> = [if mapped { TWO_FIVE.clone() } else { "{'protocol':{'minReaderVersion':1,'minWriterVersion':2}}" }, mapped_meta([field], "", if mapped { "name" } else { "none" })]
+    for name in names { out.push(mapped_add(d, name)?) }
+    commit_in(d, 0, out)?
+}
+
+/// The answers to queries that need the column other than that it isn't `typ` in the file, which `what` describes, and those that
+/// other queries shouldn't have. Both kinds of tables are asked.
+priv fn misread(d: str, typ: str, name: str, what: str) -> Vec<str> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error, objstore.StoreError, std.sys.IoError } {
+    let out: Vec<str> = []
+    let right: str = " is of another type than ${typ.replace("decimal", "DECIMAL")} in "
+    for mapped in [false, true] {
+        decimal_table(d, typ, [name.clone()], mapped)?
+        let x: str = if mapped { "x" } else { "p" }
+        for off in [0u64, std.u64.MAX] {
+            for q in ["select $x from read_delta('$d')", "select sum($x) from read_delta('$d')", "select max($x) from read_delta('$d')", "select count($x) from read_delta('$d')", "select count(*) from read_delta('$d') where $x > 1000", "select count(*) from read_delta('$d') where $x is null"] {
+                let why: str = column_refusal(d, q, off)?
+                if !why.starts_with("$x$right") { out.push("$what as $typ, mapped $mapped, off $off: $q: $why") }
+            }
+            let count: Vec<str> = told_in(d, "select count(*) from read_delta('$d')", off)?
+            if count != ["1"] { out.push("$what as $typ, mapped $mapped, off $off: a count of $count") }
+        }
+    }
+    out
+}
+
+test "a Delta decimal isn't read from a file with another precision, scale or type" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = files_dir()
+        let cases: Vec<(str, Vec<str>)> = [
+            ("decimal(15,2)", ["5::decimal(15,3)", "5::decimal(15,1)", "5::decimal(14,2)", "5::decimal(18,2)", "5::decimal(9,2)", "5::decimal(20,2)", "5::bigint", "5::integer", "true", "5::double", "'5'", "uuid()"]),
+            ("decimal(38,0)", ["5::bigint", "5::ubigint", "5::decimal(37,0)", "uuid()"]),
+            ("decimal(9,0)", ["5::integer"]),
+        ]
+        let wrong: Vec<str> = []
+        for (typ, values) in cases {
+            for v in values {
+                mapped_file(d, "a", "select $v as p")?
+                wrong.append_cloned(misread(d, typ, "a", v)?)
+            }
+        }
+        assert std.text.join(wrong, "\n") == ""
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
+/// `bytes` with `to` in place of each `from`, which has as many bytes and is there.
+priv fn patched(bytes: [u8], from: Vec<u8>, to: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = bytes.to_vec()
+    let at: u64 = 0
+    let count: u64 = 0
+    while at + from.len() <= out.len() {
+        if out[at..at + from.len()] == from[0..from.len()] {
+            for i in 0..to.len() { out[at + i] = to[i] }
+            count += 1
+            at += from.len()
+        } else { at += 1 }
+    }
+    assert count > 0
+    out
+}
+
+test "a Delta decimal isn't read from a file that says something invalid about its digits" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = files_dir()
+        mapped_file(d, "whole", "select 5::decimal(9,2) as p")?
+        let whole: Vec<u8> = std.sys.Fs.read("$d/whole.parquet")?
+        // The scale and the precision of a schema element in Thrift, as zigzag numbers: 2 and 9.
+        let said: Vec<u8> = [0x15, 4, 0x15, 18]
+        let wrong: Vec<str> = []
+        for (typ, digits, what) in [
+            ("decimal(15,2)", [0x15u8, 4, 0x15, 30], "15 digits in 32 bits"), ("decimal(9,0)", [0x15u8, 3, 0x15, 18], "a scale of -2"),
+            ("decimal(9,2)", [0x15u8, 22, 0x15, 18], "a scale of 11"), ("decimal(1,0)", [0x15u8, 0, 0x15, 0], "no digits"), ("decimal(38,2)", [0x15u8, 4, 0x15, 78], "39 digits"),
+        ] {
+            std.sys.Fs.write("$d/a.parquet", patched(whole, said, digits[0..4].to_vec()))?
+            wrong.append_cloned(misread(d, typ, "a", what)?)
+        }
+        assert std.text.join(wrong, "\n") == ""
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
+test "each version of a Delta table has its own decimal type, and files of another one are refused" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = files_dir()
+        mapped_file(d, "a", "select (-1.25)::decimal(10,2) as p")?
+        mapped_file(d, "b", "select 1234567890123.45::decimal(15,2) as p union all select null")?
+        decimal_table(d, "decimal(10,2)", ["a"], false)?
+        // Without a rewrite this would be type widening, which such a table can't have.
+        commit_in(d, 1, [mapped_meta([map_field("p", "decimal(15,2)", "p", 1)], "", "none"), mapped_add(d, "b")?])?
+        commit_in(d, 2, [delta_remove("a.parquet")])?
+        for off in [0u64, std.u64.MAX] {
+            assert told_in(d, "select p, p * p, p + 0.001 from read_delta('$d', version => 0)", off)? == ["-1.25|1.5625|-1.249"]
+            assert column_refusal(d, "select sum(p) from read_delta('$d', version => 1)", off)?.contains("p is of another type than DECIMAL(15,2) in ")
+            assert told_in(d, "select p from read_delta('$d') order by p nulls last", off)? == ["1234567890123.45", "NULL"]
+            assert told_in(d, "select count(*), count(p), sum(p), min(p), max(p * 10) from read_delta('$d')", off)? == ["2|1|1234567890123.45|1234567890123.45|12345678901234.50"]
+        }
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
+test "a Delta decimal that a file has as a group, a list or twice is refused, and one that it lacks is null" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = files_dir()
+        mapped_file(d, "good", "select 1::bigint as id, (-5.25)::decimal(9,2) as price")?
+        mapped_file(d, "absent", "select 2::bigint as id")?
+        mapped_file(d, "group", "select 3::bigint as id, {'v': 5::decimal(9,2)} as price")?
+        mapped_file(d, "same", "select 3::bigint as id, {'price': 5::decimal(9,2)} as price")?
+        mapped_file(d, "list", "select 3::bigint as id, [5::decimal(9,2)] as price")?
+        mapped_file(d, "case", "select 3::bigint as id, {'v': 5::decimal(9,2)} as Price")?
+        mapped_file(d, "twice", "select 3::bigint as id, 5::decimal(9,2) as price, 6::decimal(9,2) as prize")?
+        std.sys.Fs.write("$d/twice.parquet", patched(std.sys.Fs.read("$d/twice.parquet")?, [112u8, 114, 105, 122, 101], [112u8, 114, 105, 99, 101]))?
+        let wrong: Vec<str> = []
+        for mapped in [false, true] {
+            let start: Vec<str> = [if mapped { TWO_FIVE.clone() } else { "{'protocol':{'minReaderVersion':1,'minWriterVersion':2}}" }, mapped_meta([map_field("id", "long", "id", 1), map_field("price", "decimal(9,2)", "price", 2)], "", if mapped { "name" } else { "none" })]
+            // What is really absent, alone and beside a file that has it.
+            let lacking: Vec<(Vec<str>, Vec<str>, Vec<str>)> = [(["absent"], ["2|NULL"], ["1|0|NULL"]), (["good", "absent"], ["1|-5.25", "2|NULL"], ["2|1|-5.25"])]
+            for (names, rows, counts) in lacking {
+                let lines: Vec<str> = start.clone()
+                for name in names { lines.push(mapped_add(d, name)?) }
+                commit_in(d, 0, lines)?
+                for off in [0u64, std.u64.MAX] {
+                    let asked: Vec<(str, Vec<str>)> = [("select id, price from read_delta('$d') order by id", rows.clone()), ("select count(*), count(price), min(price) from read_delta('$d')", counts.clone()), ("select id from read_delta('$d') where price is null", ["2"])]
+                    for (q, want) in asked {
+                        let got: str = column_refusal(d, q, off)?
+                        if got != "nothing: ${std.text.join(want, ";")}" { wrong.push("absent, mapped $mapped, off $off: $q: $got") }
+                    }
+                }
+            }
+            for (bad, how) in [("group", "a group"), ("same", "a group"), ("list", "a group"), ("case", "a group"), ("twice", "there more than once")] {
+                // A mapped name is found in no other case.
+                if mapped && bad == "case" { continue }
+                for beside in [false, true] {
+                    let lines: Vec<str> = start.clone()
+                    if beside { lines.push(mapped_add(d, "good")?); lines.push(mapped_add(d, "absent")?) }
+                    lines.push(mapped_add(d, bad)?)
+                    commit_in(d, 0, lines)?
+                    for off in [0u64, std.u64.MAX] {
+                        for q in ["select price from read_delta('$d')", "select count(price) from read_delta('$d')", "select min(price) from read_delta('$d')", "select id from read_delta('$d') where price is null", "select count(*) from read_delta('$d') where price is null", "select count(*) from read_delta('$d') where price is not null"] {
+                            let why: str = column_refusal(d, q, off)?
+                            if !why.starts_with("price is $how in ") { wrong.push("$bad, beside others $beside, mapped $mapped, off $off: $q: $why") }
+                        }
+                        let ids: str = column_refusal(d, "select max(id) from read_delta('$d')", off)?
+                        if ids != "nothing: 3" { wrong.push("$bad, mapped $mapped: other columns: $ids") }
+                    }
+                }
+            }
+        }
+        assert std.text.join(wrong, "\n") == ""
+        std.sys.Fs.remove_tree(d)?
+    }
+}

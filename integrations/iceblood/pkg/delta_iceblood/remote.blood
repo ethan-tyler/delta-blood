@@ -1,0 +1,160 @@
+/// Cold reads of Delta tables in S3 and R2 whose publisher promises immutable keys: `immutable => true`.
+///
+/// The promise is about one root, such as `s3://bucket/tables/orders`. Data is there before the commit that names it, and no key
+/// is written twice, renamed, or removed while a version that needs it may be read. A rebuilt table gets a new root. Nothing here
+/// can find out that a data file was overwritten, as Delta's log has only its path and size.
+///
+/// One listing of the log decides the version. Each selected entry is then probed for its size and strong ETag, before any is read.
+namespace delta_iceblood
+
+/// What is read of a log is held in memory, so it has limits, which are checked before a body is asked for.
+priv const MOST_COMMIT_BYTES: u64 = 67_108_864
+priv const MOST_COMMITS_BYTES: u64 = 268_435_456
+priv const MOST_CHECKPOINT_BYTES: u64 = 536_870_912
+/// Room for the commits that are asked for side by side. One that is larger is asked for alone.
+priv const READ_AHEAD_BYTES: u64 = 33_554_432
+
+/// What a call asks for.
+@derive(Copy)
+priv struct Asked {
+    priv version: Option<i64>,
+    priv immutable: bool,
+    priv trust_log_stats: bool,
+}
+
+/// The options of `call`. Only a remote table has `immutable`.
+priv fn asked_of(call: scan.SourceCall, remote: bool) -> Asked fails { scan.ScanError } {
+    let version: Option<i64> = .None
+    let immutable: Option<bool> = .None
+    let trust_log_stats: Option<bool> = .None
+    for (key, value) in call.options {
+        if remote && key == "immutable" && immutable is .None {
+            immutable = .Some(match std.text.ascii_lower_str(value) { "true" => true, "false" => false, _ => fail unsupported(call.url, "invalid or duplicate Delta option $key") })
+            continue
+        }
+        if key == "trust_log_stats" && trust_log_stats is .None {
+            trust_log_stats = .Some(match value { "true" => true, "false" => false, _ => fail unsupported(call.url, "Delta option $key has to be a boolean") })
+            continue
+        }
+        if key != "version" || version is .Some(_) { fail unsupported(call.url, "invalid or duplicate Delta option $key") }
+        let v: i64 = std.text.parse_i64(value) catch { _ => fail scan.no_version(call.url, "version $value") }
+        if v < 0 { fail scan.no_version(call.url, "version $value") }
+        version = .Some(v)
+    }
+    Asked { version: version, immutable: immutable ?? false, trust_log_stats: trust_log_stats ?? false }
+}
+
+/// The root that `call` names and the version it wants, or why it can't be read. Asks nobody.
+priv fn remote_call(call: scan.SourceCall) -> (str, Asked) fails { scan.ScanError } {
+    if root_fault(call.url) is .Some(why) {
+        // What doesn't belong in a root may be a secret.
+        let scheme: u64 = call.url.find("://") ?? 0
+        fail unsupported("${call.url[0..scheme]}://...", "this root of a remote Delta table: $why")
+    }
+    let asked: Asked = asked_of(call, true)?
+    if !asked.immutable { fail unsupported(call.url, "a remote Delta table without immutable => true for its own root, which promises that no key below it is ever overwritten or reused") }
+    (if call.url.ends_with("/") { call.url[0..call.url.len() - 1].clone() } else { call.url.clone() }, asked)
+}
+
+/// Why `url` can't be the root of a table. A root is plain text that means one prefix of keys whoever reads it: nothing in it is an
+/// escape, a selector or a mark of objstore's own.
+priv fn root_fault(url: str) -> Option<str> {
+    if !url.starts_with("s3://") && !url.starts_with("r2://") { return .Some("it has to be s3://bucket/prefix or r2://bucket/prefix") }
+    let rest: view str = url[5..url.len()]
+    for c in std.bytes.of_str(rest) {
+        if c < ' ' || c == 127 { return .Some("it has a control character") }
+        if c is '?' | '#' | '%' | '\\' | ':' | '@' { return .Some("it can't have any of ? # % \\ : @") }
+    }
+    let slash: u64 = rest.find("/") ?? rest.len()
+    if !is_bucket(rest[0..slash]) { return .Some("its bucket isn't a name of 3 to 63 lowercase letters, digits, dots and hyphens") }
+    let end: u64 = if rest.ends_with("/") { rest.len() - 1 } else { rest.len() }
+    if slash + 1 >= end { return .Some("it needs a prefix below the bucket") }
+    let parts: Vec<str> = rest[slash + 1..end].clone().split("/")
+    for part in parts {
+        if part.len() == 0 || part == "." || part == ".." { return .Some("its prefix has an empty, . or .. part") }
+    }
+    .None
+}
+
+priv fn is_bucket(name: str) -> bool {
+    if name.len() < 3 || name.len() > 63 || name.contains("..") { return false }
+    for i in 0..name.len() {
+        let c: u8 = name.byte(i)
+        let inner: bool = i > 0 && i + 1 < name.len()
+        if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || (inner && (c == '-' || c == '.'))) { return false }
+    }
+    true
+}
+
+/// The objects right in the log, from one listing that is read to its end or fails. Their sizes and tags aren't known yet.
+priv fn list_log(log: str, pool: objstore.Pool) -> Vec<objstore.Found> needs { std.sys.Fs, objstore.Host } fails { scan.ScanError } {
+    let names: Vec<str> = list_names(log, pool)?
+    [objstore.Found { url: "$log/$name", size: 0, changed: .None } for name in names]
+}
+
+/// Notes the size and the strong ETag of each entry that `segment` selects, and fails if one has none or is too large. A request for
+/// the last byte tells both.
+priv fn probe_log(mut found: Vec<objstore.Found>, segment: delta.Segment, pool: objstore.Pool) needs { std.sys.Fs, objstore.Host } fails { scan.ScanError } {
+    let commits: Vec<delta.LogEntry> = segment.commits()
+    let chosen: Vec<u64> = [entry.index for entry in commits]
+    if segment.checkpoint() is .Some(base) { chosen.push(base.index) }
+    let ends: Vec<Result<objstore.End, objstore.StoreError>> = pool.ends([found[i].url.clone() for i in chosen], 1) catch { e => fail .Store { error: e.clone() } }
+    if ends.len() != chosen.len() { fail corrupt(found[chosen[0]].url, "incomplete Delta log probes") }
+    let total: u64 = 0
+    for k in 0..chosen.len() {
+        let at: str = found[chosen[k]].url.clone()
+        let (size, tag): (u64, str) = match ends[k] { .Ok(end) => (end.size, end.tag.clone()), .Err(e) => fail .Store { error: e.clone() } }
+        if size == 0 { fail corrupt(at, "the log entry is empty") }
+        if tag.len() == 0 { fail unsupported(at, "a remote Delta log entry with no strong ETag") }
+        let (most, what): (u64, str) = if k < commits.len() { (MOST_COMMIT_BYTES, "a commit") } else { (MOST_CHECKPOINT_BYTES, "a checkpoint") }
+        if size > most { fail unsupported(at, "$size bytes, over the limit of $most for $what of a remote Delta table") }
+        if k < commits.len() {
+            total += size
+            if total > MOST_COMMITS_BYTES { fail unsupported(at, "a remote Delta version over the limit of $MOST_COMMITS_BYTES for all commits after its checkpoint") }
+        }
+        found[chosen[k]].size = size
+        found[chosen[k]].tag = move tag
+    }
+}
+
+/// The bytes of the probed `commits`, in their order. Each is read as its last `size` bytes, whose answer has to have the
+/// size and the strong ETag of the probe. Unlike a read of a pinned URL, this refuses an answer without a tag.
+priv fn read_commits(commits: Vec<objstore.Found>, pool: objstore.Pool) -> Vec<Vec<u8>> needs { std.sys.Fs, objstore.Host } fails { scan.ScanError } {
+    let out: Vec<Vec<u8>> = []
+    while out.len() < commits.len() {
+        let from: u64 = out.len()
+        // Each request gets room for the largest of them.
+        let (to, largest): (u64, u64) = (from + 1, commits[from].size)
+        while to < commits.len() {
+            let next: u64 = std.num.max(largest, commits[to].size)
+            if next * (to + 1 - from) > READ_AHEAD_BYTES { break }
+            largest = next
+            to += 1
+        }
+        let got: Vec<Result<objstore.End, objstore.StoreError>> = pool.ends([commits[i].url.clone() for i in from..to], largest) catch { e => fail .Store { error: e.clone() } }
+        if got.len() != to - from { fail corrupt(commits[from].url, "incomplete Delta commit reads") }
+        let i: u64 = from
+        for r in move got {
+            let want: view objstore.Found = commits[i]
+            let end: objstore.End = match move r { .Ok(e) => move e, .Err(e) => fail .Store { error: move e } }
+            if end.size != want.size || end.tag != want.tag || end.bytes.len() != want.size { fail corrupt(want.url, "the log entry changed after it was found, or its store sent no strong ETag with it") }
+            let objstore.End { bytes, .. } = move end
+            out.push(move bytes)
+            i += 1
+        }
+    }
+    out
+}
+
+/// Whether the remote place `at` is a table. It is never a directory of tables: the promise is about one root.
+priv fn browse_remote(at: scan.SourceCall, schemas: Vec<Vec<str>>, pool: objstore.Pool) -> Vec<scan.Contents> needs { std.sys.Fs, objstore.Host } fails { scan.ScanError } {
+    let (root, _): (str, Asked) = remote_call(at)?
+    let there: bool = list_names("$root/_delta_log", pool, true)?.len() > 0
+    [scan.Contents { alone: there && s.len() == 0 } for s in schemas]
+}
+
+/// Where tables with `paths` are in the remote place `at`. Below its root they don't have its promise, so that opening one says so.
+priv fn locate_remote(at: scan.SourceCall, paths: Vec<Vec<str>>) -> Vec<Option<scan.SourceCall>> {
+    let bare = scan.SourceCall { url: at.url.clone(), options: [o.clone() for o in at.options if o.0 != "immutable"] }
+    [if p.len() == 0 { .Some(at.clone()) } else { scan.locate_in_folder(bare, [p.clone()])[0].clone() } for p in paths]
+}

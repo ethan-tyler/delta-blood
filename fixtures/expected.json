@@ -1,0 +1,356 @@
+{
+  "cases": [
+    {
+      "table": "orders",
+      "requested": 0,
+      "version": 0,
+      "schema_order": [
+        "order_id",
+        "state",
+        "amount"
+      ],
+      "projection": [
+        "order_id",
+        "state",
+        "amount"
+      ],
+      "rows": [
+        [
+          1,
+          "IN",
+          100
+        ],
+        [
+          2,
+          "OH",
+          200
+        ]
+      ],
+      "active_files": [
+        "state=IN/part-00000-81af3d02-3330-47a2-a8f1-e88f0efd1960-c000.snappy.parquet",
+        "state=OH/part-00000-3b5b910d-6a11-4a34-b73f-e5f4aa3bffad-c000.snappy.parquet"
+      ],
+      "count": 2,
+      "sum_amount": 300,
+      "sum_amount_IN": 100
+    },
+    {
+      "table": "orders",
+      "requested": 1,
+      "version": 1,
+      "schema_order": [
+        "order_id",
+        "amount",
+        "state",
+        "coupon"
+      ],
+      "projection": [
+        "order_id",
+        "state",
+        "amount",
+        "coupon"
+      ],
+      "rows": [
+        [
+          1,
+          "IN",
+          100,
+          null
+        ],
+        [
+          2,
+          "OH",
+          200,
+          null
+        ],
+        [
+          3,
+          "IN",
+          50,
+          "SAVE"
+        ]
+      ],
+      "active_files": [
+        "state=IN/part-00000-077d2293-bb6b-4492-8ba0-a0ec6e4da3f8-c000.snappy.parquet",
+        "state=IN/part-00000-81af3d02-3330-47a2-a8f1-e88f0efd1960-c000.snappy.parquet",
+        "state=OH/part-00000-3b5b910d-6a11-4a34-b73f-e5f4aa3bffad-c000.snappy.parquet"
+      ],
+      "count": 3,
+      "sum_amount": 350,
+      "sum_amount_IN": 150
+    },
+    {
+      "table": "orders",
+      "requested": 2,
+      "version": 2,
+      "schema_order": [
+        "order_id",
+        "amount",
+        "state",
+        "coupon"
+      ],
+      "projection": [
+        "order_id",
+        "state",
+        "amount",
+        "coupon"
+      ],
+      "rows": [
+        [
+          1,
+          "IN",
+          100,
+          null
+        ],
+        [
+          2,
+          "OH",
+          180,
+          "FIX"
+        ],
+        [
+          3,
+          "IN",
+          50,
+          "SAVE"
+        ]
+      ],
+      "active_files": [
+        "state=IN/part-00000-077d2293-bb6b-4492-8ba0-a0ec6e4da3f8-c000.snappy.parquet",
+        "state=IN/part-00000-81af3d02-3330-47a2-a8f1-e88f0efd1960-c000.snappy.parquet",
+        "state=OH/part-00000-5f1dd5b1-73dd-43be-a6ff-1c0e1b0ebbee-c000.snappy.parquet"
+      ],
+      "count": 3,
+      "sum_amount": 330,
+      "sum_amount_IN": 150
+    },
+    {
+      "table": "orders",
+      "requested": "latest",
+      "version": 2,
+      "schema_order": [
+        "order_id",
+        "amount",
+        "state",
+        "coupon"
+      ],
+      "projection": [
+        "order_id",
+        "state",
+        "amount",
+        "coupon"
+      ],
+      "rows": [
+        [
+          1,
+          "IN",
+          100,
+          null
+        ],
+        [
+          2,
+          "OH",
+          180,
+          "FIX"
+        ],
+        [
+          3,
+          "IN",
+          50,
+          "SAVE"
+        ]
+      ],
+      "active_files": [
+        "state=IN/part-00000-077d2293-bb6b-4492-8ba0-a0ec6e4da3f8-c000.snappy.parquet",
+        "state=IN/part-00000-81af3d02-3330-47a2-a8f1-e88f0efd1960-c000.snappy.parquet",
+        "state=OH/part-00000-5f1dd5b1-73dd-43be-a6ff-1c0e1b0ebbee-c000.snappy.parquet"
+      ],
+      "count": 3,
+      "sum_amount": 330,
+      "sum_amount_IN": 150
+    },
+    {
+      "table": "orders_checkpoint",
+      "requested": 1,
+      "version": 1,
+      "schema_order": [
+        "order_id",
+        "amount",
+        "state",
+        "coupon"
+      ],
+      "projection": [
+        "order_id",
+        "state",
+        "amount",
+        "coupon"
+      ],
+      "rows": [
+        [
+          1,
+          "IN",
+          100,
+          null
+        ],
+        [
+          2,
+          "OH",
+          200,
+          null
+        ],
+        [
+          3,
+          "IN",
+          50,
+          "SAVE"
+        ]
+      ],
+      "active_files": [
+        "state=IN/part-00000-077d2293-bb6b-4492-8ba0-a0ec6e4da3f8-c000.snappy.parquet",
+        "state=IN/part-00000-81af3d02-3330-47a2-a8f1-e88f0efd1960-c000.snappy.parquet",
+        "state=OH/part-00000-3b5b910d-6a11-4a34-b73f-e5f4aa3bffad-c000.snappy.parquet"
+      ],
+      "count": 3,
+      "sum_amount": 350,
+      "sum_amount_IN": 150
+    },
+    {
+      "table": "orders_checkpoint",
+      "requested": 2,
+      "version": 2,
+      "schema_order": [
+        "order_id",
+        "amount",
+        "state",
+        "coupon"
+      ],
+      "projection": [
+        "order_id",
+        "state",
+        "amount",
+        "coupon"
+      ],
+      "rows": [
+        [
+          1,
+          "IN",
+          100,
+          null
+        ],
+        [
+          2,
+          "OH",
+          180,
+          "FIX"
+        ],
+        [
+          3,
+          "IN",
+          50,
+          "SAVE"
+        ]
+      ],
+      "active_files": [
+        "state=IN/part-00000-077d2293-bb6b-4492-8ba0-a0ec6e4da3f8-c000.snappy.parquet",
+        "state=IN/part-00000-81af3d02-3330-47a2-a8f1-e88f0efd1960-c000.snappy.parquet",
+        "state=OH/part-00000-5f1dd5b1-73dd-43be-a6ff-1c0e1b0ebbee-c000.snappy.parquet"
+      ],
+      "count": 3,
+      "sum_amount": 330,
+      "sum_amount_IN": 150
+    },
+    {
+      "table": "orders_checkpoint",
+      "requested": "latest",
+      "version": 2,
+      "schema_order": [
+        "order_id",
+        "amount",
+        "state",
+        "coupon"
+      ],
+      "projection": [
+        "order_id",
+        "state",
+        "amount",
+        "coupon"
+      ],
+      "rows": [
+        [
+          1,
+          "IN",
+          100,
+          null
+        ],
+        [
+          2,
+          "OH",
+          180,
+          "FIX"
+        ],
+        [
+          3,
+          "IN",
+          50,
+          "SAVE"
+        ]
+      ],
+      "active_files": [
+        "state=IN/part-00000-077d2293-bb6b-4492-8ba0-a0ec6e4da3f8-c000.snappy.parquet",
+        "state=IN/part-00000-81af3d02-3330-47a2-a8f1-e88f0efd1960-c000.snappy.parquet",
+        "state=OH/part-00000-5f1dd5b1-73dd-43be-a6ff-1c0e1b0ebbee-c000.snappy.parquet"
+      ],
+      "count": 3,
+      "sum_amount": 330,
+      "sum_amount_IN": 150
+    }
+  ],
+  "city_cases": [
+    {
+      "table": "city",
+      "version": 0,
+      "ids": [
+        1,
+        2
+      ],
+      "active_files": [
+        "city=Zürich/a.parquet"
+      ]
+    },
+    {
+      "table": "city",
+      "version": 1,
+      "ids": [
+        2
+      ],
+      "active_files": [
+        "city=Z%C3%BCrich/part-00000-3b9c49a7-557c-4d18-a76f-63a2940316fa-c000.snappy.parquet"
+      ]
+    },
+    {
+      "table": "city_checkpoint",
+      "version": 0,
+      "ids": [
+        1,
+        2
+      ],
+      "active_files": [
+        "city=Zürich/a.parquet"
+      ]
+    },
+    {
+      "table": "city_checkpoint",
+      "version": 1,
+      "ids": [
+        2
+      ],
+      "active_files": [
+        "city=Z%C3%BCrich/part-00000-3b9c49a7-557c-4d18-a76f-63a2940316fa-c000.snappy.parquet"
+      ]
+    }
+  ],
+  "raw_data_glob": {
+    "count": 4,
+    "sum_amount": 530
+  }
+}

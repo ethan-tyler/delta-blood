@@ -1,0 +1,154 @@
+/// A reference reader for small, immutable Delta Lake histories: local ones, and those that [[remote_call]] accepts.
+namespace delta_iceblood
+
+priv fn corrupt(url: str, what: str) -> scan.ScanError {
+    .Table { url: objstore.shown_url(url), error: .Corrupt { what: what.clone() } }
+}
+
+priv fn unsupported(url: str, what: str) -> scan.ScanError {
+    .Table { url: objstore.shown_url(url), error: .Unsupported { what: what.clone() } }
+}
+
+/// `e` as the engine reports it, about the table or the log entry at `url`.
+priv fn translated(url: str, e: delta.Error) -> scan.ScanError {
+    match e {
+        .Corrupt { what } => corrupt(url, what),
+        .Unsupported { what } => unsupported(url, what),
+        .NoTable => scan.no_table(url),
+        .NoVersion { version } => scan.no_version(url, "version $version"),
+    }
+}
+
+/// The name of the log entry at `url`, without its directory.
+priv fn entry_name(url: str) -> str { url[(url.rfind("/") catch { std.NotFound => return url.clone() }) + 1..url.len()].clone() }
+
+/// Once open, the list cannot observe a different commit.
+pub struct Delta {
+    priv root: str,
+    priv snapshot: delta.Snapshot,
+    priv counts_fit: bool,
+    priv trust_log_stats: bool,
+}
+
+pub fn locate(at: scan.SourceCall, paths: Vec<Vec<str>>) -> Vec<Option<scan.SourceCall>> {
+    if objstore.is_local(at.url) { scan.locate_in_folder(at, paths) } else { locate_remote(at, paths) }
+}
+
+pub fn browse(at: scan.SourceCall, schemas: Vec<Vec<str>>, pool: objstore.Pool) -> Vec<scan.Contents>
+    needs { std.sys.Fs, objstore.Host } fails { scan.ScanError } {
+    if !objstore.is_local(at.url) { return browse_remote(at, schemas, pool)? }
+    scan.browse_folders(at, schemas, "_delta_log", pool)?
+}
+
+/// Intentionally reconstruct each time. This prototype assumes that the same
+/// table ID and version at one URL always describe the same immutable content.
+pub fn open(move calls: Vec<(scan.SourceCall, Option<scan.OpenTable<Delta>>)>, pool: objstore.Pool) -> Vec<scan.OpenTable<Delta>>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { scan.ScanError } {
+    let out: Vec<scan.OpenTable<Delta>> = []
+    for (call, _) in move calls {
+        let remote: bool = !objstore.is_local(call.url)
+        let (root, asked): (str, Asked) = if remote { remote_call(call)? } else {
+            let asked: Asked = asked_of(call, false)?
+            (if call.url.ends_with("/") { call.url[0..call.url.len() - 1].clone() } else { call.url.clone() }, asked)
+        }
+        let log: str = "$root/_delta_log"
+        if !remote && !(std.sys.Fs.exists(objstore.local_path(log)) catch { _ => fail .Store { error: .Local { path: log.clone() } } }) { fail scan.no_table(call.url) }
+        let found: Vec<objstore.Found> = if remote { list_log(log, pool)? } else { pool.list_files(log) catch { e => fail .Store { error: e.clone() } } }
+        let names: Vec<str> = [entry_name(f.url) for f in found]
+        let segment: delta.Segment = delta.plan_log(names, asked.version) catch { e => fail translated(root, e) }
+        if remote { probe_log(mut found, segment, pool)? }
+        let checkpoint: Option<(delta.LogEntry, Vec<Result<delta.CheckpointRow, delta.Error>>)> = match segment.checkpoint() {
+            .Some(base) => .Some((base, read_checkpoint(root, found[base.index], pool)?)),
+            .None => .None,
+        }
+        let commits: Vec<delta.LogEntry> = segment.commits()
+        let replay: delta.Replay = delta.start_replay(move segment, checkpoint) catch { e => fail translated(root, e) }
+        if commits.len() > 0 {
+            let urls: Vec<str> = [found[entry.index].url.clone() for entry in commits]
+            let docs: Vec<Vec<u8>> = if remote { read_commits([found[entry.index].clone() for entry in commits], pool)? } else { pool.read_all(urls) catch { e => fail .Store { error: e.clone() } } }
+            if docs.len() != commits.len() { fail corrupt(root, "incomplete Delta commit reads") }
+            for i in 0..commits.len() {
+                replay = delta.Replay.apply(move replay, commits[i], docs[i]) catch { e => fail translated(urls[i], e) }
+            }
+        }
+        let snapshot: delta.Snapshot = delta.Replay.finish(move replay) catch { e => fail translated(root, e) }
+        out.push(scan_snapshot(root, move snapshot, asked.trust_log_stats))
+    }
+    out
+}
+
+/// Keep every file so a second scan with a different predicate can still use it.
+pub fn Delta.list(d: Delta, t: tabular.Table, want: scan.Demand, _pool: objstore.Pool) -> Vec<tabular.Entry> {
+    let columns: Vec<u64> = [i for i in 0..t.fields.len() if want.filters.len() > 0 && want.columns.contains(t.fields[i].id)]
+    let out: Vec<tabular.Entry> = []
+    for f in d.snapshot.files() {
+        // file_identity decoded the path. The object client encodes it once.
+        let url: str = "${d.root}/${f.path}"
+        let part: Vec<tabular.Datum> = [scan_value(value) for value in f.partition]
+        let e: tabular.Entry = scan.source_file(url, f.size, if d.counts_fit { f.num_records } else { .None }, part)
+        if d.trust_log_stats && want.allows(t, e) {
+            e.pruning_bounds = [(t.fields[i].id, lo, hi) for (i, lo, hi) in d.snapshot.pruning_bounds(f, columns)]
+        }
+        e.unwanted = !want.allows(t, e)
+        out.push(move e)
+    }
+    out
+}
+
+
+priv fn scan_type(typ: delta.FieldType) -> tabular.Type {
+    match typ {
+        .Int => .Int, .Long => .Long, .Text => .Text, .Bool => .Bool, .Date => .Date,
+        .Decimal { precision, scale } => .Decimal { precision: precision, scale: scale },
+    }
+}
+
+priv fn scan_value(v: delta.PartitionValue) -> tabular.Datum {
+    match v {
+        .Null => .Null,
+        .Int(n) => .Int(n.to_i64()),
+        .Long(n) | .Date(n) => .Int(n),
+        .Bool(b) => .Int(if b { 1 } else { 0 }),
+        .Text(s) => .Text(std.bytes.of_str(s)),
+    }
+}
+
+priv fn scan_snapshot(root: str, move snapshot: delta.Snapshot, trust_log_stats: bool) -> scan.OpenTable<Delta> {
+    let logical: Vec<delta.Field> = snapshot.fields()
+    let fields: Vec<tabular.Field> = []
+    for i in 0..logical.len() {
+        let f: view delta.Field = logical[i]
+        fields.push(tabular.Field {
+            name: f.name.clone(), id: tabular.PLAIN_ID - i.to_i32(), typ: scan_type(f.typ),
+            initial: .Null, required: !f.nullable,
+        })
+    }
+    let ids: Vec<i32> = [fields[i].id for i in snapshot.partition_fields()]
+    let t: tabular.Table = scan.source_table(root, fields, [], ids)
+    // A Delta table without type widening has one type for a column in all of its files.
+    t.strict_decimals = true
+    let bytes: u64 = 0
+    // Mapped columns are found by their physical names alone, never by those that SQL has for them.
+    for i in 0..logical.len() {
+        if logical[i].mapping is .Some(m) {
+            t.exact.push((fields[i].id, m.physical_name.clone()))
+            bytes += 32 + m.physical_name.len()
+        }
+    }
+    let active: Vec<delta.File> = snapshot.files()
+    let remaining: u64 = std.i64.MAX.to_u64()
+    let counts_fit: bool = if trust_log_stats {
+        for f in active {
+            let n: u64 = f.num_records ?? 0
+            if n > remaining { break false }
+            remaining -= n
+        } else { true }
+    } else { false }
+    for f in active {
+        bytes += 384 + root.len() + 1 + f.path.len() + 48 * f.partition.len()
+        for d in f.partition { if d is .Text(s) { bytes += s.len() } }
+    }
+    bytes += snapshot.pruning_bytes()
+    let version: str = "${snapshot.table_id()}:${snapshot.version()}"
+    scan.OpenTable { table: move t, state: Delta { root: root.clone(), snapshot: move snapshot, counts_fit: counts_fit, trust_log_stats: trust_log_stats }, version: move version, bytes: bytes }
+}

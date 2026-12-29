@@ -1,0 +1,47 @@
+/// The identity of a data file, which every add and remove goes through, from commits and checkpoints alike.
+namespace delta
+
+/// The path of a data file from the table's root, decoded. The log has it as a URI, in which writers encode different
+/// characters: `city=Zürich` and `city=Z%C3%BCrich` are one directory. Each escape is decoded exactly once, so
+/// `%2520` is a name with `%20` in it. No part of the result has a slash, so different files have different identities.
+///
+/// It is compared byte by byte, without regard to Unicode normalization or to case. It is no URL: don't decode it again.
+///
+/// What isn't an ordinary path below the root fails, in a remove as in an add. Skipping such a remove would keep its file.
+priv fn file_identity(path: str) -> str fails { Error } {
+    let out: str = ""
+    for piece in path.split("/") {
+        let part: str = decode_once(piece)?
+        // A bare `?` or `#` would end the path of the URI. A colon could be a scheme or a drive.
+        if part.len() == 0 || part == "." || part == ".." || piece.contains("?") || piece.contains("#") ||
+           part.contains("/") || part.contains("\\") || part.contains(":") || part.contains("\0") {
+            fail .Unsupported { what: "the file path $path, which isn't a plain relative one" }
+        }
+        if out.len() > 0 { out.push("/") }
+        out.push(part)
+    }
+    out
+}
+
+priv fn decode_once(piece: str) -> str fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(piece.len())
+    let i: u64 = 0
+    while i < piece.len() {
+        let c: u8 = piece.byte(i)
+        i += 1
+        if c == '%' {
+            if i + 2 > piece.len() { fail .Corrupt { what: "a broken escape in the file path part $piece" } }
+            let .Some(high) = hex_digit(piece.byte(i)) else { fail .Corrupt { what: "a broken escape in the file path part $piece" } }
+            let .Some(low) = hex_digit(piece.byte(i + 1)) else { fail .Corrupt { what: "a broken escape in the file path part $piece" } }
+            c = high * 16 + low
+            i += 2
+        }
+        out.push_byte(c)
+    }
+    out.to_str() catch { _ => fail .Corrupt { what: "the file path part $piece, which isn't UTF-8" } }
+}
+
+priv fn hex_digit(c: u8) -> Option<u8> {
+    let d: u8 = std.text.ascii_lower(c)
+    if d >= '0' && d <= '9' { .Some(d - '0') } else if d >= 'a' && d <= 'f' { .Some(d - 'a' + 10) } else { .None }
+}

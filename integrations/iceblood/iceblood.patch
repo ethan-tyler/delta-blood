@@ -1,0 +1,930 @@
+diff --git a/package.lock b/package.lock
+index 9c9b1a1..8ad8a83 100644
+--- a/package.lock
++++ b/package.lock
+@@ -10,5 +10,14 @@ Lock {
+       path: "pkg/verify"
+       test_only: true
+     }
++    LockedDep {
++      name: "xml"
++      url: "https://github.com/anomalyco/blood.git"
++      version: "0.1.0"
++      ref: "refs/tags/v0.0.19"
++      commit: "2d107f137191b2c89b36998034017627a48fbf34"
++      hash: "blake3:b86796b6f9c655dae5ee65b8ef511ff425570598eddcc361360a1bfda1f9eab5"
++      path: "pkg/xml"
++    }
+   ]
+ }
+diff --git a/pkg/engine/package.blood b/pkg/engine/package.blood
+index 25c3c95..eeb7297 100644
+--- a/pkg/engine/package.blood
++++ b/pkg/engine/package.blood
+@@ -14,6 +14,7 @@ Package {
+         Dep { name: "catalog", source: .Path { path: "../catalog" } }
+         Dep { name: "objstore", source: .Path { path: "../objstore" } }
+         Dep { name: "exec", source: .Path { path: "../exec" } }
++        Dep { name: "delta_iceblood", source: .Path { path: "../delta_iceblood" } }
+         Dep { name: "listing", source: .Path { path: "../listing" } }
+         Dep { name: "json", source: .Path { path: "../json" } }
+         Dep { name: "csv", source: .Path { path: "../csv" } }
+diff --git a/pkg/engine/amend.blood b/pkg/engine/amend.blood
+index af4331a..0df9c32 100644
+--- a/pkg/engine/amend.blood
++++ b/pkg/engine/amend.blood
+@@ -170,7 +170,7 @@ priv fn prepare_amend(j: Job, s: sql.Statement, name: Vec<str>, o: ledger.Open,
+     tables.push(TableInfo { path: [TARGET], table: move t, placed: true })
+     let pivots: Vec<(u64, Vec<str>)> = find_pivots(others, tables, j.text, j.known, lake, pool, j.limits.scan)?
+     let b: Statement = optimize(bind_amending(q, tables, j.known, m, std.sys.Clock.wall().ns / 1000, chance(), pivots) catch { e => fail located(j.text, e) })
+-    lake.list_sources(b, tables, pool) catch { e => fail located(j.text, e) }
++    lake.list_sources(b, tables, pool, j.limits.scan.takes(.Skip)) catch { e => fail located(j.text, e) }
+     (Prepared { statement: move b, tables: move tables }, move m)
+ }
+
+diff --git a/pkg/engine/change.blood b/pkg/engine/change.blood
+index 6b94cf1..e3a682d 100644
+--- a/pkg/engine/change.blood
++++ b/pkg/engine/change.blood
+@@ -366,7 +366,7 @@ priv fn prepare_fill(j: Job, name: Vec<str>, move f: Filling, query: Vec<sql.Que
+     let s: Statement = bind_into(q, tables, j.known, f, Returned { items: j.returning.clone(), table: called(name, "") }, std.sys.Clock.wall().ns / 1000, chance(), pivots) catch { e => fail located(j.text, e) }
+     // Files hold the bytes of texts, and rows go into partitions by them.
+     let p = Prepared { statement: Statement { by_number: .Some([]), ..optimize(s) }, tables: move tables }
+-    lake.list_sources(p.statement, p.tables, pool) catch { e => fail located(j.text, e) }
++    lake.list_sources(p.statement, p.tables, pool, j.limits.scan.takes(.Skip)) catch { e => fail located(j.text, e) }
+     p
+ }
+
+diff --git a/pkg/engine/pivots.blood b/pkg/engine/pivots.blood
+index 03d894b..84602e0 100644
+--- a/pkg/engine/pivots.blood
++++ b/pkg/engine/pivots.blood
+@@ -70,7 +70,7 @@ priv fn find_pivots(names: Names, tables: Vec<TableInfo>, text: str, known: Vec<
+     for (at, q) in names.pivots {
+         let s: Statement = bind(q, tables, known, out) catch { e => fail located(text, e) }
+         let p = Prepared { statement: optimize(s, opt), tables: tables.clone() }
+-        lake.list_sources(p.statement, p.tables, pool) catch { e => fail located(text, e) }
++        lake.list_sources(p.statement, p.tables, pool, opt.takes(.Skip)) catch { e => fail located(text, e) }
+         let a: Answer = p.run(pool, opt)?
+         let found: Vec<str> = []
+         let seen: Map<str, bool> = Map.new()
+diff --git a/pkg/engine/session.blood b/pkg/engine/session.blood
+index 383417b..f5b8130 100644
+--- a/pkg/engine/session.blood
++++ b/pkg/engine/session.blood
+@@ -314,7 +314,7 @@ priv fn plan_query(q: sql.Query, text: str, known: Vec<exec.Ex>, mut lake: Lake,
+     let p = Prepared { statement: optimize(s, opt), tables: move tables }
+     pool.trace.end(better)
+     check_stopped(pool)?
+-    lake.list_sources(p.statement, p.tables, pool) catch { e => fail located(text, e) }
++    lake.list_sources(p.statement, p.tables, pool, opt.takes(.Skip)) catch { e => fail located(text, e) }
+     p
+ }
+
+@@ -516,7 +516,7 @@ priv fn Prepared.run_heeding(p: Prepared, pool: objstore.Pool, opt: scan.ScanOpt
+     defer pool.trace.end(run)
+     let from: Since = if measure || run > 0 { Since { ns: std.perf.now_ns(), net: pool.stats() } } else { Since {} }
+     let sizes: u64 = pool.trace.begin("read statistics")
+-    let stats: Vec<TableStats> = read_stats(p.statement, p.tables, pool, opt.takes(.Counts)) catch { e => fail located("", e) }
++    let stats: Vec<TableStats> = read_stats(p.statement, p.tables, pool, opt.takes(.Counts), opt.takes(.Skip)) catch { e => fail located("", e) }
+     pool.trace.end(sizes)
+     let applying: u64 = pool.trace.begin("apply statistics")
+     let counted: Option<Statement> = with_listed_counts(p.statement, stats) catch { e => fail located("", e) }
+diff --git a/pkg/engine/sources.blood b/pkg/engine/sources.blood
+index 9f7a1f5..8a6fb83 100644
+--- a/pkg/engine/sources.blood
++++ b/pkg/engine/sources.blood
+@@ -9,18 +9,21 @@ namespace engine
+
+ /// What a source keeps of an open table.
+ pub enum Source {
++    Delta(delta_iceblood.Delta)
+     Listing(listing.Listing)
+ }
+
+ /// The formats other than Iceberg.
+ @derive(Copy, Eq)
+ priv enum SourceKind {
++    Delta
+     Listing
+ }
+
+ /// The format that table function `name` reads.
+ priv fn source_called(name: str) -> Option<SourceKind> {
+     match name {
++        "read_delta" => .Some(.Delta),
+         "read_listing" => .Some(.Listing),
+         _ => .None,
+     }
+@@ -29,6 +32,7 @@ priv fn source_called(name: str) -> Option<SourceKind> {
+ /// Opens tables of one format side by side, in the order of `calls`. With each comes what the last opening gave.
+ priv fn open_kind(kind: SourceKind, move calls: Vec<(scan.SourceCall, Option<scan.OpenTable<Source>>)>, pool: objstore.Pool) -> Vec<scan.OpenTable<Source>> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { scan.ScanError } {
+     match kind {
++        .Delta => tables_in<delta_iceblood.Delta>(delta_iceblood.open(states_in<delta_iceblood.Delta>(move calls, |move s: Source| -> Option<delta_iceblood.Delta> { if move s is .Delta(l) { .Some(l) } else { .None } }), pool)?, |move l: delta_iceblood.Delta| -> Source { .Delta(l) }),
+         .Listing => tables_in<listing.Listing>(listing.open(states_in<listing.Listing>(move calls, |move s: Source| -> Option<listing.Listing> { if move s is .Listing(l) { .Some(l) } else { .None } }), pool)?, |move l: listing.Listing| -> Source { .Listing(l) }),
+     }
+ }
+@@ -36,6 +40,7 @@ priv fn open_kind(kind: SourceKind, move calls: Vec<(scan.SourceCall, Option<sca
+ /// The files of `t`: see [[scan.Demand]].
+ priv fn Source.list(s: Source, t: tabular.Table, want: scan.Demand, pool: objstore.Pool) -> Vec<tabular.Entry> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { scan.ScanError } {
+     match s {
++        .Delta(l) => l.list(t, want, pool),
+         .Listing(l) => l.list(t, want, pool)?,
+     }
+ }
+@@ -44,6 +49,7 @@ priv fn Source.list(s: Source, t: tabular.Table, want: scan.Demand, pool: objsto
+ /// [[scan.locate_in_folder]].
+ priv fn locate_in(kind: SourceKind, at: scan.SourceCall, paths: Vec<Vec<str>>) -> Vec<Option<scan.SourceCall>> {
+     match kind {
++        .Delta => delta_iceblood.locate(at, paths),
+         .Listing => listing.locate(at, paths),
+     }
+ }
+@@ -51,6 +57,7 @@ priv fn locate_in(kind: SourceKind, at: scan.SourceCall, paths: Vec<Vec<str>>) -
+ /// What the schemas with these paths have in them. See [[scan.browse_folders]].
+ priv fn browse_in(kind: SourceKind, at: scan.SourceCall, schemas: Vec<Vec<str>>, pool: objstore.Pool) -> Vec<scan.Contents> needs { std.sys.Fs, objstore.Host } fails { scan.ScanError } {
+     match kind {
++        .Delta => delta_iceblood.browse(at, schemas, pool)?,
+         .Listing => listing.browse(at, schemas, pool)?,
+     }
+ }
+@@ -71,9 +78,16 @@
+     if urls.len() != 1 { fail at_error(at, "$name takes the path of one table") }
+     let options: Vec<(str, str)> = []
+     for (key, e) in named {
+-        let x: exec.Ex = cast(option_value(mut b, e)?, .Text)?
+-        if x.op != .Const { fail at_error(at, "$key of $name has to be a constant") }
+-        options.push((std.text.lower(key), x.s.clone()))
++        let option: str = std.text.lower(key)
++        let value: exec.Ex = option_value(mut b, e)?
++        if kind == .Delta && option == "trust_log_stats" {
++            if value.op != .Const || value.typ != .Bool { fail at_error(at, "$option of $name has to be a constant boolean") }
++            options.push((move option, if value.v != 0 { "true" } else { "false" }))
++        } else {
++            let x: exec.Ex = cast(move value, .Text)?
++            if x.op != .Const { fail at_error(at, "$key of $name has to be a constant") }
++            options.push((move option, x.s.clone()))
++        }
+     }
+     SourceTable { kind: kind, path: call_path(at, view), call: scan.SourceCall { url: urls[0].clone(), options: move options } }
+ }
+@@ -233,9 +240,9 @@ priv fn KeptSources.drop(mut k: KeptSources, i: u64) {
+ }
+
+ /// What the scans of table `t`, which isn't an Iceberg table, need from its source, and the name under which its files are kept.
+-priv fn source_demand(t: TableInfo, r: SourceRef, w: Wants) -> (scan.Demand, iceberg.ListingKey) {
++priv fn source_demand(t: TableInfo, r: SourceRef, w: Wants, skip: bool) -> (scan.Demand, iceberg.ListingKey) {
+     // Row offsets take the row counts of every file.
+-    let scans: Vec<Vec<tabular.Pred>> = if w.specs.any(|s: scan.ScanSpec| -> bool { s.counts() }) { [] } else { scan.filters_of(t.table, w.specs) }
++    let scans: Vec<Vec<tabular.Pred>> = if (!skip && r.kind == .Delta) || w.specs.any(|s: scan.ScanSpec| -> bool { s.counts() }) { [] } else { scan.filters_of(t.table, w.specs) }
+     let ids: Vec<i32> = w.ids.clone()
+     for ps in scans { for p in ps { for id in p.fields() { if !ids.contains(id) { ids.push(id) } } } }
+     let key: iceberg.ListingKey = iceberg.ListingKey.numbered(t.table, r.number, ids, scans)
+@@ -244,7 +251,7 @@ priv fn source_demand(t: TableInfo, r: SourceRef, w: Wants) -> (scan.Demand, ice
+
+ /// Lists the files of the tables of `s` that aren't Iceberg tables, for [[source_stats]] to find in [[objstore.Pool.listings]]. Those that
+ /// an earlier statement listed for the same filters are there already.
+-fn Lake.list_sources(lake: Lake, s: Statement, tables: Vec<TableInfo>, pool: objstore.Pool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
++fn Lake.list_sources(lake: Lake, s: Statement, tables: Vec<TableInfo>, pool: objstore.Pool, skip: bool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
+     pool.listings.clear_due()
+     if !tables.any(|t: TableInfo| -> bool { t.source is .Some(_) }) { return }
+     let id: u64 = pool.trace.begin("list files")
+@@ -252,7 +259,7 @@ fn Lake.list_sources(lake: Lake, s: Statement, tables: Vec<TableInfo>, pool: obj
+     let wants: Vec<Wants> = wants_of(s, tables)
+     for i in 0..tables.len() {
+         let .Some(r) = tables[i].source else { continue }
+-        let (want, key) = source_demand(tables[i], r, wants[i])
++        let (want, key) = source_demand(tables[i], r, wants[i], skip)
+         if r.version.len() > 0 && pool.listings.reserve(key) { continue }
+         for x in lake.sources.all {
+             if x.number != r.number { continue }
+@@ -276,8 +283,8 @@ priv fn listed_again(t: tabular.Table, r: SourceRef, want: scan.Demand, pool: ob
+ }
+
+ /// The files of table `t`, which isn't an Iceberg table, for the scans of `w`, see [[file_stats]].
+-priv fn source_stats(t: TableInfo, r: SourceRef, w: Wants, told: Telling, pool: objstore.Pool) -> TableStats needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
+-    let (want, key) = source_demand(t, r, w)
++priv fn source_stats(t: TableInfo, r: SourceRef, w: Wants, told: Telling, pool: objstore.Pool, skip: bool) -> TableStats needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
++    let (want, key) = source_demand(t, r, w, skip)
+     let had: Option<iceberg.Taken> = pool.listings.take_due(key)
+     if had is .None && r.version.len() > 0 && pool.listings.reserve(key) { had = pool.listings.take_due(key) }
+     let iceberg.Taken { files, counts, known, .. } = (move had) ?? {
+diff --git a/pkg/engine/stats.blood b/pkg/engine/stats.blood
+index 7863927..12f275b 100644
+--- a/pkg/engine/stats.blood
++++ b/pkg/engine/stats.blood
+@@ -170,7 +170,7 @@ priv fn wants_of(s: Statement, tables: Vec<TableInfo>) -> Vec<Wants> {
+ /// Reads the manifests of every table at once, for what they say about sizes and for the scans that
+ /// follow. A manifest that no scan of `s` can want is left out when the list gives its rows. With `counts`, tables
+ /// that are only counted may be left at [[TableStats.listed]], and [[with_listed_counts]] has to follow.
+-priv fn read_stats(s: Statement, tables: Vec<TableInfo>, pool: objstore.Pool, counts: bool = false) -> Vec<TableStats> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
++priv fn read_stats(s: Statement, tables: Vec<TableInfo>, pool: objstore.Pool, counts: bool = false, skip: bool = true) -> Vec<TableStats> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
+     let wants: Vec<Wants> = wants_of(s, tables)
+     // A delete file with others is matched to more files than it has to be, once.
+     let keyed: Vec<Option<Vec<i32>>> = [pool.last_keys(t.table.location) for t in tables]
+@@ -186,7 +186,7 @@ priv fn read_stats(s: Statement, tables: Vec<TableInfo>, pool: objstore.Pool, co
+     for i in 0..tables.len() {
+         known.push([])
+         if tables[i].only is .Some(fs) { out[i].add(fs.clone()); continue }
+-        if tables[i].source is .Some(r) { out[i] = source_stats(tables[i], r, wants[i], told[i], pool)?; continue }
++        if tables[i].source is .Some(r) { out[i] = source_stats(tables[i], r, wants[i], told[i], pool, skip)?; continue }
+         let .Some(s) = tables[i].table.snapshot else { continue }
+         if s.list.len() == 0 {
+             known[i] = iceberg.unlisted(s)
+diff --git a/pkg/tabular/files.blood b/pkg/tabular/files.blood
+index cebe48a..284671c 100644
+--- a/pkg/tabular/files.blood
++++ b/pkg/tabular/files.blood
+@@ -35,6 +35,8 @@ pub struct Entry {
+     pub seq: i64,
+     /// Bounds of the columns asked for, and of an equality delete file's key columns.
+     pub bounds: Vec<Bounds>,
++    /// Enclosing numeric endpoints for file rejection only. They give no proof about nulls or extrema.
++    pub pruning_bounds: Vec<(i32, i64, i64)> = [],
+     pub equality_ids: Vec<i32>,
+     /// The one data file a delete is about, when that is recorded.
+     pub referenced: Option<str>,
+@@ -273,6 +275,10 @@ pub fn entry_may_match(t: Table, spec: PartSpec, e: Entry, preds: Vec<Pred>) ->
+             if !may_match(pf.transform, typ, p, v, v) { return false }
+         }
+         for b in e.bounds { if b.field_id == p.field_id && !bounds_may_match(typ, p, b) { return false } }
++        if p.only_null || p.looks_inside() { continue }
++        for (id, lo, hi) in e.pruning_bounds {
++            if id == p.field_id && !may_match_or_null(.Identity, typ, p, .Int(lo), .Int(hi), true) { return false }
++        }
+     }
+     true
+ }
+diff --git a/pkg/objstore/faults_tests.blood b/pkg/objstore/faults_tests.blood
+index d9c4f60..fcd7603 100644
+--- a/pkg/objstore/faults_tests.blood
++++ b/pkg/objstore/faults_tests.blood
+@@ -21,6 +21,8 @@ priv enum Deed {
+     Refuse { status: u32, wait: u64 }
+     /// Replaces the object, then serves the new one.
+     Replace
++    /// Serves the object, but says that it is a part one byte further on.
++    Misplace
+ }
+ 
+ priv struct Ask {
+@@ -181,7 +183,8 @@ priv fn Fake.answer(mut s: Fake, i: u64, text: str, now: u64) -> bool needs { st
+     let h: str = "HTTP/1.1 $status Whatever\r\nContent-Length: ${body.len()}\r\n"
+     if s.tags { h.push("ETag: $tag\r\n") }
+     if wait > 0 { h.push("Retry-After: $wait\r\n") }
+-    if status == 206 { h.push("Content-Range: bytes $from-${to - 1}/${s.size}\r\n") }
++    let off: u64 = if deed is .Misplace { 1 } else { 0 }
++    if status == 206 { h.push("Content-Range: bytes ${from + off}-${to - 1 + off}/${s.size}\r\n") }
+     h.push("\r\n")
+     let out: Vec<u8> = std.bytes.of_str(h)
+     let start: u64 = out.len()
+@@ -1189,3 +1192,86 @@ test "whatever callers and the store do, no request is lost" {
+         }
+     }
+ }
++
++/// The answer to a read of the last `n` bytes, which starts with the size of the object.
++priv fn is_tail(f: Fetched, n: u64, size: u64, version: u64) -> bool {
++    f.status == 0 && f.tag == "\"v$version\"" && f.bytes.len() == n + 8 && std.bytes.load_u64_le(f.bytes, 0) == size && holds(f.bytes[8..f.bytes.len()].to_vec(), size - n, version)
++}
++
++test "the tag of an object's end is that of the answer whose bytes came" {
++    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sys.Dns.Memory, Pretend } {
++        // Cut off, and replaced before it is asked for again.
++        let l: Loop = Loop.open(start(1), 4)?
++        defer (move l).close()
++        let s: Fake = open_store([.Cut { after: 40_000 }, .Replace])?
++        l.submit_tail(1, PLACE, 100_000)?
++        assert is_tail(finish(mut l, mut s)?, 100_000, s.size, 1)
++        assert s.asks.len() == 2 && s.asks[1].only == ""
++    }
++}
++
++test "of two answers to a read of an object's end, one gives both tag and bytes" {
++    // The first stops before or after its head, and the second has another version or the same.
++    for (after, next, version) in [(0u64, Deed.Replace, 1u64), (60_000, Deed.Replace, 1), (60_000, Deed.Serve, 0)] {
++        provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sys.Dns.Memory, Pretend } {
++            let l: Loop = Loop.open(start(1), 4)?
++            defer (move l).close()
++            let s: Fake = open_store([.Serve, .Serve, .Serve, .Serve, .Stall { after: after }, next])?
++            for k in 0..4 {
++                l.submit_tail(k, PLACE, 100_000)?
++                assert is_tail(finish(mut l, mut s)?, 100_000, s.size, 0)
++            }
++            l.submit_tail(9, PLACE, 100_000)?
++            assert is_tail(finish(mut l, mut s)?, 100_000, s.size, version)
++            assert l.stats.hedges == 1 && l.stats.retries == 0 && l.stats.timeouts == 0
++        }
++    }
++}
++
++test "an answer that says it isn't the end of the object is never taken for it" {
++    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sys.Dns.Memory, Pretend } {
++        let l: Loop = Loop.open(start(1), 4)?
++        defer (move l).close()
++        // Right when it is asked again, for a part and for all of the object.
++        let s: Fake = open_store([.Misplace, .Serve, .Misplace])?
++        l.submit_tail(1, PLACE, 100_000)?
++        assert is_tail(finish(mut l, mut s)?, 100_000, s.size, 0)
++        assert s.asks.len() == 2
++        s.size = 50_000
++        l.submit_tail(2, PLACE, 50_000)?
++        assert is_tail(finish(mut l, mut s)?, 50_000, s.size, 0)
++        assert s.asks.len() == 4
++        // Never right.
++        s.then = .Misplace
++        l.submit_tail(3, PLACE, 50_000)?
++        assert finish(mut l, mut s)?.status == FAULT_PROTOCOL
++    }
++}
++
++test "a twin that isn't the end of the object doesn't replace the first answer" {
++    for after in [0u64, 60_000] {
++        provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sys.Dns.Memory, Pretend } {
++            let l: Loop = Loop.open(start(1), 4)?
++            defer (move l).close()
++            let s: Fake = open_store([.Serve, .Serve, .Serve, .Serve, .Stall { after: after }, .Misplace])?
++            for k in 0..4 {
++                l.submit_tail(k, PLACE, 100_000)?
++                assert is_tail(finish(mut l, mut s)?, 100_000, s.size, 0)
++            }
++            l.submit_tail(9, PLACE, 100_000)?
++            assert is_tail(finish(mut l, mut s)?, 100_000, s.size, 0)
++            assert l.stats.hedges >= 1 && s.asks.len() > 6
++        }
++    }
++}
++
++test "the end of an object is a part up to its last byte, or all of it" {
++    for (status, said, fine) in [(206u32, "bytes 90-99/100", true), (206, "Bytes 90-99/100", true), (200, "", true), (206, "bytes 89-98/100", false), (206, "bytes 91-100/100", false), (206, "bytes 90-99/101", false),
++        (206, "bytes 91-99/100", false), (206, "bytes 0-99/100", false), (206, "bytes 99-90/100", false), (206, "bytes 90-99/*", false), (206, "bytes */100", false), (206, "bytes -99/100", false), (206, "bytes 90-/100", false),
++        (206, "items 90-99/100", false), (206, "bytes90-99/100", false), (206, "bytes 90-99/100, bytes 1-2/100", false), (206, "bytes 0-18446744073709551615/0", false), (206, "", false)] {
++        let raw: [u8] = std.bytes.of_str("HTTP/1.1 $status X\r\nContent-Length: 10\r\n${if said.len() > 0 { "Content-Range: $said\r\n" } else { "" }}\r\n")
++        let head: Option<Head> = parse_head(raw)?
++        assert head is .Some(_)
++        if head is .Some(h) { assert is_end(raw, h) == fine }
++    }
++}
+diff --git a/pkg/objstore/net.blood b/pkg/objstore/net.blood
+index 5680b8e..364db0f 100644
+--- a/pkg/objstore/net.blood
++++ b/pkg/objstore/net.blood
+@@ -1842,7 +1842,8 @@ priv fn digest(mut l: Loop, c: u64, direct: u64) -> bool needs { objstore.Host,
+             .Range => head.length != p.len - p.skip || (head.status != 206 && head.status != 200)
+             .Whole => head.length == NO_LENGTH
+             .Length => head.length == NO_LENGTH
+-            .Tail | .Front => head.length > p.len || total_of(l.conns[c].rx.view_of()[0..head.size], head) is .None
++            .Tail => head.length > p.len || !is_end(l.conns[c].rx.view_of()[0..head.size], head)
++            .Front => head.length > p.len || total_of(l.conns[c].rx.view_of()[0..head.size], head) is .None
+             .Call => false
+         }
+         // The object ends before the range does, and will the next time.
+@@ -1874,6 +1875,8 @@ priv fn digest(mut l: Loop, c: u64, direct: u64) -> bool needs { objstore.Host,
+             return false
+         }
+         if !claim(mut l, c, p, head) { return false }
++        // Only ranges resume. What else is asked again starts anew, so its tag is that of the answer whose bytes count.
++        if p.want != .Range { l.tags[p.group] = tag.clone() }
+         // A twin that is writing has sized the buffer already.
+         let shared: bool = match twin_of(l, c) { .Some(k) => l.conns[k].head is .Some(_), .None => false }
+         if !shared { size_group(mut l, p, head, total_of(l.conns[c].rx.view_of()[0..head.size], head) ?? 0) }
+@@ -1935,9 +1938,21 @@ priv fn calling(l: Loop, c: u64) -> bool {
+     match l.conns[c].job { .Some(p) => p.want == .Call, .None => false }
+ }
+ 
++/// The longest body that the call on `c` takes.
++priv fn most_of(l: Loop, c: u64) -> u64 {
++    match l.conns[c].job { .Some(p) => (match l.groups[p.group] { .Some(g) => (match g.call { .Some(r) => if r.most > 0 { r.most } else { NO_LENGTH }, .None => NO_LENGTH }), .None => NO_LENGTH }), .None => NO_LENGTH }
++}
++
+ /// Waits for a call's whole body. Returns whether to keep reading.
+ priv fn digest_call(mut l: Loop, c: u64, head: Head) -> bool needs { objstore.Host } {
+     let rx: [u8] = l.conns[c].rx.view_of()
++    let most: u64 = most_of(l, c)
++    if (head.length != NO_LENGTH && head.length > most) || (most < MAX_BODY && rx.len() > most) {
++        // It would be as long the next time.
++        finish_part(mut l, c, FAULT_PROTOCOL)
++        hang_up(mut l, c)
++        return false
++    }
+     let body: Option<Vec<u8>> = if head.chunked {
+         join_chunks(rx) catch { _ => {
+             broken(mut l, c, FAULT_PROTOCOL)
+@@ -1967,7 +1982,7 @@ priv fn answer_call(mut l: Loop, c: u64, head: Head, move body: Vec<u8>) needs {
+     let wire: u64 = body.len()
+     let out: Vec<u8> = move body
+     if head.gzip {
+-        let .Some(plain) = gunzipped(out, MAX_BODY) else { return broken(mut l, c, FAULT_PROTOCOL) }
++        let .Some(plain) = gunzipped(out, std.num.min(most_of(l, c), MAX_BODY)) else { return broken(mut l, c, FAULT_PROTOCOL) }
+         out = plain
+     }
+     l.bufs[p.group] = std.bytes.Bytes.from_vec(move out)
+@@ -2010,6 +2025,18 @@ priv fn total_of(raw: [u8], head: Head) -> Option<u64> {
+     (try std.text.parse_u64(said[slash + 1..said.len()])).ok()
+ }
+ 
++/// Whether an answer to a request for the end of an object says that it has just that, up to the last byte, or all of it.
++priv fn is_end(raw: [u8], head: Head) -> bool {
++    let .Some(total) = total_of(raw, head) else { return false }
++    if head.status != 206 { return true }
++    let said: str = header_value(raw, "content-range") ?? ""
++    let (dash, slash): (u64, u64) = (said.find("-") ?? return false, said.find("/") ?? return false)
++    if dash < 6 || slash < dash || std.text.ascii_lower_str(said[0..6].clone()) != "bytes " { return false }
++    let from: u64 = std.text.parse_u64(said[6..dash]) ?? return false
++    let last: u64 = std.text.parse_u64(said[dash + 1..slash]) ?? return false
++    from <= last && last < total && last == total - 1 && last - from == head.length - 1
++}
++
+ priv fn size_group(mut l: Loop, p: Part, head: Head, total: u64) {
+     if p.want == .Whole { l.bufs[p.group] = room_for(std.num.min(head.length, MAX_ROOM)) }
+     if p.want == .Length || p.want == .Tail || p.want == .Front {
+diff --git a/pkg/objstore/store.blood b/pkg/objstore/store.blood
+index cb4db1e..3996840 100644
+--- a/pkg/objstore/store.blood
++++ b/pkg/objstore/store.blood
+@@ -217,6 +217,8 @@ pub struct Request {
+     /// How long to wait for an answer, and how often to try, or 0 for as long and often as usual.
+     pub wait_ms: u64 = 0,
+     pub tries: u32 = 0,
++    /// The longest body to take, sent or unpacked, or 0 for as long as usual. A longer one fails the call at once.
++    pub most: u64 = 0,
+     /// How long the first try waits for an answer, or 0 for `wait_ms`. Each later one waits twice as long, up to a minute. Only
+     /// for requests that change nothing.
+     pub first_wait_ms: u64 = 0,
+diff --git a/pkg/scan/plain.blood b/pkg/scan/plain.blood
+index 60c371a..f81821d 100644
+--- a/pkg/scan/plain.blood
++++ b/pkg/scan/plain.blood
+@@ -679,16 +679,23 @@ pub fn plain_table(name: str, fields: Vec<tabular.Field>, aliases: Vec<(i32, Vec
+ pub fn measure(t: tabular.Table, meta: parquet.FileMetaData, mut e: tabular.Entry, ids: Option<Vec<i32>> = .None) {
+     e.rows = std.num.max(meta.num_rows, 0).to_u64()
+     e.counted = true
+-    e.sizes = leaf_sizes(t, meta, ids)
+     e.groups = meta.row_groups.len()
+     e.one_group = e.groups == 1
++    // Only the scan checks that a column is where [[tabular.Table.exact]] says. Before that, nothing but the rows counts.
++    if t.exact.len() > 0 { return }
++    e.sizes = leaf_sizes(t, meta, ids)
+     let of: Vec<tabular.Field> = [f.clone() for f in t.fields if f.id <= tabular.PLAIN_ID && f.nested.len() == 0 && f.typ != .Other && (if ids is .Some(some) { some.contains(f.id) } else { true })]
+     if of.len() == 0 { return }
+-    let columns: Vec<Column> = [Column { field_id: f.id, name: f.name.clone(), kind: kind_of(f.typ), aliases: t.aliases_of(f.id), unit: unit_of(f.typ) } for f in of]
++    let columns: Vec<Column> = [Column { field_id: f.id, name: f.name.clone(), kind: kind_of(f.typ), aliases: t.aliases_of(f.id), unit: unit_of(f.typ), stored: if t.strict_decimals && f.typ is .Decimal { .. } { .Some(f.typ) } else { .None } } for f in of]
++    let named: Option<NamedTops> = if columns.any(|c: Column| -> bool { is_stored(c) }) { .Some(named_tops(meta)) } else { .None }
+     let cols: Vec<Option<u64>> = resolve_columns(meta, DataFile { url: "", size: 0 }, ScanSpec { columns: columns.clone(), ranges: [] })
+     let leaves: Vec<u64> = [i for i in 0..meta.schema.len() if meta.schema[i].phys_type is .Some(_)]
+     for c in 0..of.len() {
++        // The log supplies identity partition values. A missing Parquet leaf here
++        // does not imply that every row is null.
++        if t.typed && tabular.is_partition(t, e, of[c]) { continue }
+         // What the scan will refuse has no bounds that would let it do without the file.
++        if is_stored(columns[c]) && named is .Some(tops) && find_top(tops, of[c].name) is .Some(top) && misfit(meta, top, of[c].typ) is .Some(_) { continue }
+         if cols[c] is .Some(k) && (!reads_as(plain_type(meta.schema[leaves[k]], of[c].typ == .Text), of[c].typ) || limits_of(of[c].label) is .Some(ends) && !within_limits(meta, k, columns[c], ends)) { continue }
+         if cols[c] is .Some(k) { e.bounds.push(bounds_in(meta, k, columns[c], of[c], e.rows)) } else if !t.strict { e.bounds.push(tabular.Bounds { field_id: of[c].id, lo: .None, hi: .None, values: e.rows.to_i64(), nulls: e.rows.to_i64() }) }
+     }
+@@ -718,7 +725,7 @@ priv fn leaf_sizes(t: tabular.Table, meta: parquet.FileMetaData, ids: Option<Vec
+ /// [[measure]] for `files[i]` of each `i` in `which` and the columns `ids`, for which their footers are read.
+ pub fn measure_all(t: tabular.Table, mut files: Vec<tabular.Entry>, which: Vec<u64>, ids: Vec<i32>, pool: objstore.Pool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { ScanError } {
+     let names: Vec<str> = []
+-    for f in t.fields { if ids.contains(f.id) { names.push(f.name.clone()); names.append_cloned(t.aliases_of(f.id)) } }
++    if t.exact.len() == 0 { for f in t.fields { if ids.contains(f.id) { names.push(f.name.clone()); names.append_cloned(t.aliases_of(f.id)) } } }
+     let metas: OpenFooters = open_footers([PlainFile { name: "", url: files[i].url.clone(), size: files[i].size, end: [] } for i in which], pool, .Some(move names))?
+     defer metas.free()
+     let some: Option<Vec<i32>> = .Some(ids.clone())
+diff --git a/pkg/scan/table.blood b/pkg/scan/table.blood
+index a9f9003..d04b8a3 100644
+--- a/pkg/scan/table.blood
++++ b/pkg/scan/table.blood
+@@ -324,12 +324,14 @@ priv fn bind(move given: ScanSpec, t: tabular.Table) -> ScanSpec fails { ScanErr
+             out.columns[c].limits = limits_of(f.label)
+             out.columns[c].needed = t.strict
+         }
++        if t.strict_decimals && f.id <= tabular.PLAIN_ID && f.typ is .Decimal { .. } { out.columns[c].stored = .Some(f.typ) }
+         out.columns[c].aliases = t.aliases_of(f.id)
+         if f.typ is .Other | .Variant {
+             out.columns[c].nested = f.nested.clone()
+             for i in 1..f.nested.len() { out.columns[c].nested[i].aliases = t.aliases_of(f.nested[i].id) }
+         }
+     }
++    pin_columns(mut out, t)?
+     add_parts(mut out)
+     // A nested column is put together from others only when it is delivered, so the sink can't be asked before.
+     if out.columns.any({ (c: Column) -> bool => c.screened && (c.nested.len() > 0 || c.part is .Some(_)) }) {
+@@ -341,6 +343,18 @@ priv fn bind(move given: ScanSpec, t: tabular.Table) -> ScanSpec fails { ScanErr
+     out
+ }
+
++/// Gives the columns of `spec`, which have their ids, the names that [[tabular.Table.exact]] has for them.
++priv fn pin_columns(mut spec: ScanSpec, t: tabular.Table) fails { ScanError } {
++    if t.exact.len() == 0 { return }
++    for c in 0..spec.columns.len() {
++        if spec.is_made(c) || spec.columns[c].field_id > tabular.PLAIN_ID { continue }
++        let id: i32 = spec.columns[c].field_id
++        let (.Some(name), .Some(f)) = (t.exact_of(id), t.field_by_id(id)) else { fail .Column { name: spec.columns[c].name.clone(), why: "has no exact name in data files" } }
++        if f.nested.len() > 0 { fail .Column { name: f.name.clone(), why: "is nested, and only flat columns have exact names in data files" } }
++        spec.columns[c].exact = .Some(ExactColumn { name: move name, typ: f.typ })
++    }
++}
++
+ /// Field `i` as the bounds in manifests name it.
+ priv fn ScanSpec.inside_of(s: ScanSpec, i: u64) -> tabular.Inside { tabular.Inside { place: tabular.place_of(s.fields[i].path), kind: s.fields[i].kind } }
+
+@@ -457,13 +471,14 @@ priv fn read_manifests(t: tabular.Table, ms: Vec<iceberg.Manifest>, preds: Vec<t
+
+ /// Notes which columns have one value all through `e`, and takes it from the metadata: that of an identity
+ /// partition, as Iceberg's own readers do (`PartitionUtil.constantsMap`), or the one both bounds agree on.
+-priv fn set_same(mut f: DataFile, e: tabular.Entry, t: tabular.Table, spec: ScanSpec) {
++priv fn set_same(mut f: DataFile, e: tabular.Entry, t: tabular.Table, spec: ScanSpec, use_stats: bool = true) {
+     f.same = [false for _ in spec.columns]
+     for c in 0..spec.columns.len() {
+         let col: view Column = spec.columns[c]
+         if col.nested.len() > 0 || col.part is .Some(_) || spec.is_made(c) { continue }
+         let .Some(of) = t.field_by_id(col.field_id) else { continue }
+         if of.typ == .Unknown || tabular.is_partition(t, e, of) { f.same[c] = f.absent[c] != .Unread; continue }
++        if !use_stats { continue }
+         let v: Const = match tabular.only_value(of, e) {
+             .Some(.Null) => .Null,
+             .Some(.Int(x)) => .Int(x),
+@@ -644,7 +659,8 @@ priv fn plan_bare(t: tabular.Table, move known: Option<Vec<tabular.Entry>>, move
+         if numbers { f.start = starts.lookup(aged_url(e)) ?? 0 }
+         if format == .Json { f.form = json_form(e.format) }
+         if format == .Csv { f.csv = csv_form(e.format) }
+-        if opt.takes(.Counts) { set_same(mut f, e, t, spec) }
++        // A typed source's partition values remain authoritative with statistics disabled.
++        if opt.takes(.Counts) || t.typed { set_same(mut f, e, t, spec, opt.takes(.Counts)) }
+         if format == .Positions { set_path(mut f, e, spec) }
+         if hits.get_view(e.url) is .Some(h) {
+             f.keep = [x.to_u64() for x in h.rows]
+@@ -963,7 +979,9 @@ pub fn want_of(t: tabular.Table, e: tabular.Entry, spec: ScanSpec) -> Vec<Want>
+     let .Ok(absent) = try absent_values(e, t, spec) else { return [] }
+     let f = DataFile { url: e.url.clone(), size: e.size, frozen: !objstore.may_change(e.url), absent: absent.clone(), no_nans: no_nans(e, spec), seq: e.seq, rows: e.rows }
+     set_same(mut f, e, t, spec)
+-    [Want { file: move f, spec: spec.clone() }]
++    let own: ScanSpec = spec.clone()
++    if (try pin_columns(mut own, t)) is .Err(_) { return [] }
++    [Want { file: move f, spec: move own }]
+ }
+
+ /// Where the columns that `spec` reads of file `e` should lie. Nothing for a scan that may not want all of
+diff --git a/workspace.blood b/workspace.blood
+index c2e711f..0b7186f 100644
+--- a/workspace.blood
++++ b/workspace.blood
+@@ -21,6 +21,8 @@ Workspace {
+         "pkg/keyset",
+         "pkg/lake",
+         "pkg/ledger",
++        "pkg/delta",
++        "pkg/delta_iceblood",
+         "pkg/listing",
+         "pkg/lz4",
+         "pkg/notebook",
+diff --git a/pkg/scan/nested.blood b/pkg/scan/nested.blood
+index 9d83d8b..c8a7c93 100644
+--- a/pkg/scan/nested.blood
++++ b/pkg/scan/nested.blood
+@@ -162,6 +162,15 @@ priv fn children_of(es: Vec<Element>, i: u64) -> Vec<u64> {
+ priv fn child_named(schema: Vec<parquet.SchemaElement>, es: Vec<Element>, e: u64, p: tabular.Part, ids: bool) -> Option<u64> {
+-    for k in children_of(es, e) {
++    let children: Vec<u64> = children_of(es, e)
++    if p.optional_utf8 {
++        let named: Vec<u64> = [k for k in children if schema[k].name == p.name]
++        if named.len() != 1 { return .None }
++        let k: u64 = named[0]
++        let leaf: view parquet.SchemaElement = schema[k]
++        let utf8: bool = leaf.annotation == 1 || (leaf.annotation == 0 && leaf.converted_type == .Some(0))
++        return if utf8 && es[k].rep == es[e].rep && leaf.phys_type == .Some(.ByteArray) { .Some(k) } else { .None }
++    }
++    for k in children {
+         if if ids && p.id >= 0 { schema[k].field_id == .Some(p.id) } else { schema[k].name == p.name || p.aliases.any(|a: str| -> bool { a == schema[k].name || a.ends_with(".${schema[k].name}") }) } { return .Some(k) }
+     }
+-    if p.id <= tabular.PLAIN_ID { for k in children_of(es, e) { if std.text.eq_ignore_ascii_case(schema[k].name, p.name) { return .Some(k) } } }
++    if p.id <= tabular.PLAIN_ID { for k in children { if std.text.eq_ignore_ascii_case(schema[k].name, p.name) { return .Some(k) } } }
+     .None
+diff --git a/pkg/tabular/nested.blood b/pkg/tabular/nested.blood
+index 66a3dd7..9cc1719 100644
+--- a/pkg/tabular/nested.blood
++++ b/pkg/tabular/nested.blood
+@@ -32,2 +32,4 @@ pub struct Part {
+     pub aliases: Vec<str> = [],
++    /// An optional metadata leaf that must be an exact-name, non-repeated Parquet STRING.
++    pub optional_utf8: bool = false,
+ }
+diff --git a/pkg/iceberg/listings.blood b/pkg/iceberg/listings.blood
+--- a/pkg/iceberg/listings.blood
++++ b/pkg/iceberg/listings.blood
+@@ -228,3 +228,3 @@
+ priv fn room_of(e: tabular.Entry) -> u64 {
+-    let n: u64 = 384 + e.url.len() + 40 * e.partition.len() + 16 * e.sizes.len()
++    let n: u64 = 384 + e.url.len() + 40 * e.partition.len() + 16 * e.sizes.len() + 32 * e.pruning_bounds.len()
+     for b in e.bounds { n += 96 + (if b.lo is .Some(x) { x.len() } else { 0 }) + (if b.hi is .Some(x) { x.len() } else { 0 }) }
+diff --git a/pkg/scan/rivals.blood b/pkg/scan/rivals.blood
+index 96e3b99..90ebd80 100644
+--- a/pkg/scan/rivals.blood
++++ b/pkg/scan/rivals.blood
+@@ -45,6 +45,7 @@ fn set_group_rivals(mut files: Vec<DataFile>, spec: ScanSpec, pool: objstore.Poo
+     if pool.workers() == 0 || files.len() == 0 || files.any(|f: DataFile| -> bool { !objstore.is_local(f.url) || f.format != .Parquet || f.size == 0 }) { return false }
+     let names: Vec<str> = []
+     for c in spec.columns {
++        if c.exact is .Some(x) { names.push(x.name.clone()); continue }
+         names.push(c.name.clone())
+         names.append_cloned(c.aliases)
+     }
+diff --git a/pkg/scan/spec.blood b/pkg/scan/spec.blood
+index 5f13a4a..42983e7 100644
+--- a/pkg/scan/spec.blood
++++ b/pkg/scan/spec.blood
+@@ -13,6 +13,13 @@ pub enum ColKind {
+     Str
+ }
+
++/// The one place in a file that a column may be read from, by [[tabular.Table.exact]], and the type that it has to have there.
++@derive(Eq)
++pub struct ExactColumn {
++    pub name: str,
++    pub typ: tabular.Type,
++}
++
+ /// A column by Iceberg field id. `name` finds it in files written without field ids, or when the id
+ /// is negative.
+ @derive(Eq)
+@@ -46,6 +53,10 @@ pub struct Column {
+     pub measured: bool = false,
+     /// Other names the column has in files without field ids.
+     pub aliases: Vec<str> = [],
++    /// If set, nothing else finds the column in a file: not its id, `name` or `aliases`.
++    pub exact: Option<ExactColumn> = .None,
++    /// If set, the column is right below a file's root or null, and a file that has it as anything but this type is refused. See [[tabular.Table.strict_decimals]].
++    pub stored: Option<tabular.Type> = .None,
+     /// When not empty, rows matter only where this `Str` column is in one of these ranges. It serves to
+     /// skip files, row groups and pages. Rows come out unfiltered by it.
+     pub within: Vec<tabular.TextRange> = [],
+diff --git a/pkg/scan/unit.blood b/pkg/scan/unit.blood
+index 09994fe..ccb5448 100644
+--- a/pkg/scan/unit.blood
++++ b/pkg/scan/unit.blood
+@@ -173,7 +173,7 @@ priv fn resolve_all(meta: parquet.FileMetaData, df: DataFile, spec: ScanSpec) ->
+         // The place of a row isn't in any file.
+         if spec.is_made(c) { continue }
+         let want: view Column = spec.columns[c]
+-        if want.nested.len() > 0 || want.part is .Some(_) { continue }
++        if want.nested.len() > 0 || want.part is .Some(_) || want.exact is .Some(_) { continue }
+         if has_ids && want.field_id >= 0 {
+             links.push((c, by_id.lookup(want.field_id) ?? links.len()))
+             by_id.insert(want.field_id, links.len() - 1)
+@@ -212,6 +212,8 @@ priv fn resolve_all(meta: parquet.FileMetaData, df: DataFile, spec: ScanSpec) ->
+         leaf += 1
+     }
+     match_loosely(meta, spec, mut out)
++    match_exactly(meta, spec, mut out)
++    match_stored(meta, spec, mut out)
+     for c in 0..df.same.len() { if df.same[c] { out[c] = .None } }
+     let nests: Vec<Nest> = find_nests(meta, spec, has_ids, if df.fars.len() > 0 && spec.nearest is .Some(x) { .Some(x.col) } else { .None }, mut out)
+     (move out, move nests)
+@@ -233,7 +235,7 @@ priv fn match_loosely(meta: parquet.FileMetaData, spec: ScanSpec, mut out: Vec<O
+     let names: Vec<str> = []
+     for c in 0..spec.columns.len() {
+         let want: view Column = spec.columns[c]
+-        if want.field_id > tabular.PLAIN_ID || out[c] is .Some(_) || want.nested.len() > 0 || want.part is .Some(_) { continue }
++        if want.field_id > tabular.PLAIN_ID || want.exact is .Some(_) || out[c] is .Some(_) || want.nested.len() > 0 || want.part is .Some(_) { continue }
+         if names.len() == 0 { names = leaf_names(meta) }
+         let low: str = std.text.lower(want.name)
+         for k in 0..names.len() { if names[k] == low && meta.leaves[k].repeats == 0 { out[c] = .Some(k); break } }
+@@ -255,8 +257,136 @@ priv fn leaf_names(meta: parquet.FileMetaData) -> Vec<str> {
+     out
+ }
+
++priv fn is_exact(spec: ScanSpec) -> bool { spec.columns.any(|c: Column| -> bool { c.exact is .Some(_) }) }
++
++/// Finds the columns with a [[Column.exact]]. What isn't one column with a value for each row stays out, and [[check_kinds]] refuses it.
++priv fn match_exactly(meta: parquet.FileMetaData, spec: ScanSpec, mut out: Vec<Option<u64>>) {
++    if !is_exact(spec) { return }
++    let tops: Map<str, TopElement> = top_elements(meta)
++    for c in 0..spec.columns.len() {
++        let want: view Column = spec.columns[c]
++        let .Some(x) = want.exact else { continue }
++        let .Some(top) = tops.lookup(x.name) else { continue }
++        if top.count == 1 && is_flat(meta.schema[top.at]) { out[c] = .Some(top.leaf) }
++    }
++}
++
++/// Whether nothing but [[Column.stored]] says what `want` is in a file: it has a name in any case, but only right below the root.
++priv fn is_stored(want: Column) -> bool { want.stored is .Some(_) && want.exact is .None }
++
++/// Finds the columns with a [[Column.stored]], in place of what their names found before, as that could be a group's field. What isn't
++/// one column with a value for each row stays out, and [[check_kinds]] refuses it. So only a column that isn't there at all is null.
++priv fn match_stored(meta: parquet.FileMetaData, spec: ScanSpec, mut out: Vec<Option<u64>>) {
++    if !spec.columns.any(|c: Column| -> bool { is_stored(c) }) { return }
++    let tops: NamedTops = named_tops(meta)
++    for c in 0..spec.columns.len() {
++        if !is_stored(spec.columns[c]) { continue }
++        out[c] = if find_top(tops, spec.columns[c].name) is .Some(top) && top.count == 1 && is_flat(meta.schema[top.at]) { .Some(top.leaf) } else { .None }
++    }
++}
++
++/// What is right below a schema's root by name, as written and in lower case.
++priv struct NamedTops {
++    priv same: Map<str, TopElement>,
++    priv low: Map<str, TopElement>,
++}
++
++priv fn named_tops(meta: parquet.FileMetaData) -> NamedTops { NamedTops { same: top_elements(meta), low: top_elements(meta, true) } }
++
++/// What has just this name, or else this one in another case.
++priv fn find_top(t: NamedTops, name: str) -> Option<TopElement> { if t.same.lookup(name) is .Some(top) { .Some(top) } else { t.low.lookup(std.text.lower(name)) } }
++
++/// What is right below a schema's root under one name: how many elements, the first one's place, and its leaf if it is one.
++@derive(Copy)
++priv struct TopElement {
++    priv count: u64,
++    priv at: u64,
++    priv leaf: u64,
++}
++
++priv fn top_elements(meta: parquet.FileMetaData, low: bool = false) -> Map<str, TopElement> {
++    let out: Map<str, TopElement> = Map.new()
++    let es: Vec<Element> = elements_of(meta.schema)
++    let i: u64 = 1
++    while i < meta.schema.len() {
++        let name: str = if low { std.text.lower(meta.schema[i].name) } else { meta.schema[i].name.clone() }
++        let top: TopElement = if out.lookup(name) is .Some(had) { TopElement { count: had.count + 1, at: had.at, leaf: had.leaf } } else { TopElement { count: 1, at: i, leaf: es[i].leaf } }
++        out.insert(move name, top)
++        i += es[i].size
++    }
++    out
++}
++
++priv fn is_flat(e: parquet.SchemaElement) -> bool { e.phys_type is .Some(_) && (e.num_children ?? 0) == 0 && e.repetition != .Some(.Repeated) }
++
++/// Why `top` isn't one column that stores `t` as is, if it isn't.
++priv fn misfit(meta: parquet.FileMetaData, top: TopElement, t: tabular.Type) -> Option<str> {
++    let e: view parquet.SchemaElement = meta.schema[top.at]
++    let fits: bool = is_flat(e)
++    if top.count > 1 { .Some("there more than once") } else if !fits && e.phys_type is .Some(_) { .Some("repeated") } else if !fits { .Some("a group") } else if !holds_exactly(e, t) { .Some("of another type than ${type_name(t)}") } else { .None }
++}
++
++/// Checks that `top` is the column `x`, and that every row group has the chunk of that column in its place.
++priv fn check_exact(meta: parquet.FileMetaData, df: DataFile, top: TopElement, want: Column, x: ExactColumn) fails { ScanError } {
++    let e: view parquet.SchemaElement = meta.schema[top.at]
++    if misfit(meta, top, x.typ) is .Some(how) { fail .Column { name: want.name.clone(), why: "is $how in ${objstore.shown_url(df.url)}, by its exact name ${x.name}" } }
++    for g in meta.row_groups {
++        let right: bool = if top.leaf < g.columns.len() && g.columns[top.leaf].meta_data is .Some(m) { m.path_in_schema.len() == 1 && m.path_in_schema[0] == x.name && e.phys_type == .Some(m.phys_type) } else { false }
++        if !right { fail .Column { name: want.name.clone(), why: "has another column's data in its place in ${objstore.shown_url(df.url)}, by its exact name ${x.name}" } }
++    }
++}
++
++/// Whether `e` stores type `t` as is. A type that could be converted to it isn't enough.
++priv fn holds_exactly(e: parquet.SchemaElement, t: tabular.Type) -> bool {
++    match t {
++        .Long => e.phys_type == .Some(.Int64) && is_whole(e, 64),
++        .Int => e.phys_type == .Some(.Int32) && is_whole(e, 32),
++        .Bool => e.phys_type == .Some(.Boolean) && e.logical is .None,
++        .Date => e.phys_type == .Some(.Int32) && e.logical is .Date,
++        // An enum's names are [[parquet.Logical.Text]] as well.
++        .Decimal { precision, scale } => e.logical is .Decimal && e.precision == .Some(precision.to_i32()) && (e.scale ?? 0) == scale.to_i32() && holds_digits(e, precision),
++        .Text => e.phys_type == .Some(.ByteArray) && e.logical is .Text && (e.annotation == 1 || e.annotation == 0 && e.converted_type == .Some(0)),
++        _ => false,
++    }
++}
++
++/// Whether Parquet allows a decimal of `digits` digits in what `e` stores. One of any length, in a `BYTE_ARRAY`, can't be read.
++priv fn holds_digits(e: parquet.SchemaElement, digits: u32) -> bool {
++    match e.phys_type {
++        .Some(.Int32) => digits <= 9,
++        .Some(.Int64) => digits <= 18,
++        .Some(.FixedLenByteArray) => {
++            let most: [u32; 16] = [2, 4, 6, 9, 11, 14, 16, 18, 21, 23, 26, 28, 31, 33, 35, 38]
++            let width: i32 = e.type_length ?? 0
++            width >= 1 && width <= 16 && digits <= most[(width - 1).to_u64()]
++        },
++        _ => false,
++    }
++}
++
++priv fn is_whole(e: parquet.SchemaElement, width: u8) -> bool {
++    match e.logical {
++        .None => !e.is_unsigned,
++        .Integer { bits } => !e.is_unsigned && bits == width,
++        _ => false,
++    }
++}
++
++/// Whether the footer says of every chunk which column it is of.
++priv fn has_paths(meta: parquet.FileMetaData) -> bool {
++    for g in meta.row_groups {
++        for c in g.columns {
++            let named: bool = if c.meta_data is .Some(m) { m.path_in_schema.len() > 0 } else { false }
++            if !named { return false }
++        }
++    }
++    true
++}
++
+ /// The footer in `tail`, the end of a file, as far as a scan of `spec` needs it. See [[parquet.read_metadata_tail]].
+ priv fn footer_for(tail: [u8], size: u64, df: DataFile, spec: ScanSpec) -> Result<parquet.FileMetaData, u64> fails { parquet.Error } {
++    // Only a whole footer has the paths of chunks.
++    if is_exact(spec) { return parquet.read_metadata_tail(tail, size)? }
+     match parquet.read_schema(tail, size)? {
+         .Ok(m) => parquet.read_metadata_for(tail, size, .Some(wanted_leaves(m, df, spec)))?,
+         .Err(n) => .Err(n),
+@@ -266,7 +396,13 @@ priv fn footer_for(tail: [u8], size: u64, df: DataFile, spec: ScanSpec) -> Resul
+ /// The decoded footer of a local file, all of which is `data`: the one kept, if it has what a scan of `spec` needs.
+ priv fn local_footer_for(data: [u8], df: DataFile, spec: ScanSpec, pool: objstore.Pool) -> std.sync.Shared<parquet.FileMetaData> fails { parquet.Error } {
+     let also: Vec<bool> = []
+-    if df.frozen && pool.footer(df.url) is .Some(kept) {
++    let whole: bool = is_exact(spec)
++    if whole && df.frozen && pool.footer(df.url) is .Some(kept) {
++        let named: bool = kept.with(|m: parquet.FileMetaData| -> bool { has_paths(m) })
++        if named { return kept }
++        std.sync.Shared.release<parquet.FileMetaData>(move kept)
++    }
++    if !whole && df.frozen && pool.footer(df.url) is .Some(kept) {
+         let lacks: Option<Vec<bool>> = kept.with(|m: parquet.FileMetaData| -> Option<Vec<bool>> {
+             let want: Vec<bool> = wanted_leaves(m, df, spec)
+             if m.has_leaves(.Some(want.clone())) { return .None }
+@@ -296,12 +432,19 @@ priv fn wanted_leaves(meta: parquet.FileMetaData, df: DataFile, spec: ScanSpec)
+
+ priv fn check_kinds(meta: parquet.FileMetaData, df: DataFile, spec: ScanSpec) fails { ScanError } {
+     let (cols, nests) = resolve_all(meta, df, spec)
++    let tops: Map<str, TopElement> = if is_exact(spec) { top_elements(meta) } else { Map.new() }
++    let named: Option<NamedTops> = if spec.columns.any(|c: Column| -> bool { is_stored(c) }) { .Some(named_tops(meta)) } else { .None }
+     for n in nests {
+         for p in n.pieces { if p.typed == .Unfit { fail .Column { name: spec.columns[n.col].name.clone(), why: "keeps ${if p.name.len() > 0 { "the field ${p.name}" } else { "values" }} of a variant in a way that none can have" } } }
+     }
+     for c in 0..cols.len() {
+         let want: view Column = spec.columns[c]
+         if want.of is .Some(t) && !(c < df.same.len() && df.same[c]) && want.nested.len() == 0 { check_type(meta, df, cols[c], want, t)? }
++        // A value from the log is the column's, whatever the file has under its name.
++        if want.exact is .Some(x) && !(c < df.same.len() && df.same[c]) && tops.lookup(x.name) is .Some(top) { check_exact(meta, df, top, want, x)? }
++        if is_stored(want) && want.stored is .Some(t) && !(c < df.same.len() && df.same[c]) && named is .Some(tops) && find_top(tops, want.name) is .Some(top) && misfit(meta, top, t) is .Some(how) {
++            fail .Column { name: want.name.clone(), why: "is $how in ${objstore.shown_url(df.url)}" }
++        }
+         if cols[c] is .Some(k) && !is_borrowed(nests, spec, c) { check_kind(meta, k, want)? } else if absent_value(df, c) == .Unread {
+             fail .Column { name: spec.columns[c].name.clone(), why: "has a default or partition value of an unsupported type" }
+         }
+diff --git a/pkg/tabular/table.blood b/pkg/tabular/table.blood
+index 9311ae6..cb9d412 100644
+--- a/pkg/tabular/table.blood
++++ b/pkg/tabular/table.blood
+@@ -88,6 +88,12 @@ pub struct Table {
+     /// Whether metadata gives the types of columns with ids from [[PLAIN_ID]] down. Otherwise they are those of the first file,
+     /// and other files have to agree.
+     pub typed: bool = false,
++    /// If not empty, how every data file names the columns with ids from [[PLAIN_ID]] down: by exactly this name right below the
++    /// root, in which a dot is a character like any other. No other name, case, id or place then finds one.
++    pub exact: Vec<(i32, str)> = [],
++    /// Whether every data file has to store the decimals among the columns with ids from [[PLAIN_ID]] down in just the precision and
++    /// scale of their fields. Otherwise lesser ones and whole numbers are converted.
++    pub strict_decimals: bool = false,
+ }
+
+ /// A Puffin file. Of its blobs only those that this engine writes are listed.
+@@ -143,6 +149,12 @@ pub fn Table.aliases_of(t: Table, id: i32) -> Vec<str> {
+     []
+ }
+
++/// The name of field `id` in data files by [[Table.exact]].
++pub fn Table.exact_of(t: Table, id: i32) -> Option<str> {
++    for (k, name) in t.exact { if k == id { return .Some(name.clone()) } }
++    .None
++}
++
+ priv fn parse_type(c: std.json.Cursor) -> Type fails { std.json.Bad } {
+     if c.kind()? != .Str { return .Other }
+     type_from(c.as_str()?)
+diff --git a/pkg/engine/attached.blood b/pkg/engine/attached.blood
+--- a/pkg/engine/attached.blood
++++ b/pkg/engine/attached.blood
+@@ -46,7 +46,12 @@
+             "secret" => fail sql.SyntaxError { at: s.at, what: "the secret for a store is found by its SCOPE: leave out SECRET" },
+             _ => {
+                 if s.pairs.len() > 0 { fail sql.SyntaxError { at: s.at, what: "this setting takes a plain value" } }
+-                m.call.options.push((s.name.clone(), text_of(s)?))
++                if kind == .Delta && s.name == "trust_log_stats" {
++                    if !s.literal_bool { fail sql.SyntaxError { at: s.at, what: "trust_log_stats of ATTACH TYPE delta has to be a boolean" } }
++                    m.call.options.push((s.name.clone(), std.text.lower(s.value)))
++                } else {
++                    m.call.options.push((s.name.clone(), text_of(s)?))
++                }
+             }
+         }
+     }
+diff --git a/pkg/sql/session.blood b/pkg/sql/session.blood
+--- a/pkg/sql/session.blood
++++ b/pkg/sql/session.blood
+@@ -11,6 +11,8 @@
+     /// The value, or the variable that has it if it was written `getenv('NAME')`.
+     pub value: str,
+     pub from_env: bool,
++    /// Whether the value was explicitly written as an unquoted boolean.
++    pub literal_bool: bool = false,
+     /// Of `MAP {'name': 'value'}`.
+     pub pairs: Vec<(str, str)>,
+     pub at: u64,
+@@ -133,6 +135,7 @@
+         } else {
+             let t: view Token = p.tokens[p.i]
+             if !(t.kind is .Text | .Number | .Word | .Quoted) { fail p.unexpected("a value") }
++            s.literal_bool = t.kind is .Word && (std.text.eq_ignore_ascii_case(t.text, "true") || std.text.eq_ignore_ascii_case(t.text, "false"))
+             s.value = t.text.clone()
+             p.i += 1
+         }

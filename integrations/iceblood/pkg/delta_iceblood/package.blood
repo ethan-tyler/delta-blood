@@ -1,0 +1,11 @@
+/// Iceblood table source for native Delta snapshots.
+Package {
+    name: "delta_iceblood"
+    deps: [
+        Dep { name: "delta", source: .Path { path: "../delta" } }
+        Dep { name: "tabular", source: .Path { path: "../tabular" } }
+        Dep { name: "objstore", source: .Path { path: "../objstore" } }
+        Dep { name: "xml", source: .Blood, caps: [] }
+        Dep { name: "scan", source: .Path { path: "../scan" } }
+    ]
+}

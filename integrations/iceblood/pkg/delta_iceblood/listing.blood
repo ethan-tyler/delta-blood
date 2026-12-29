@@ -1,0 +1,284 @@
+/// The names in a remote log, from a listing whose every page is what ListObjectsV2 promises, or none at all.
+///
+/// A page that is damaged, or doesn't say clearly whether another follows, may hide the latest commits, and what is left can look
+/// like a whole history. Iceblood's own listings look for the names in a page and pass over the rest, which suits stores of all
+/// kinds. Here only a page that parses as XML, answers this request and has one meaning counts.
+namespace delta_iceblood
+
+/// Pages of a log to ask for at most, of up to 1,000 names each.
+priv const MOST_PAGES: u64 = 100
+/// A page of 1,000 keys of 1,024 bytes takes less, even with each byte escaped.
+priv const MOST_PAGE_BYTES: u64 = 16_777_216
+/// A listing has elements in elements in its root.
+priv const MOST_LEVELS: u64 = 8
+/// Names in a page at most, with directories. No request asks for fewer.
+priv const MOST_NAMES: u64 = 1_000
+/// Stores that speak S3's protocol use this one or none.
+priv const LISTING_NAMESPACE: str = "http://s3.amazonaws.com/doc/2006-03-01/"
+priv const XML_NAMESPACE: str = "http://www.w3.org/XML/1998/namespace"
+priv const XMLNS_NAMESPACE: str = "http://www.w3.org/2000/xmlns/"
+
+/// Why a page can't be used.
+priv struct BadPage { priv why: str }
+
+/// What a page says: the keys in it, and how to ask for the next one, or empty after the last.
+priv struct Page {
+    priv keys: Vec<str>,
+    priv next: str,
+}
+
+/// The names right in the log. With `any`, those of the first page that has some will do.
+priv fn list_names(log: str, pool: objstore.Pool, any: bool = false) -> Vec<str> needs { std.sys.Fs, objstore.Host } fails { scan.ScanError } {
+    let shelf: objstore.Shelf = pool.shelf("$log/") catch { e => fail .Store { error: e.clone() } }
+    // Its root was checked: the bucket ends at the first slash.
+    let slash: u64 = 5 + (log[5..log.len()].find("/") ?? 0)
+    let (bucket, prefix): (str, str) = (log[5..slash].clone(), "${log[slash + 1..log.len()]}/")
+    let out: Vec<str> = []
+    let used: Set<str> = Set.new()
+    let from: str = ""
+    for _ in 0..MOST_PAGES {
+        let ask: objstore.Request = shelf.page(prefix, true, from)
+        ask.most = MOST_PAGE_BYTES
+        let got: Vec<objstore.Reply> = pool.call([ask]) catch {
+            // Its own place is the endpoint's.
+            objstore.StoreError.Http { status, .. } => fail .Store { error: .Http { url: log.clone(), status: status } },
+            e => fail .Store { error: e.clone() }
+        }
+        if got.len() != 1 { fail corrupt(log, "a listing without an answer") }
+        if got[0].keyless.len() > 0 { fail .Store { error: .Credentials { what: got[0].keyless.clone() } } }
+        if got[0].status != 200 { fail .Store { error: .Http { url: log.clone(), status: got[0].status } } }
+        let page: Page = read_page(got[0].body, bucket, prefix, from) catch { e => fail corrupt(log, "a page of the listing: ${e.why}") }
+        for key in page.keys {
+            let name: str = key[prefix.len()..key.len()].clone()
+            // The directory itself may be an object. A store that ignores the delimiter gives the names below, too.
+            if name.len() > 0 && !name.contains("/") { out.push(move name) }
+        }
+        if page.next.len() == 0 || (any && out.len() > 0) { return out }
+        if !used.insert(page.next.clone()) { fail corrupt(log, "a page of the listing: the same continuation token again") }
+        from = page.next.clone()
+    }
+    fail unsupported(log, "too many files in a remote Delta log: its listing goes on after $MOST_PAGES pages")
+}
+
+/// The page in `body`, the answer to a request for `prefix` in `bucket` that sent the token `sent`, if any.
+priv fn read_page(body: Vec<u8>, bucket: str, prefix: str, sent: str) -> Page fails { BadPage } {
+    let root: Element = parse_document(body)?
+    if root.name != "ListBucketResult" { fail BadPage { why: "it is ${root.name}, not ListBucketResult" } }
+    if !is_blank(root.text) { fail BadPage { why: "text between its elements" } }
+    let said: str = match one_text(root, "IsTruncated")? { .Some(t) => t.trim(), .None => fail BadPage { why: "no IsTruncated" } }
+    if said != "true" && said != "false" { fail BadPage { why: "IsTruncated is neither true nor false" } }
+    let token: Option<str> = one_text(root, "NextContinuationToken")?
+    if (said == "true") != (token is .Some(_)) { fail BadPage { why: "IsTruncated is $said, ${if token is .Some(_) { "with" } else { "without" }} a token for the next page" } }
+    let next: str = match token { .Some(t) => t.clone(), .None => "" }
+    if said == "true" && next.len() == 0 { fail BadPage { why: "an empty continuation token" } }
+    for c in std.bytes.of_str(next) { if c <= ' ' || c == 127 { fail BadPage { why: "a continuation token with a space or a control character" } } }
+    // What repeats the request may be missing, but not differ.
+    for (name, asked) in [("Name", bucket.clone()), ("Prefix", prefix.clone()), ("Delimiter", "/"), ("ContinuationToken", sent.clone())] {
+        if one_text(root, name)? is .Some(t) && t != asked { fail BadPage { why: "it is for another $name" } }
+    }
+    if root.inner.any(|e: Element| -> bool { e.name == "EncodingType" }) { fail BadPage { why: "keys in an encoding that wasn't asked for" } }
+    let keys: Vec<str> = []
+    let dirs: u64 = 0
+    for e in root.inner {
+        let (of, dir): (str, bool) = match e.name { "Contents" => ("Key", false), "CommonPrefixes" => ("Prefix", true), _ => continue }
+        if !is_blank(e.text) { fail BadPage { why: "text between its elements" } }
+        let .Some(key) = one_text(e, of)? else { fail BadPage { why: "${e.name} without a $of" } }
+        if !key.starts_with(prefix) { fail BadPage { why: "a name that isn't below the prefix" } }
+        if dir { dirs += 1 } else { keys.push(move key) }
+    }
+    let n: u64 = keys.len() + dirs
+    if n > MOST_NAMES { fail BadPage { why: "$n names, more than $MOST_NAMES" } }
+    // The most that the store gives in a page may be less than what was asked for.
+    if number(root, "MaxKeys")? is .Some(most) && (most > MOST_NAMES || n > most) { fail BadPage { why: "$n names, and at most $most of the $MOST_NAMES asked for" } }
+    // S3 counts a directory as one.
+    if number(root, "KeyCount")? is .Some(count) && count != n { fail BadPage { why: "it counts $count names and has $n" } }
+    Page { keys: move keys, next: move next }
+}
+
+priv fn number(e: Element, name: str) -> Option<u64> fails { BadPage } {
+    let .Some(t) = one_text(e, name)? else { return .None }
+    .Some(std.text.parse_u64(t.trim()) catch { _ => fail BadPage { why: "$name isn't a number" } })
+}
+
+/// The text of the only element `name` in `e`, or `.None` if there is no such element.
+priv fn one_text(e: Element, name: str) -> Option<str> fails { BadPage } {
+    let out: Option<str> = .None
+    for x in e.inner {
+        if x.name != name { continue }
+        if out is .Some(_) { fail BadPage { why: "more than one $name in ${e.name}" } }
+        if x.inner.len() > 0 { fail BadPage { why: "elements in $name" } }
+        out = .Some(x.text.clone())
+    }
+    out
+}
+
+// ---- XML
+//
+// Blood's scanner checks characters, names and marks. What it leaves to its callers is here: which tags match, what a prefix means,
+// one root, and references. Document types and processing instructions are refused.
+
+/// An element of the namespace of its root.
+priv struct Element {
+    /// Without its prefix.
+    priv name: str,
+    /// Its own text, without that of the elements in it.
+    priv text: str,
+    priv inner: Vec<Element>,
+}
+
+/// An element that hasn't ended.
+priv struct Open {
+    /// Its name with the prefix, which its end has to repeat.
+    priv tag: str,
+    /// How many prefixes were bound outside it.
+    priv bound: u64,
+    priv element: Element,
+}
+
+priv fn is_blank(s: str) -> bool {
+    for c in std.bytes.of_str(s) { if c != ' ' && c != '\t' && c != '\n' && c != '\r' { return false } }
+    true
+}
+
+priv fn broken(what: str) -> BadPage { BadPage { why: "it isn't well-formed XML: $what" } }
+
+/// Bytes of a token, which the scanner found to be UTF-8.
+priv fn text_of(b: [u8]) -> str fails { BadPage } { std.text.from_utf8_slice(b) catch { _ => fail broken("it isn't UTF-8") } }
+
+priv fn parse_document(body: Vec<u8>) -> Element fails { BadPage } {
+    let s: xml.Scanner = xml.Scanner.new()
+    let mark: bool = body.len() >= 3 && body[0] == 0xef && body[1] == 0xbb && body[2] == 0xbf
+    let from: u64 = if mark { 3 } else { 0 }
+    s.push(body[from..body.len()])
+    s.finish()
+    let open: Vec<Open> = []
+    let root: Option<Element> = .None
+    // What the prefixes mean here, the innermost last. The empty one is for names without.
+    let bound: Vec<(str, str)> = [("xml", XML_NAMESPACE)]
+    let space: str = ""
+    let first: bool = true
+    loop {
+        let t: xml.Token = match (s.next() catch { e => fail broken("$e") }) { .Token { token } => token, .NeedMore | .Eof => break }
+        let is_first: bool = std.mem.replace(mut first, false)
+        let done: Option<Element> = .None
+        match t.kind {
+            .Comment => {}
+            .Declaration => fail broken("a document type")
+            .Pi => {
+                if !is_first || text_of(t.qualified(s.buffer()))? != "xml" { fail broken("a processing instruction") }
+                check_declaration(text_of(t.content(s.buffer()))?)?
+            }
+            .Text | .Cdata => {
+                let raw: str = text_of(t.content(s.buffer()))?
+                if open.len() > 0 {
+                    open[open.len() - 1].element.text.push(if t.kind is .Cdata { raw } else { plain_text(raw)? })
+                } else if t.kind is .Cdata || !is_blank(raw) { fail broken("text outside its root") }
+            }
+            .StartTag | .EmptyTag => {
+                if open.len() == 0 && root is .Some(_) { fail broken("a second root") }
+                if open.len() == MOST_LEVELS { fail BadPage { why: "it has too many levels" } }
+                let before: u64 = bound.len()
+                let tag: str = text_of(t.qualified(s.buffer()))?
+                let (prefix, name): (str, str) = bind(t, s.buffer(), tag, mut bound)?
+                let own: str = meaning(bound, prefix)?
+                if open.len() == 0 {
+                    if own != "" && own != LISTING_NAMESPACE { fail BadPage { why: "another namespace" } }
+                    space = own
+                } else if own != space { fail BadPage { why: "$tag is of another namespace" } }
+                let e = Element { name: move name, text: "", inner: [] }
+                if t.kind is .EmptyTag {
+                    bound.truncate(before)
+                    done = .Some(move e)
+                } else { open.push(Open { tag: move tag, bound: before, element: move e }) }
+            }
+            .EndTag => {
+                let tag: str = text_of(t.qualified(s.buffer()))?
+                let o: Open = open.pop() catch { std.NotFound => fail broken("an end of $tag without a start") }
+                if o.tag != tag { fail broken("$tag ends where ${o.tag} has to") }
+                bound.truncate(o.bound)
+                let Open { element, .. } = move o
+                done = .Some(move element)
+            }
+        }
+        if move done is .Some(e) {
+            if open.len() > 0 { open[open.len() - 1].element.inner.push(move e) } else { root = .Some(move e) }
+        }
+    }
+    if open.len() > 0 { fail broken("${open[open.len() - 1].tag} doesn't end") }
+    match move root { .Some(e) => move e, .None => fail broken("no root") }
+}
+
+/// Adds the prefixes that the start tag `t` binds to `bound`, and checks its attributes. Returns the two parts of its name, `tag`.
+priv fn bind(t: xml.Token, buf: [u8], tag: str, mut bound: Vec<(str, str)>) -> (str, str) fails { BadPage } {
+    let others: Vec<(str, str)> = []
+    let it: xml.Attributes = t.attrs(buf)
+    while it.next(buf) is .Some(a) {
+        let raw: str = text_of(a.raw_value(buf))?
+        if raw.contains("<") { fail broken("a bad value") }
+        let value: str = plain_text(raw)?
+        let (prefix, name): (str, str) = parts_of_name(text_of(a.qualified(buf))?)?
+        if prefix != "xmlns" && (prefix != "" || name != "xmlns") {
+            others.push((move prefix, move name))
+            continue
+        }
+        let to: str = if prefix == "" { "" } else { move name }
+        if (to != "" && value == "") || to == "xmlns" || value == XMLNS_NAMESPACE || (to == "xml") != (value == XML_NAMESPACE) { fail broken("a bad namespace for the prefix $to") }
+        bound.push((move to, move value))
+    }
+    // Attributes without a prefix are in no namespace, and the scanner saw that no name is there twice.
+    let seen: Set<str> = Set.new()
+    for (prefix, name) in others {
+        if prefix != "" && !seen.insert("${meaning(bound, prefix)?} $name") { fail broken("the attribute $name twice") }
+    }
+    parts_of_name(tag)?
+}
+
+/// The prefix, if any, and the rest of a name.
+priv fn parts_of_name(name: str) -> (str, str) fails { BadPage } {
+    let at: u64 = name.find(":") ?? return ("", name.clone())
+    let rest: str = name[at + 1..name.len()].clone()
+    if at == 0 || rest.len() == 0 || rest.contains(":") || (rest.byte(0) >= '0' && rest.byte(0) <= '9') || rest.byte(0) is '-' | '.' { fail broken("the name $name") }
+    (name[0..at].clone(), move rest)
+}
+
+/// The namespace that `prefix` stands for, or empty for none.
+priv fn meaning(bound: Vec<(str, str)>, prefix: str) -> str fails { BadPage } {
+    for i in 0..bound.len() {
+        let k: u64 = bound.len() - 1 - i
+        if bound[k].0 == prefix { return bound[k].1.clone() }
+    }
+    if prefix.len() > 0 { fail broken("the prefix $prefix isn't declared") }
+    ""
+}
+
+/// Checks what is in `<?xml ... ?>`, which looks like attributes.
+priv fn check_declaration(said: str) fails { BadPage } {
+    let s: xml.Scanner = xml.Scanner.new()
+    s.push(std.bytes.of_str("<xml $said/>"))
+    s.finish()
+    let t: xml.Token = match (s.next() catch { _ => fail broken("a bad declaration") }) { .Token { token } => token, .NeedMore | .Eof => fail broken("a bad declaration") }
+    if !(t.kind is .EmptyTag) || t.end != s.buffer().len() { fail broken("a bad declaration") }
+    let it: xml.Attributes = t.attrs(s.buffer())
+    let place: u64 = 0
+    while it.next(s.buffer()) is .Some(a) {
+        let (name, value): (str, str) = (text_of(a.qualified(s.buffer()))?, text_of(a.raw_value(s.buffer()))?)
+        let at: u64 = match name { "version" => 1, "encoding" => 2, "standalone" => 3, _ => 0 }
+        let fine: bool = match at { 1 => value == "1.0", 2 => std.text.ascii_lower_str(value) == "utf-8", 3 => value == "yes" || value == "no", _ => false }
+        if !fine || at <= place || (place == 0 && at != 1) { fail broken("a declaration with $name $value") }
+        place = at
+    }
+    if place == 0 { fail broken("a declaration without a version") }
+}
+
+/// `raw` with its references resolved. The scanner's package leaves those it doesn't know as they are.
+priv fn plain_text(raw: str) -> str fails { BadPage } {
+    let rest: view str = raw[0..raw.len()]
+    while rest.contains("&") {
+        let at: u64 = rest.find("&") ?? 0
+        let end: u64 = rest[at..rest.len()].find(";") catch { std.NotFound => fail broken("a bad reference") }
+        let one: str = rest[at..at + end + 1].clone()
+        if xml.decode(std.bytes.of_str(one)) == one { fail broken("a bad reference") }
+        rest = rest[at + end + 1..rest.len()]
+    }
+    xml.decode(std.bytes.of_str(raw))
+}

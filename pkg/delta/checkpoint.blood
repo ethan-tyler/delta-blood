@@ -1,0 +1,109 @@
+/// Replay the projected actions of a classic single-file checkpoint.
+namespace delta
+
+pub struct CheckpointProtocol {
+    pub reader: i64,
+    pub writer: i64,
+    pub reader_features_present: bool = false,
+    pub writer_features: Vec<str> = [],
+    /// Whether the list is there, as an empty one is not the same as none.
+    pub writer_features_present: bool = false,
+}
+
+pub struct CheckpointMetadata {
+    pub id: str,
+    pub schema: str,
+    pub partition_columns: Vec<str>,
+    pub configuration: Vec<(str, Option<str>)>,
+    pub provider: str,
+    pub format_options: Vec<(str, Option<str>)> = [],
+}
+
+pub struct CheckpointAdd {
+    pub path: str,
+    pub size: i64,
+    pub partition_values: Vec<(str, Option<str>)>,
+    /// Optional JSON statistics text from add.stats.
+    pub stats: Option<str> = .None,
+}
+
+/// Independent columns preserve malformed mixed rows. Map entries preserve duplicate keys.
+pub struct CheckpointRow {
+    pub protocol: Option<CheckpointProtocol> = .None,
+    pub metadata: Option<CheckpointMetadata> = .None,
+    pub add: Option<CheckpointAdd> = .None,
+    pub remove: Option<str> = .None,
+    pub deletion_vector_present: bool = false,
+    pub sidecar_present: bool = false,
+    pub checkpoint_metadata_present: bool = false,
+}
+
+/// The projection may omit unneeded actions. Unsupported markers and conflicting actions must still be visible.
+priv fn validate_checkpoint_row(actions: u64, deletion_vector: bool, v2: bool) fails { Error } {
+    if v2 { fail .Unsupported { what: "Delta V2 checkpoint" } }
+    if deletion_vector { fail .Unsupported { what: "Delta deletion vectors" } }
+    if actions > 1 { fail .Corrupt { what: "multiple actions in one checkpoint row" } }
+}
+
+priv fn unique_pairs(pairs: Vec<(str, Option<str>)>, name: str) fails { Error } {
+    let seen: Set<str> = Set.new()
+    for (key, _) in pairs {
+        if !seen.insert(key.clone()) { fail .Corrupt { what: "duplicate key in checkpoint $name" } }
+    }
+}
+
+priv fn checkpoint_metadata(m: CheckpointMetadata) -> Metadata fails { Error } {
+    if m.id.len() == 0 || m.schema.len() == 0 { fail .Corrupt { what: "empty checkpoint table id or schema" } }
+    unique_pairs(m.configuration, "configuration")?
+    let mode: str = "none"
+    for (k, v) in m.configuration { if k == "delta.columnMapping.mode" { mode = if v is .Some(text) { text.clone() } else { "" } } }
+    if !std.text.eq_ignore_ascii_case(m.provider, "parquet") { fail .Unsupported { what: "Delta data format ${m.provider}" } }
+    unique_pairs(m.format_options, "format.options")?
+    if m.format_options.len() > 0 { fail .Unsupported { what: "nonempty format options" } }
+    Metadata { id: m.id.clone(), schema: m.schema.clone(), by: m.partition_columns.clone(), mode: move mode }
+}
+
+/// Tombstones don't affect the active set. A path in both sets leaves the order of its actions unknowable.
+priv fn seed_checkpoint(rows: Vec<Result<CheckpointRow, Error>>) -> Image fails { Error } {
+    let image: Image = empty_image()
+    let seen: Set<str> = Set.new()
+    for row in rows {
+        let r: CheckpointRow = match row {
+            .Ok(value) => value.clone(),
+            .Err(error) => fail error.clone(),
+        }
+        let actions: u64 = (if r.protocol is .Some(_) { 1u64 } else { 0 }) +
+            (if r.metadata is .Some(_) { 1u64 } else { 0 }) +
+            (if r.add is .Some(_) { 1u64 } else { 0 }) +
+            (if r.remove is .Some(_) { 1u64 } else { 0 })
+        validate_checkpoint_row(actions, r.deletion_vector_present, r.sidecar_present || r.checkpoint_metadata_present)?
+        if r.protocol is .Some(p) {
+            if image.reader != 0 { fail .Corrupt { what: "duplicate checkpoint protocol" } }
+            image.reader = readable(p.reader, p.writer, p.reader_features_present, p.writer_features)?
+            image.writer = p.writer
+            image.writer_features = if p.writer_features_present || p.writer_features.len() > 0 { .Some(p.writer_features.clone()) } else { .None }
+        }
+        if r.metadata is .Some(m) {
+            if image.meta is .Some(_) { fail .Corrupt { what: "duplicate checkpoint metaData" } }
+            image.meta = .Some(checkpoint_metadata(m)?)
+        }
+        if r.add is .Some(a) {
+            let path: str = file_identity(a.path)?
+            if a.size < 0 { fail .Corrupt { what: "negative checkpoint file size" } }
+            unique_pairs(a.partition_values, "partitionValues")?
+            if !seen.insert(path.clone()) { fail .Corrupt { what: "more than one checkpoint action for the file $path" } }
+            image.live.insert(path.clone(), RawFile {
+                path: move path, size: a.size.to_u64(), partition: a.partition_values.clone(),
+                num_records: if a.stats is .Some(s) { physical_count(s) } else { .None },
+            })
+        }
+        if r.remove is .Some(raw) {
+            let path: str = file_identity(raw)?
+            if !seen.insert(path.clone()) { fail .Corrupt { what: "more than one checkpoint action for the file $path" } }
+        }
+    }
+    if image.reader == 0 || image.meta is .None { fail .Corrupt { what: "checkpoint lacks protocol or metaData" } }
+    check_mode(image)?
+    note_columns(mut image)?
+    image
+}

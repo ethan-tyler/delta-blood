@@ -1,0 +1,274 @@
+/// SQL on Delta tables that map columns by name: a column is where its physical name says, or it is null. Nothing else in a
+/// file finds it, and a file that has something else there is refused.
+namespace engine
+
+priv fn map_field(name: str, typ: str, physical: str, id: i64) -> str {
+    "{\"name\":\"$name\",\"type\":\"$typ\",\"nullable\":true,\"metadata\":{\"delta.columnMapping.id\":$id,\"delta.columnMapping.physicalName\":\"$physical\"}}"
+}
+
+priv fn mapped_schema(fields: Vec<str>) -> str { "{\"type\":\"struct\",\"fields\":[${std.text.join(fields, ",")}]}" }
+
+/// Metadata for [[commit_in]].
+priv fn mapped_meta(fields: Vec<str>, by: str = "", mode: str = "name") -> str {
+    "{'metaData':{'id':'t','format':{'provider':'parquet'},'schemaString':'${mapped_schema(fields).replace("\"", "\\'")}','partitionColumns':[$by],'configuration':{'delta.columnMapping.mode':'$mode'}}}"
+}
+
+priv const TWO_FIVE: str = "{'protocol':{'minReaderVersion':2,'minWriterVersion':5}}"
+
+/// Adds file `name` of `d` with the partition values `part`.
+priv fn mapped_add(d: str, name: str, part: str = "", more: str = "") -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    "{'add':{'path':'$name.parquet','partitionValues':{$part},'size':${std.sys.Fs.read("$d/$name.parquet")?.len()},'modificationTime':1,'dataChange':true$more}}"
+}
+
+/// Writes the rows of `query` to file `name` of the table in `d`.
+priv fn mapped_file(d: str, name: str, query: str) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error, objstore.StoreError, std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$d/_delta_log")?
+    let _ = told_in(d, "copy ($query) to '$d/$name.parquet'")?
+}
+
+/// Why a scan refuses `text`, with the column it is about.
+priv fn column_refusal(d: str, text: str, off: u64) -> str needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { objstore.StoreError } {
+    let rows: Vec<str> = told_in(d, text, off) catch {
+        Error.Scan { error: .Column { name, why } } => return "$name $why"
+        objstore.StoreError.Local { path } => fail .Local { path: path.clone() }
+        _ => return "something else"
+    }
+    "nothing: ${std.text.join(rows, ";")}"
+}
+
+test "a Delta table that starts to map, renames, drops and adds again keeps each version's columns apart" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = files_dir()
+        mapped_file(d, "a", "select i::bigint as id, i::bigint * 10 as x from range(1, 3) t(i)")?
+        // Under the names that the columns have in SQL, there is something else.
+        mapped_file(d, "b", "select 3::bigint as id, 99::bigint as x, 'wrong' as part, 'worse' as region, 30::bigint as c9")?
+        let (id, x, part): (str, str, str) = (map_field("id", "long", "id", 1), map_field("x", "long", "x", 2), map_field("part", "string", "part", 3))
+        let area: str = map_field("region", "string", "part", 3)
+        commit_in(d, 0, ["{'protocol':{'minReaderVersion':1,'minWriterVersion':2}}", mapped_meta([id.clone(), x.clone(), part.clone()], "'part'", "none"), mapped_add(d, "a", "'part':'p0'")?])?
+        commit_in(d, 1, [mapped_meta([id.clone(), x.clone(), part.clone()], "'part'"), TWO_FIVE.clone()])?
+        commit_in(d, 2, [mapped_meta([id.clone(), map_field("y", "long", "x", 2), area.clone()], "'region'")])?
+        commit_in(d, 3, [mapped_meta([id.clone(), area.clone()], "'region'")])?
+        let last: Vec<str> = [map_field("x", "long", "c9", 4), id.clone(), area.clone()]
+        commit_in(d, 4, [mapped_add(d, "b", "'part':'p1'")?, mapped_meta(last, "'region'")])?
+        let state = delta_state(d, 4)?
+        let rounds: Vec<(str, Vec<u64>)> = [("commits", [0, 1, 2, 3, 4]), ("a checkpoint", [4])]
+        for (how, versions) in rounds {
+            if how == "a checkpoint" {
+                let (a, b): (u64, u64) = (std.sys.Fs.read("$d/a.parquet")?.len(), std.sys.Fs.read("$d/b.parquet")?.len())
+                let _ = told_in(d, "copy (select case when i = 0 then {'minReaderVersion': 2, 'minWriterVersion': 5} end as protocol, case when i = 1 then {'id': 't', 'schemaString': '${mapped_schema(last)}', 'partitionColumns': ['region'], 'configuration': map(['delta.columnMapping.mode'], ['name']), 'format': {'provider': 'parquet'}} end as \"metaData\", case i when 2 then {'path': 'a.parquet', 'size': $a, 'partitionValues': map(['part'], ['p0'])} when 3 then {'path': 'b.parquet', 'size': $b, 'partitionValues': map(['part'], ['p1'])} end as add from range(4) t(i)) to '$d/_delta_log/00000000000000000004.checkpoint.parquet'")?
+                for v in 0..5u64 { std.sys.Fs.remove("$d/_delta_log/0000000000000000000$v.json")? }
+                assert delta_state(d, 4)? == state
+            }
+            for off in [0u64, std.u64.MAX] {
+                for v in versions {
+                    let t: str = "read_delta('$d', version => $v)"
+                    let all: Vec<str> = told_in(d, "select * from $t order by id", off)?
+                    assert all == (if v < 3 { ["1|10|p0", "2|20|p0"] } else if v == 3 { ["1|p0", "2|p0"] } else { ["NULL|1|p0", "NULL|2|p0", "30|3|p1"] })
+                    if v == 2 {
+                        assert told_in(d, "select y from $t where region = 'p0' and y > 15", off)? == ["20"]
+                        assert told_in(d, "select a.id, a.y, b.x from $t a join read_delta('$d') b on a.id = b.id order by 1", off)? == ["1|10|NULL", "2|20|NULL"]
+                    }
+                }
+                let t: str = "read_delta('$d')"
+                assert told_in(d, "select id from $t where x = 10 or x = 99", off)? == []
+                assert told_in(d, "select id from $t where x is null order by id", off)? == ["1", "2"]
+                assert told_in(d, "select id from $t where x < 50", off)? == ["3"]
+                assert told_in(d, "select count(*), count(x), sum(x), min(x), max(x) from $t", off)? == ["3|1|30|30|30"]
+                assert told_in(d, "select x, count(*) from $t group by x order by x nulls last", off)? == ["30|1", "NULL|2"]
+                assert told_in(d, "select x from $t where x is not null order by x desc limit 1", off)? == ["30"]
+                assert told_in(d, "select region, count(*) from $t where region <> 'wrong' group by region order by 1", off)? == ["p0|2", "p1|1"]
+            }
+        }
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
+test "neither ids nor case, a group's field or the name in SQL stand in for a Delta column's physical name" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = files_dir()
+        // An Iceberg table's file has field ids: 1 is p, 2 is q. The mapping has them the other way round.
+        let _ = told_in(d, "create table own (p bigint, q bigint)")?
+        let _ = told_in(d, "insert into own values (1, 2)")?
+        let made: str = told_in(d, "select distinct filename from '$d/own/data/**/*.parquet'")?[0].clone()
+        std.sys.Fs.make_dir_all("$d/_delta_log")?
+        std.sys.Fs.write("$d/ids.parquet", std.sys.Fs.read(made)?)?
+        commit_in(d, 0, [TWO_FIVE.clone(), mapped_meta([map_field("x", "long", "q", 1), map_field("y", "long", "p", 2), map_field("z", "long", "r", 3)]), mapped_add(d, "ids")?])?
+        for off in [0u64, std.u64.MAX] {
+            assert told_in(d, "select x, y, z from read_delta('$d')", off)? == ["2|1|NULL"]
+            assert told_in(d, "select y from read_delta('$d') where x = 2 and z is null", off)? == ["1"]
+        }
+        mapped_file(d, "case", "select 1::bigint as id, 7::bigint as \"P.V\", 8::bigint as v")?
+        mapped_file(d, "group", "select 2::bigint as id, {'v': 7::bigint} as p, 8::bigint as v")?
+        mapped_file(d, "both", "select 3::bigint as id, {'v': 7::bigint} as p, 5::bigint as \"p.v\", 8::bigint as v")?
+        commit_in(d, 0, [TWO_FIVE.clone(), mapped_meta([map_field("v", "long", "p.v", 5), map_field("id", "long", "id", 6)]), mapped_add(d, "case")?, mapped_add(d, "group")?, mapped_add(d, "both")?])?
+        for off in [0u64, std.u64.MAX] {
+            assert told_in(d, "select id, v from read_delta('$d') order by id", off)? == ["1|NULL", "2|NULL", "3|5"]
+            assert told_in(d, "select id from read_delta('$d') where v > 0", off)? == ["3"]
+            assert told_in(d, "select id from read_delta('$d') where v = 7 or v = 8", off)? == []
+        }
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
+/// Where the footer in `bytes` has `name` as a string: once in the schema and then once for each chunk of the column.
+priv fn strings_at(bytes: [u8], name: str) -> Vec<u64> {
+    let needle: Vec<u8> = [name.len().to_u8()]
+    for i in 0..name.len() { needle.push(name.byte(i)) }
+    let out: Vec<u64> = []
+    let from: u64 = 0
+    while from < bytes.len() {
+        let at: u64 = std.bytes.find(bytes, from, bytes.len(), needle)
+        if at >= bytes.len() { break }
+        out.push(at + 1)
+        from = at + 1
+    }
+    out
+}
+
+/// Writes `name` over what `bytes` has at `at`.
+priv fn put_name(mut bytes: Vec<u8>, at: u64, name: str) { for i in 0..name.len() { bytes[at + i] = name.byte(i) } }
+
+test "a Delta file whose column isn't exactly the mapped one is refused if the query reads it" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = files_dir()
+        let t: str = "read_delta('$d')"
+        for (value, typ, how) in [
+            ("5::integer", "long", "of another type than BIGINT"), ("5::bigint", "integer", "of another type than INTEGER"),
+            ("'5'", "long", "of another type than BIGINT"), ("5::bigint", "string", "of another type than VARCHAR"),
+            ("5::integer", "date", "of another type than DATE"), ("date '2000-01-01'", "integer", "of another type than INTEGER"),
+            ("5::integer", "boolean", "of another type than BOOLEAN"),
+            ("{'v': 5::bigint}", "long", "a group"), ("[5::bigint]", "long", "a group"),
+        ] {
+            mapped_file(d, "f", "select 1::bigint as id, $value as pppp")?
+            for stats in ["", ",'stats':'{\\'numRecords\\':1}'"] {
+                commit_in(d, 0, [TWO_FIVE.clone(), mapped_meta([map_field("id", "long", "id", 1), map_field("v", typ, "pppp", 2)]), mapped_add(d, "f", "", stats)?])?
+                for off in [0u64, std.u64.MAX] {
+                    assert column_refusal(d, "select v from $t", off)?.starts_with("v is $how in ")
+                    assert column_refusal(d, "select id from $t where v is null", off)?.starts_with("v is $how in ")
+                    assert told_in(d, "select id from $t", off)? == ["1"]
+                    assert told_in(d, "select count(*) from $t", off)? == ["1"]
+                }
+            }
+            // As a partition column, its value is the log's, and what the file has doesn't matter.
+            let part: str = match typ { "date" => "2001-02-03", "boolean" => "true", _ => "6" }
+            commit_in(d, 0, [TWO_FIVE.clone(), mapped_meta([map_field("id", "long", "id", 1), map_field("v", typ, "pppp", 2)], "'v'"), mapped_add(d, "f", "'pppp':'$part'")?])?
+            for off in [0u64, std.u64.MAX] { assert told_in(d, "select id, v from $t where v is not null", off)? == ["1|$part"] }
+        }
+        // Each of the types under its own name is read.
+        mapped_file(d, "f", "select 5::bigint as a1, 6::integer as a2, 'é' as a3, true as a4, date '2000-02-29' as a5")?
+        commit_in(d, 0, [TWO_FIVE.clone(), mapped_meta([map_field("v5", "date", "a5", 1), map_field("v4", "boolean", "a4", 2), map_field("v3", "string", "a3", 3), map_field("v2", "integer", "a2", 4), map_field("v1", "long", "a1", 5)]), mapped_add(d, "f")?])?
+        for off in [0u64, std.u64.MAX] {
+            assert told_in(d, "select * from $t", off)? == ["2000-02-29|true|é|6|5"]
+            assert told_in(d, "select v1 from $t where v2 = 6 and v3 = 'é' and v4 and v5 > date '2000-01-01'", off)? == ["5"]
+        }
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
+/// What each of `queries` gives, twice over, in one session that keeps footers: its rows, or the column it is refused for.
+priv fn in_one_session(d: str, queries: Vec<str>) -> Vec<str> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error, objstore.StoreError } {
+    let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
+    defer pool.close()
+    let lake: Lake = Lake.folder(d)
+    let out: Vec<str> = []
+    for _ in 0..2 {
+        for q in queries {
+            let got: str = rows_of(q, mut lake, pool) catch {
+                Error.Scan { error: .Column { name, .. } } => "refused: $name"
+                _ => "something else"
+            }
+            out.push(got)
+        }
+    }
+    out
+}
+
+test "a Delta file that has a mapped name twice, repeated or with another column's chunk is refused, also with a footer from before" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = files_dir()
+        mapped_file(d, "whole", "select 1::bigint as pppp, 2::bigint as qqqq, 3::bigint as rrrr")?
+        let bytes: Vec<u8> = std.sys.Fs.read("$d/whole.parquet")?
+        let (p, q): (Vec<u64>, Vec<u64>) = (strings_at(bytes, "pppp"), strings_at(bytes, "qqqq"))
+        assert p.len() == 2 && q.len() == 2
+        for (how, why) in [("whole", "nothing: 1"), ("twice", "v is there more than once in "), ("repeated", "v is repeated in "), ("swapped", "v has another column's data in its place in ")] {
+            let changed: Vec<u8> = bytes.clone()
+            match how {
+                "twice" => { put_name(mut changed, q[0], "pppp"); put_name(mut changed, q[1], "pppp") }
+                "repeated" => {
+                    // The field before the name is the repetition, whose number 1 becomes 2.
+                    assert changed[p[0] - 4] == 0x25 && changed[p[0] - 3] == 2 && changed[p[0] - 2] == 0x18
+                    changed[p[0] - 3] = 4
+                }
+                "swapped" => { put_name(mut changed, p[1], "qqqq"); put_name(mut changed, q[1], "pppp") }
+                _ => {}
+            }
+            std.sys.Fs.write("$d/$how.parquet", changed)?
+            commit_in(d, 0, [TWO_FIVE.clone(), mapped_meta([map_field("v", "long", "pppp", 1), map_field("w", "long", "rrrr", 2)]), mapped_add(d, how)?])?
+            for off in [0u64, std.u64.MAX] {
+                assert column_refusal(d, "select v from read_delta('$d')", off)?.starts_with(why)
+                assert told_in(d, "select w from read_delta('$d')", off)? == ["3"]
+            }
+            // Reading the file by itself first leaves a footer without the names of chunks. Only a file with sound names is read so.
+            let alone: Vec<str> = if how is "whole" | "swapped" { ["select rrrr from read_parquet('$d/$how.parquet')"] } else { [] }
+            let mapped_only: Vec<str> = ["select w from read_delta('$d')", "select v from read_delta('$d') where v = 1"]
+            let queries: Vec<str> = alone.clone()
+            queries.append_cloned(mapped_only)
+            let v: str = if how == "whole" { "1" } else { "refused: v" }
+            let once: Vec<str> = if queries.len() == 3 { ["3", "3", v] } else { ["3", v] }
+            let twice: Vec<str> = once.clone()
+            twice.append_cloned(once)
+            assert in_one_session(d, queries)? == twice
+        }
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
+test "a Delta checkpoint tells a protocol without writer features from one with none" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = files_dir()
+        std.sys.Fs.make_dir_all("$d/_delta_log")?
+        let schema: str = mapped_schema([map_field("v", "long", "c1", 1)])
+        for (writer, features, mode, why) in [
+            (5u64, "null::varchar[]", "name", "nothing: 0"), (6, "null::varchar[]", "name", "nothing: 0"), (7, "['columnMapping']", "name", "nothing: 0"),
+            (5, "[]::varchar[]", "name", "corrupt: writerFeatures with minWriterVersion 5"),
+            (7, "null::varchar[]", "name", "corrupt: no writerFeatures with minWriterVersion 7"),
+            (7, "[]::varchar[]", "name", "unsupported: Delta column mapping without its writer feature"),
+            (5, "null::varchar[]", "id", "unsupported: Delta column mapping mode id"),
+        ] {
+            let _ = told_in(d, "copy (select case when i = 0 then {'minReaderVersion': 2, 'minWriterVersion': $writer, 'writerFeatures': $features} end as protocol, case when i = 1 then {'id': 't', 'schemaString': '$schema', 'partitionColumns': []::varchar[], 'configuration': map(['delta.columnMapping.mode'], ['$mode']), 'format': {'provider': 'parquet'}} end as \"metaData\" from range(2) t(i)) to '$d/_delta_log/00000000000000000000.checkpoint.parquet'")?
+            assert delta_refusal(d, "select count(*) from read_delta('$d')")? == why
+        }
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
+test "SQL gets no rows of a Delta table where a new column has an old one's physical name" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = files_dir()
+        mapped_file(d, "a", "select 1::bigint as c_id, 10::bigint as p")?
+        let (id, x): (str, str) = (map_field("id", "long", "c_id", 1), map_field("x", "long", "p", 2))
+        let first: Vec<str> = [id.clone(), x.clone()]
+        let stats: str = ",'stats':'{\\'numRecords\\':1,\\'minValues\\':{\\'p\\':10},\\'maxValues\\':{\\'p\\':10}}'"
+        commit_in(d, 0, [TWO_FIVE.clone(), mapped_meta(first), mapped_add(d, "a", "", stats)?])?
+        commit_in(d, 1, [mapped_meta([id.clone()])])?
+        for how in ["commits", "a checkpoint"] {
+            if how == "a checkpoint" {
+                let size: u64 = std.sys.Fs.read("$d/a.parquet")?.len()
+                let _ = told_in(d, "copy (select case when i = 0 then {'minReaderVersion': 2, 'minWriterVersion': 5} end as protocol, case when i = 1 then {'id': 't', 'schemaString': '${mapped_schema(first)}', 'partitionColumns': []::varchar[], 'configuration': map(['delta.columnMapping.mode'], ['name']), 'format': {'provider': 'parquet'}} end as \"metaData\", case when i = 2 then {'path': 'a.parquet', 'size': $size, 'partitionValues': map([]::varchar[], []::varchar[])} end as add from range(3) t(i)) to '$d/_delta_log/00000000000000000000.checkpoint.parquet'")?
+                std.sys.Fs.remove("$d/_delta_log/00000000000000000000.json")?
+            }
+            commit_in(d, 2, [mapped_meta([id.clone(), map_field("x", "long", "p", 3)])])?
+            for off in [0u64, std.u64.MAX] {
+                assert told_in(d, "select * from read_delta('$d', version => 0)", off)? == ["1|10"]
+                assert told_in(d, "select * from read_delta('$d', version => 1)", off)? == ["1"]
+            }
+            for text in ["select x from read_delta('$d')", "select id from read_delta('$d')", "select count(*) from read_delta('$d')", "select id from read_delta('$d') where x = 11"] {
+                assert delta_refusal(d, text)? == "corrupt: the Delta physical name p for the column mapping ids 2 and 3"
+            }
+            // With a name of its own, the new column has none of the old values.
+            commit_in(d, 2, [mapped_meta([id.clone(), map_field("x", "long", "p2", 3)])])?
+            for off in [0u64, std.u64.MAX] { assert told_in(d, "select * from read_delta('$d')", off)? == ["1|NULL"] }
+        }
+        std.sys.Fs.remove_tree(d)?
+    }
+}

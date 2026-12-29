@@ -1,0 +1,12 @@
+/// What can be wrong with a Delta log. It names neither the engine's error types nor the table's place: the adapter adds both.
+namespace delta
+
+pub enum Error {
+    /// The log contradicts itself or the protocol.
+    Corrupt { what: str }
+    /// The table may be fine, but this reader can't answer for it.
+    Unsupported { what: str }
+    /// There is no log entry at all.
+    NoTable
+    NoVersion { version: i64 }
+}

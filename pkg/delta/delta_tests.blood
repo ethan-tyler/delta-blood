@@ -1,0 +1,714 @@
+/// Protocol and scan-contract tests independent of the CLI fixtures.
+namespace delta
+
+test "a Delta checkpoint covers its own version and earlier log entries" {
+    let found: Vec<str> = [
+        "00000000000000000002.json",
+        "_last_checkpoint",
+        "00000000000000000001.checkpoint.parquet",
+        "00000000000000000003.crc",
+        "00000000000000000000.00000000000000000003.compacted.json",
+    ]
+    let plan = plan_log(found, .None)?
+    assert plan.version == 2 && plan.commits == [LogEntry { version: 2, index: 0 }]
+    assert plan.checkpoint == .Some(LogEntry { version: 1, index: 2 })
+    assert plan_log(found, .Some(1))?.commits.len() == 0
+    assert (try plan_log(found, .Some(0))) is .Err(.NoVersion { version: 0 })
+}
+
+test "an explicit Delta read ignores later gaps while latest fails" {
+    let found: Vec<str> = ["00000000000000000000.json", "00000000000000000002.json"]
+    assert (try plan_log(found, .None)) is .Err(_)
+    assert plan_log(found, .Some(0))?.commits == [LogEntry { version: 0, index: 0 }]
+}
+
+test "a Delta checkpoint with a UUID or in parts is only passed over where the version is complete without it" {
+    let commits: Vec<str> = ["00000000000000000000.json", "00000000000000000001.json", "00000000000000000002.json"]
+    for other in ["00000000000000000001.checkpoint.0000000001.0000000002.parquet", "00000000000000000001.checkpoint.80a083e8-7026-4e79-81be-64bd76c43a11.parquet", "00000000000000000001.checkpoint.80a083e8-7026-4e79-81be-64bd76c43a11.json"] {
+        let whole: Vec<str> = commits.clone()
+        whole.push(other.clone())
+        let plan = plan_log(whole, .None)?
+        assert plan.version == 2 && plan.checkpoint is .None && plan.commits == [LogEntry { version: i.to_i64(), index: i } for i in 0..3u64]
+        // Without the commits that it stands for, or as the newest entry, only it has the state.
+        assert (try plan_log([other.clone(), "00000000000000000002.json"], .None)) is .Err(.Unsupported { .. })
+        assert (try plan_log([commits[0].clone(), other.clone()], .None)) is .Err(.Unsupported { .. })
+        // A classic checkpoint after it does, too.
+        assert plan_log([other.clone(), "00000000000000000002.checkpoint.parquet"], .None)?.commits.len() == 0
+    }
+}
+
+test "a gap after a Delta checkpoint fails, and one before it doesn't matter" {
+    let found: Vec<str> = ["00000000000000000000.json", "00000000000000000002.checkpoint.parquet", "00000000000000000003.json", "00000000000000000005.json"]
+    assert (try plan_log(found, .None)) is .Err(.Corrupt { .. })
+    assert (try plan_log(found, .Some(4))) is .Err(.Corrupt { .. })
+    assert (try plan_log(found, .Some(1))) is .Err(.Corrupt { .. })
+    let plan = plan_log(found, .Some(3))?
+    assert plan.checkpoint == .Some(LogEntry { version: 2, index: 1 }) && plan.commits == [LogEntry { version: 3, index: 2 }]
+}
+
+priv fn seeded() -> Image {
+    Image { reader: 1, meta: .Some(Metadata { id: "id", schema: "{}", by: [] }), live: Map.new() }
+}
+
+test "dataChange false replaces files regardless of action order" {
+    let before: str = "{\"add\":{\"path\":\"a\",\"partitionValues\":{},\"size\":4,\"modificationTime\":1,\"dataChange\":true}}"
+    let remove: str = "{\"remove\":{\"path\":\"a\",\"dataChange\":false}}"
+    let add: str = "{\"add\":{\"path\":\"b\",\"partitionValues\":{},\"size\":4,\"modificationTime\":2,\"dataChange\":false}}"
+    for actions in ["$remove\n$add", "$add\r\n$remove\r\n"] {
+        let s = seeded()
+        replay(mut s, before)?
+        replay(mut s, actions)?
+        assert s.live.len() == 1 && s.live.contains("b")
+    }
+}
+
+test "unsupported readers and ambiguous actions cannot produce a Delta snapshot" {
+    for bad in [
+        "{\"protocol\":{\"minReaderVersion\":2,\"minWriterVersion\":5}}",
+        "{\"protocol\":{\"minReaderVersion\":1,\"minReaderVersion\":3,\"minWriterVersion\":7}}",
+        "{\"remove\":{\"path\":\"x\",\"deletionVector\":{},\"dataChange\":true}}",
+        "{\"remove\":{\"path\":\"x\",\"dataChange\":true}}\n{\"remove\":{\"path\":\"x\",\"dataChange\":true}}",
+        "{\"commitInfo\":{}} garbage",
+        "{\"add\":{\"path\":\"x\",\"partitionValues\":{},\"size\":-1,\"modificationTime\":1,\"dataChange\":true}}",
+    ] {
+        let s = seeded()
+        assert (try replay(mut s, bad)) is .Err(_)
+    }
+}
+
+test "a malformed or incomplete Delta commit is refused as a whole" {
+    let start: str = "{\"protocol\":{\"minReaderVersion\":1,\"minWriterVersion\":2}}"
+    let meta: str = "{\"metaData\":{\"id\":\"t\",\"format\":{\"provider\":\"parquet\"},\"schemaString\":\"{}\",\"partitionColumns\":[],\"configuration\":{}}}"
+    let whole = empty_image()
+    replay(mut whole, "$start\n$meta")?
+    for bad in [
+        "", start.clone(), meta.clone(), "$start\n\n$meta", "$start\n${meta[0..meta.len() - 1]}", "$start\n$start\n$meta", "$start\n$meta\n$meta", "$start$meta",
+        "$start\n${meta.replace("parquet", "orc")}",
+        "$start\n${meta.replace("\"configuration\":{}", "\"configuration\":{\"delta.columnMapping.mode\":\"name\"}")}",
+        "$start\n$meta\n{\"add\":{\"path\":\"x\",\"dataChange\":true}}",
+        "$start\n$meta\n{\"sidecar\":{\"path\":\"x\"}}",
+    ] {
+        let s = empty_image()
+        assert (try replay(mut s, bad)) is .Err(_)
+    }
+}
+
+test "a Delta writer feature and extra actions do not create files" {
+    let s = seeded()
+    replay(mut s, "{\"protocol\":{\"minReaderVersion\":1,\"minWriterVersion\":7,\"writerFeatures\":[\"appendOnly\"]}}\n{\"extraAction\":{}}\n{\"cdc\":{\"path\":\"changes\"}}")?
+    assert s.live.len() == 0
+}
+
+test "Delta partition values are typed in metadata order and empty strings are null" {
+    let s = seeded()
+    replay(mut s, "{\"add\":{\"path\":\"p\",\"partitionValues\":{\"other\":\"\",\"n\":\"45\"},\"size\":3,\"modificationTime\":1,\"dataChange\":true}}")?
+    let fields = schema_fields("{\"type\":\"struct\",\"fields\":[{\"name\":\"n\",\"type\":\"integer\",\"nullable\":true},{\"name\":\"other\",\"type\":\"string\",\"nullable\":true}]}")?
+    assert partition_of(s.live.get("p")?, fields, [0, 1])? == [.Int(45), .Null]
+}
+
+test "spellings of one Delta path have one identity, each escape decoded once" {
+    for same in ["city=Zürich/a b.parquet", "city=Z%C3%BCrich/a%20b.parquet", "city%3dZ%c3%bcrich/%61%20b%2eparquet"] {
+        assert file_identity(same)? == "city=Zürich/a b.parquet"
+    }
+    assert file_identity("x%252Fy/a%20b+c.parquet")? == "x%2Fy/a b+c.parquet"
+    assert file_identity("city=Z%25C3%25BCrich/a")? == "city=Z%C3%BCrich/a"
+    assert file_identity("a%3Fb%23c")? == "a?b#c"
+    // Bytes decide: this is a u with a combining diaeresis.
+    assert file_identity("city=Zu%CC%88rich")? != file_identity("city=Zürich")?
+}
+
+/// Why a commit is refused on top of an empty table.
+priv fn replay_refusal(doc: str) -> str {
+    let s = seeded()
+    replay(mut s, doc) catch {
+        Error.Corrupt { what } => return "corrupt: $what"
+        Error.Unsupported { what } => return "unsupported: $what"
+        Error.NoTable | Error.NoVersion { .. } => return "no table or version"
+    }
+    "nothing"
+}
+
+priv fn file_line(kind: str, path: str) -> str {
+    let more: str = if kind == "add" { ",\"partitionValues\":{},\"size\":4,\"modificationTime\":1" } else { "" }
+    "{\"$kind\":{\"path\":\"$path\",\"dataChange\":true$more}}"
+}
+
+test "Delta paths outside the table's plain layout are refused in adds and removes" {
+    for bad in ["", "/x", "x/", "a//b", "./a", "a/../x", "a/%2e%2e/x", "%2E/a", "file:/d", "file:///t/a", "s3://bucket/path", "a%2Fb", "a%5Cb", "C%3A/a", "a%00", "a?b", "a#b", "a%", "a%2", "a%zz", "a%FF"] {
+        assert (try file_identity(bad)) is .Err(_)
+        for kind in ["add", "remove"] {
+            let s = seeded()
+            assert (try replay(mut s, file_line(kind, bad.replace("\\", "\\\\")))) is .Err(_)
+        }
+    }
+}
+
+test "a Delta remove and a second add find an active file under another spelling" {
+    for (first, second) in [("city=Zürich/a", "city=Z%C3%BCrich/a"), ("city=Z%C3%BCrich/a", "city=Zürich/a")] {
+        let s = seeded()
+        replay(mut s, file_line("add", first))?
+        replay(mut s, file_line("add", second).replace("\"size\":4", "\"size\":5"))?
+        assert s.live.len() == 1 && s.live.get("city=Zürich/a")?.size == 5
+        replay(mut s, file_line("remove", first))?
+        assert s.live.len() == 0
+    }
+}
+
+test "a Delta commit that acts twice on one file is refused under any spelling and in any order" {
+    for (a, b) in [("add", "add"), ("add", "remove"), ("remove", "add"), ("remove", "remove")] {
+        assert replay_refusal("${file_line(a, "city=Zürich/a")}\n${file_line(b, "city=Z%C3%BCrich/a")}") == "corrupt: Delta line 2: more than one action for the file city=Zürich/a"
+    }
+}
+
+test "a catalog-managed Delta table is refused even with a protocol that can't have the feature" {
+    for name in ["catalogManaged", "catalogOwned-preview"] {
+        for writer in [2u64, 7] {
+            assert replay_refusal("{\"protocol\":{\"minReaderVersion\":1,\"minWriterVersion\":$writer,\"writerFeatures\":[\"$name\"]}}") == "unsupported: Delta line 1: a catalog-managed Delta table"
+        }
+    }
+}
+
+priv const CONTRACT_SCHEMA: str = "{\"type\":\"struct\",\"fields\":[{\"name\":\"n\",\"type\":\"integer\",\"nullable\":false},{\"name\":\"day\",\"type\":\"date\",\"nullable\":true},{\"name\":\"city\",\"type\":\"string\",\"nullable\":true},{\"name\":\"big\",\"type\":\"long\",\"nullable\":true},{\"name\":\"ok\",\"type\":\"boolean\",\"nullable\":true}]}"
+priv const PROTOCOL_JSON: str = "{\"protocol\":{\"minReaderVersion\":1,\"minWriterVersion\":2}}"
+priv const CONTRACT_PARTS: str = "[\"city\",\"ok\",\"big\",\"day\",\"n\"]"
+
+priv fn contract_meta() -> str {
+    "{\"metaData\":{\"id\":\"table\",\"format\":{\"provider\":\"parquet\"},\"schemaString\":\"${CONTRACT_SCHEMA.replace("\"", "\\\"")}\",\"partitionColumns\":$CONTRACT_PARTS,\"configuration\":{}}}"
+}
+
+priv fn base_rows() -> Vec<Result<CheckpointRow, Error>> {
+    [
+        .Ok(CheckpointRow { protocol: .Some(CheckpointProtocol { reader: 1, writer: 2 }) }),
+        .Ok(CheckpointRow { metadata: .Some(CheckpointMetadata {
+            id: "table", schema: CONTRACT_SCHEMA, partition_columns: ["city", "ok", "big", "day", "n"],
+            provider: "parquet", configuration: [],
+        }) }),
+    ]
+}
+
+priv fn contract_add(path: str, day: str = "1969-12-31") -> str {
+    "{\"add\":{\"path\":\"$path\",\"size\":23,\"modificationTime\":0,\"dataChange\":true,\"partitionValues\":{\"n\":\"-2147483648\",\"day\":\"$day\",\"city\":\"\",\"big\":\"-9223372036854775808\",\"ok\":\"TrUe\"}}}"
+}
+
+test "the published Delta snapshot agrees for JSON history and a projected checkpoint with a tail" {
+    let full = plan_log(["00000000000000000001.json", "00000000000000000000.json"], .Some(1))?
+    let commits = full.commits()
+    let tail: str = "${file_line("remove", "city=Z%C3%BCrich/old")}\n${contract_add("new", "2000-02-29")}"
+    let state = start_replay(move full, .None)?
+    state = Replay.apply(move state, commits[0], "$PROTOCOL_JSON\n${contract_meta()}\n${contract_add("city=Zürich/old")}\n${contract_add("city=Z%C3%BCrich/kept%2520file")}")?
+    state = Replay.apply(move state, commits[1], tail)?
+    let json = Replay.finish(move state)?
+
+    let plan = plan_log(["00000000000000000001.json", "00000000000000000000.checkpoint.parquet"], .None)?
+    let .Some(base) = plan.checkpoint() else { assert false; return }
+    let rows = base_rows()
+    for path in ["city=Z%C3%BCrich/old", "city=Zürich/kept%2520file"] {
+        rows.push(.Ok(CheckpointRow { add: .Some(CheckpointAdd { path: path.clone(), size: 23, partition_values: [
+            ("city", .None), ("big", .Some("-9223372036854775808")), ("day", .Some("1969-12-31")),
+            ("ok", .Some("TrUe")), ("n", .Some("-2147483648")),
+        ] }) }))
+    }
+    rows.push(.Ok(CheckpointRow { remove: .Some("old%2Etombstone") }))
+    rows.push(.Ok(CheckpointRow {}))
+    let commits = plan.commits()
+    let state = start_replay(move plan, .Some((base, rows)))?
+    state = Replay.apply(move state, commits[0], tail)?
+    let snapshot = Replay.finish(move state)?
+
+    assert json.table_id() == "table" && snapshot.table_id() == json.table_id()
+    assert json.version() == 1 && snapshot.version() == json.version()
+    assert snapshot.fields() == json.fields()
+    assert [f.name.clone() for f in snapshot.fields()] == ["n", "day", "city", "big", "ok"]
+    assert !snapshot.fields()[0].nullable && snapshot.fields()[1].typ == .Date
+    assert snapshot.partition_fields() == [2, 4, 3, 1, 0] && snapshot.partition_fields() == json.partition_fields()
+    let files = snapshot.files()
+    assert files.len() == 2
+    for f in json.files() { assert files.contains(f) }
+    for f in files {
+        let day: i64 = if f.path == "new" { 11016 } else { -1 }
+        assert f.path == "new" || f.path == "city=Zürich/kept%20file"
+        assert f.size == 23 && f.partition == [.Null, .Bool(true), .Long(std.i64.MIN), .Date(day), .Int(std.i32.MIN)]
+    }
+}
+
+test "Delta replay requires the selected checkpoint and every ordered commit exactly once" {
+    let names: Vec<str> = ["00000000000000000002.json", "00000000000000000000.checkpoint.parquet", "00000000000000000001.json"]
+    let plan = plan_log(names, .None)?
+    let .Some(base) = plan.checkpoint() else { assert false; return }
+    let commits = plan.commits()
+    let bad = LogEntry { version: base.version, index: 0 }
+    assert (try start_replay(plan_log(names, .None)?, .Some((bad, base_rows())))) is .Err(.Corrupt { .. })
+    assert (try start_replay(plan_log(names, .None)?, .None)) is .Err(.Corrupt { .. })
+    assert (try start_replay(plan_log(names, .Some(0))?, .Some((base, [])))) is .Err(.Corrupt { what: "checkpoint lacks protocol or metaData" })
+    assert (try start_replay(plan_log(["00000000000000000000.json"], .None)?, .Some((base, base_rows())))) is .Err(.Corrupt { .. })
+    let s = start_replay(plan_log(names, .None)?, .Some((base, base_rows())))?
+    assert (try Replay.apply(move s, commits[1], "{\"commitInfo\":{}}")) is .Err(.Corrupt { .. })
+    let s = start_replay(plan_log(names, .None)?, .Some((base, base_rows())))?
+    let s = Replay.apply(move s, commits[0], "{\"commitInfo\":{}}")?
+    assert (try Replay.finish(move s)) is .Err(.Corrupt { what: "missing planned Delta commit 2" })
+    let s = start_replay(plan_log(names, .None)?, .Some((base, base_rows())))?
+    let s = Replay.apply(move s, commits[0], "{\"commitInfo\":{}}")?
+    assert (try Replay.apply(move s, commits[0], "{\"commitInfo\":{}}")) is .Err(.Corrupt { .. })
+    let s = start_replay(move plan, .Some((base, base_rows())))?
+    let s = Replay.apply(move s, commits[0], "{\"commitInfo\":{}}")?
+    let s = Replay.apply(move s, commits[1], "{\"commitInfo\":{}}")?
+    assert Replay.finish(move s)?.version() == 2
+    assert (try plan_log(names, .Some(-1))) is .Err(.NoVersion { version: -1 })
+    assert (try plan_log(names, .Some(3))) is .Err(.NoVersion { version: 3 })
+    assert (try plan_log([names[0].clone(), names[0].clone()], .None)) is .Err(.Corrupt { what: "duplicate Delta commit 2" })
+    assert (try plan_log([names[1].clone(), names[1].clone()], .None)) is .Err(.Corrupt { what: "duplicate Delta checkpoint 0" })
+}
+
+priv fn checkpoint_refusal(extra: CheckpointRow) -> Replay fails { Error } {
+    let plan = plan_log(["00000000000000000000.checkpoint.parquet"], .None)?
+    let .Some(base) = plan.checkpoint() else { fail .Corrupt { what: "test lacks checkpoint" } }
+    let rows = base_rows()
+    rows.push(.Ok(extra.clone()))
+    start_replay(move plan, .Some((base, rows)))?
+}
+
+test "projected Delta rows retain mixed actions, duplicate keys and refusal markers" {
+    let mixed = CheckpointRow { add: .Some(CheckpointAdd { path: "x", size: 0, partition_values: [] }), remove: .Some("y") }
+    assert (try checkpoint_refusal(mixed)) is .Err(.Corrupt { what: "multiple actions in one checkpoint row" })
+    assert (try checkpoint_refusal(CheckpointRow { deletion_vector_present: true })) is .Err(.Unsupported { what: "Delta deletion vectors" })
+    assert (try checkpoint_refusal(CheckpointRow { sidecar_present: true })) is .Err(.Unsupported { what: "Delta V2 checkpoint" })
+    assert (try checkpoint_refusal(CheckpointRow { checkpoint_metadata_present: true })) is .Err(.Unsupported { what: "Delta V2 checkpoint" })
+    let dup = CheckpointRow { add: .Some(CheckpointAdd { path: "p", size: 1, partition_values: [("n", .Some("5")), ("n", .None)] }) }
+    assert (try checkpoint_refusal(dup)) is .Err(.Corrupt { what: "duplicate key in checkpoint partitionValues" })
+}
+
+test "Delta snapshot publication refuses malformed final schema or live partition values" {
+    let names: Vec<str> = ["00000000000000000000.json"]
+    let entry = LogEntry { version: 0, index: 0 }
+    for (meta, add) in [
+        (contract_meta().replace("integer", "timestamp"), contract_add("p")),
+        (contract_meta().replace(CONTRACT_PARTS, "[\"missing\"]"), contract_add("p")),
+        (contract_meta(), contract_add("p").replace("-2147483648", "2147483648")),
+        (contract_meta(), contract_add("p", "1969-1-01")),
+        (contract_meta(), contract_add("p", "1900-02-29")),
+        (contract_meta(), contract_add("p").replace("TrUe", "yes")),
+    ] {
+        let state = start_replay(plan_log(names, .None)?, .None)?
+        let state = Replay.apply(move state, entry, "$PROTOCOL_JSON\n$meta\n$add")?
+        assert (try Replay.finish(move state)) is .Err(_)
+    }
+}
+
+test "physical row counts require a complete, unambiguous JSON integer" {
+    for (stats, count) in [
+        ("{\"numRecords\":0}", 0u64),
+        (" {\"n\":{\"numRecords\":9},\"num\\u0052ecords\":17} ", 17u64),
+        ("{\"numRecords\":9223372036854775807}", std.i64.MAX.to_u64()),
+    ] {
+        assert physical_count(stats) == .Some(count)
+    }
+    for stats in [
+        "", "null", "[]", "1", "{}", "{\"extra\":{\"numRecords\":1}}",
+        "{\"numRecords\":1", "{\"numRecords\":1,}", "{\"numRecords\":1} null",
+        "{\"numRecords\":1,\"numRecords\":1}", "{\"numRecords\":1,\"num\\u0052ecords\":2}",
+        "{\"numRecords\":1,\"ignored\":{\"reason\":\"\\uD800\"}}",
+        "{\"numRecords\":01}", "{\"numRecords\":-1}", "{\"numRecords\":1.0}", "{\"numRecords\":1e0}",
+        "{\"numRecords\":true}", "{\"numRecords\":\"1\"}", "{\"numRecords\":null}",
+        "{\"numRecords\":9223372036854775808}", "{\"numRecords\":18446744073709551616}",
+    ] {
+        assert physical_count(stats) == .None
+    }
+}
+
+test "physical row counts follow the winning add at a canonical path" {
+    let plan = plan_log(["00000000000000000000.json", "00000000000000000001.json", "00000000000000000002.json"], .None)?
+    let commits = plan.commits()
+    let state = start_replay(move plan, .None)?
+    let first: str = contract_add("city=Z%C3%BCrich/a").replace("\"size\":23", "\"size\":23,\"stats\":\"{\\\"numRecords\\\":6}\"")
+    let last: str = contract_add("city=Zürich/a").replace("\"size\":23", "\"size\":23,\"stats\":\"{\\\"numRecords\\\":0}\"")
+    state = Replay.apply(move state, commits[0], "$PROTOCOL_JSON\n${contract_meta()}\n$first\n${contract_add("other")}")?
+    state = Replay.apply(move state, commits[1], file_line("remove", "city%3DZ%C3%BCrich/a"))?
+    state = Replay.apply(move state, commits[2], last)?
+    let files = Replay.finish(move state)?.files()
+    assert files.len() == 2
+    for f in files { assert f.num_records == (if f.path == "other" { .None } else { .Some(0u64) }) }
+}
+
+test "Delta pruning endpoints use the requested schema and the winning add" {
+    let image = seeded()
+    let schema: str = "{\"type\":\"struct\",\"fields\":[{\"name\":\"v\",\"type\":\"long\",\"nullable\":true},{\"name\":\"day\",\"type\":\"date\",\"nullable\":true},{\"name\":\"p\",\"type\":\"integer\",\"nullable\":true}]}"
+    image.meta = .Some(Metadata { id: "id", schema: schema.clone(), by: ["p"] })
+    let add: str = "{\"path\":\"one\",\"partitionValues\":{\"p\":\"7\"},\"size\":4,\"modificationTime\":1,\"dataChange\":true"
+    let stats: str = "\"stats\":\"{\\\"minValues\\\":{\\\"v\\\":-9223372036854775808,\\\"day\\\":\\\"1969-12-31\\\",\\\"p\\\":9},\\\"maxValues\\\":{\\\"v\\\":9223372036854775807,\\\"day\\\":\\\"1970-01-01\\\",\\\"p\\\":9}}\""
+    replay(mut image, "{\"add\":${add},$stats}}")?
+    let wide = snapshot_of(0, image)?
+    assert wide.pruning_bounds(wide.files()[0], [0, 1, 2]) == [(0, std.i64.MIN, std.i64.MAX), (1, -1, 0)]
+    assert wide.pruning_bounds(wide.files()[0], [2]) == []
+    image.meta = .Some(Metadata { id: "id", schema: schema.replace("long", "integer"), by: ["p"] })
+    let narrow = snapshot_of(1, image)?
+    assert narrow.pruning_bounds(narrow.files()[0], [0, 1]) == [(1, -1, 0)]
+    replay(mut image, "{\"remove\":{\"path\":\"one\",\"dataChange\":true}}")?
+    replay(mut image, "{\"add\":${add},\"stats\":\"broken\"}}")?
+    let again = snapshot_of(3, image)?
+    assert again.pruning_bounds(again.files()[0], [0, 1]) == []
+}
+
+test "a full pruning budget leaves the physical count and active add intact" {
+    let image = seeded()
+    image.stats_budget = 64
+    replay(mut image, "{\"add\":{\"path\":\"one\",\"partitionValues\":{},\"size\":4,\"modificationTime\":1,\"dataChange\":true,\"stats\":\"{\\\"numRecords\\\":5}\"}}")?
+    let .Some(f) = image.live.get_view("one") else { assert false; return }
+    assert f.num_records == .Some(5) && f.pruning_stats is .None
+    assert image.stats_budget == 64
+}
+
+/// A field as JSON, and what a mapping adds to it.
+priv fn mapped_field(name: str, typ: str, physical: str, id: str) -> str {
+    "{\"name\":\"$name\",\"type\":\"$typ\",\"nullable\":true,\"metadata\":{\"delta.columnMapping.id\":$id,\"delta.columnMapping.physicalName\":\"$physical\"}}"
+}
+
+priv fn struct_of(fields: Vec<str>) -> str { "{\"type\":\"struct\",\"fields\":[${std.text.join(fields, ",")}]}" }
+
+priv fn mode_meta(mode: str, schema: str, by: str = "[]") -> str {
+    let config: str = if mode.len() == 0 { "" } else { "\"delta.columnMapping.mode\":\"$mode\"" }
+    "{\"metaData\":{\"id\":\"table\",\"format\":{\"provider\":\"parquet\"},\"schemaString\":\"${schema.replace("\\", "\\\\").replace("\"", "\\\"")}\",\"partitionColumns\":$by,\"configuration\":{$config}}}"
+}
+
+priv fn protocol_line(versions: str, more: str = "") -> str { "{\"protocol\":{$versions$more}}" }
+
+priv const TWO_FIVE: str = "\"minReaderVersion\":2,\"minWriterVersion\":5"
+priv const TWO_SEVEN: str = "\"minReaderVersion\":2,\"minWriterVersion\":7"
+
+priv fn why_refused(e: Error) -> str {
+    match e {
+        .Corrupt { what } => "corrupt: $what",
+        .Unsupported { what } => "unsupported: $what",
+        .NoTable | .NoVersion { .. } => "no table or version",
+    }
+}
+
+/// Why `doc` is refused as the first commit, or "nothing".
+priv fn first_refusal(doc: str) -> str {
+    let s = empty_image()
+    replay(mut s, doc) catch { e => return why_refused(e) }
+    "nothing"
+}
+
+/// The snapshot of a table with one commit.
+priv fn published(doc: str) -> Snapshot fails { Error } {
+    let s = empty_image()
+    replay(mut s, doc)?
+    snapshot_of(0, s)?
+}
+
+/// Why a table with one commit has no snapshot, or "nothing".
+priv fn publish_refusal(doc: str) -> str {
+    let _ = published(doc) catch { e => return why_refused(e) }
+    "nothing"
+}
+
+/// A table whose columns are mapped by name.
+priv fn named(schema: str, by: str = "[]") -> str { "${protocol_line(TWO_FIVE)}\n${mode_meta("name", schema, by)}" }
+
+test "a commit's protocol and mapping mode count together, in either order" {
+    let meta: str = mode_meta("name", struct_of([mapped_field("x", "long", "p", "1")]))
+    for (protocol, why) in [
+        (protocol_line(TWO_FIVE), "nothing"),
+        (protocol_line(TWO_FIVE, ",\"writerFeatures\":null"), "nothing"),
+        (protocol_line(TWO_FIVE.replace("5", "6")), "nothing"),
+        (protocol_line(TWO_SEVEN, ",\"writerFeatures\":[\"columnMapping\"]"), "nothing"),
+        (protocol_line(TWO_SEVEN, ",\"writerFeatures\":[\"appendOnly\",\"columnMapping\",\"someWriterFeature\"]"), "nothing"),
+        (protocol_line(TWO_FIVE.replace("5", "4")), "unsupported: Delta column mapping with minWriterVersion 4"),
+        (protocol_line(TWO_FIVE.replace("5", "8")), "unsupported: Delta column mapping with minWriterVersion 8"),
+        (protocol_line(TWO_FIVE, ",\"writerFeatures\":[]"), "corrupt: writerFeatures with minWriterVersion 5"),
+        (protocol_line(TWO_FIVE.replace("5", "6"), ",\"writerFeatures\":[\"columnMapping\"]"), "corrupt: writerFeatures with minWriterVersion 6"),
+        (protocol_line(TWO_SEVEN), "corrupt: no writerFeatures with minWriterVersion 7"),
+        (protocol_line(TWO_SEVEN, ",\"writerFeatures\":[]"), "unsupported: Delta column mapping without its writer feature"),
+        (protocol_line(TWO_SEVEN, ",\"writerFeatures\":[\"appendOnly\"]"), "unsupported: Delta column mapping without its writer feature"),
+        (protocol_line(TWO_SEVEN, ",\"writerFeatures\":[\"columnMapping\",\"columnMapping\"]"), "corrupt: repeated writer feature columnMapping"),
+        (protocol_line(TWO_SEVEN, ",\"writerFeatures\":[\"columnMapping\",\"deletionVectors\"]"), "unsupported: the feature deletionVectors with minReaderVersion 2"),
+        (protocol_line(TWO_SEVEN, ",\"writerFeatures\":[\"typeWidening\",\"columnMapping\"]"), "unsupported: the feature typeWidening with minReaderVersion 2"),
+        (protocol_line(TWO_SEVEN, ",\"writerFeatures\":[\"v2Checkpoint\",\"columnMapping\"]"), "unsupported: the feature v2Checkpoint with minReaderVersion 2"),
+        ("{\"protocol\":{\"minReaderVersion\":1,\"minWriterVersion\":5}}", "unsupported: Delta column mapping"),
+        ("{\"protocol\":{\"minReaderVersion\":1,\"minWriterVersion\":7,\"writerFeatures\":[\"columnMapping\"]}}", "unsupported: Delta column mapping"),
+    ] {
+        assert first_refusal("$protocol\n$meta") == why
+        assert first_refusal("$meta\n$protocol") == why
+    }
+    // What no metadata could make readable is refused where it stands.
+    assert first_refusal("${protocol_line(TWO_FIVE, ",\"readerFeatures\":[]")}\n$meta") == "unsupported: Delta line 1: readerFeatures"
+    assert first_refusal("${protocol_line(TWO_SEVEN, ",\"writerFeatures\":[\"columnMapping\",\"catalogManaged\"]")}\n$meta") == "unsupported: Delta line 1: a catalog-managed Delta table"
+    assert first_refusal("$meta\n{\"protocol\":{\"minReaderVersion\":3,\"minWriterVersion\":7,\"readerFeatures\":[\"columnMapping\"],\"writerFeatures\":[\"columnMapping\"]}}") == "unsupported: Delta line 2: minReaderVersion 3"
+}
+
+test "Delta mapping by id is refused with and without ids, and so are reader version 2 without a mapping and unknown modes" {
+    let with_ids: str = struct_of([mapped_field("x", "long", "p", "1")])
+    let without: str = struct_of(["{\"name\":\"x\",\"type\":\"long\",\"nullable\":true,\"metadata\":{}}"])
+    for schema in [with_ids.clone(), without.clone()] {
+        assert first_refusal("${protocol_line(TWO_FIVE)}\n${mode_meta("id", schema)}") == "unsupported: Delta column mapping mode id"
+        assert first_refusal("$PROTOCOL_JSON\n${mode_meta("id", schema)}") == "unsupported: Delta column mapping"
+        assert first_refusal("${protocol_line(TWO_FIVE)}\n${mode_meta("Name", schema)}") == "unsupported: Delta column mapping mode Name"
+        assert first_refusal("${protocol_line(TWO_FIVE)}\n${mode_meta("", schema)}") == "unsupported: minReaderVersion 2"
+        assert first_refusal("${protocol_line(TWO_FIVE)}\n${mode_meta("none", schema)}") == "unsupported: minReaderVersion 2"
+        assert first_refusal("$PROTOCOL_JSON\n${mode_meta("none", schema)}") == "nothing"
+    }
+    // Without a mode, leftovers of a mapping mean nothing.
+    let fields = published("$PROTOCOL_JSON\n${mode_meta("", with_ids)}")?.fields()
+    assert fields[0].mapping is .None && fields[0].physical_name() == "x"
+}
+
+test "a Delta table may start to map its columns but not stop" {
+    let schema: str = struct_of([mapped_field("x", "long", "x", "1")])
+    let start: str = "$PROTOCOL_JSON\n${mode_meta("", schema)}"
+    let mapped: str = "${mode_meta("name", schema)}\n${protocol_line(TWO_FIVE)}"
+    let s = empty_image()
+    replay(mut s, start)?
+    replay(mut s, mapped)?
+    assert snapshot_of(1, s)?.fields()[0].physical_name() == "x"
+    // A later commit without either action is judged by what is in force.
+    replay(mut s, "{\"commitInfo\":{}}")?
+    assert (try replay(mut s, "$PROTOCOL_JSON\n${mode_meta("none", schema)}")) is .Err(.Unsupported { what: "a Delta table that no longer maps its columns" })
+    for half in [mode_meta("name", schema), protocol_line(TWO_FIVE)] {
+        let s = empty_image()
+        replay(mut s, start)?
+        assert (try replay(mut s, half)) is .Err(.Unsupported { .. })
+    }
+}
+
+test "Delta physical names and ids have to be there, valid and distinct" {
+    let good: str = mapped_field("x", "long", "p", "1")
+    // Bytes tell names apart, a dot is a character, and ids needn't follow the order of the fields.
+    let snapshot = published(named(struct_of([
+        mapped_field("x", "long", "a.b", "2147483647"), mapped_field("y", "long", "A.b", "-2147483648"), mapped_field("z", "long", "x", "0"),
+    ])))?
+    assert [f.name.clone() for f in snapshot.fields()] == ["x", "y", "z"]
+    assert [f.physical_name() for f in snapshot.fields()] == ["a.b", "A.b", "x"]
+    assert snapshot.fields()[1].mapping == .Some(Mapping { physical_name: "A.b", id: std.i32.MIN })
+    for (schema, why) in [
+        (struct_of([good.clone(), mapped_field("y", "long", "p", "2")]), "repeated Delta physical name p"),
+        (struct_of([good.clone(), mapped_field("y", "long", "q", "1")]), "repeated Delta column mapping id 1"),
+        (struct_of([good.clone(), mapped_field("y", "long", "", "2")]), "empty Delta physical name on y"),
+        (struct_of([good.clone(), mapped_field("y", "long", "q", "2147483648")]), "invalid Delta column mapping id on y"),
+        (struct_of([good.clone(), mapped_field("y", "long", "q", "-2147483649")]), "invalid Delta column mapping id on y"),
+        (struct_of([good.clone(), mapped_field("y", "long", "q", "2.0")]), "invalid Delta column mapping id on y"),
+        (struct_of([good.clone(), mapped_field("y", "long", "q", "\"2\"")]), "invalid Delta column mapping id on y"),
+        (struct_of([good.clone(), mapped_field("y", "long", "q", "null")]), "invalid Delta column mapping id on y"),
+        (struct_of([good.clone(), mapped_field("y", "long", "q", "2").replace("\"q\"", "7")]), "invalid Delta physical name on y"),
+        (struct_of([good.clone(), mapped_field("y", "long", "q", "2").replace("delta.columnMapping.id", "id")]), "no Delta column mapping id on y"),
+        (struct_of([good.clone(), mapped_field("y", "long", "q", "2").replace("physicalName", "name")]), "no Delta physical name on y"),
+        (struct_of([good.clone(), mapped_field("y", "long", "q", "2").replace("\"metadata\"", "\"other\"")]), "no column mapping on y"),
+        (struct_of([good.clone(), "{\"name\":\"y\",\"type\":\"long\",\"nullable\":true,\"metadata\":[]}"]), "invalid field metadata on y"),
+        (struct_of([good.clone(), mapped_field("y", "long", "q", "2,\"delta.columnMapping.id\":2")]), "duplicate object key"),
+    ] {
+        assert publish_refusal(named(schema)) == "corrupt: $why"
+    }
+    for (schema, why) in [
+        (struct_of([good.replace("\"metadata\":{", "\"metadata\":{\"delta.typeChanges\":[],")]), "Delta type widening on x"),
+        (struct_of([good.replace("\"long\"", "{\"type\":\"struct\",\"fields\":[]}")]), "nested Delta column x"),
+        (struct_of([good.clone(), mapped_field("X", "long", "q", "2")]), "ambiguous Delta column X"),
+        (struct_of([mapped_field("a.b", "long", "q", "2")]), "ambiguous Delta column a.b"),
+        (struct_of([mapped_field("x", "double", "q", "2")]), "Delta type double on x"),
+    ] {
+        assert publish_refusal(named(schema)) == "unsupported: $why"
+    }
+}
+
+test "partition values and bounds of a mapped Delta table are found by physical name alone" {
+    // The physical name of each column is the logical name of the other.
+    let schema: str = struct_of([mapped_field("v", "long", "w", "1"), mapped_field("w", "long", "v", "2"), mapped_field("part", "integer", "p.1", "3")])
+    let start: str = named(schema, "[\"part\"]")
+    let add: str = "{\"add\":{\"path\":\"a\",\"partitionValues\":{\"p.1\":\"7\"},\"size\":4,\"modificationTime\":1,\"dataChange\":true,\"stats\":\"{\\\"minValues\\\":{\\\"v\\\":1,\\\"w\\\":100,\\\"part\\\":0},\\\"maxValues\\\":{\\\"v\\\":2,\\\"w\\\":200,\\\"part\\\":0}}\"}}"
+    let snapshot = published("$start\n$add")?
+    assert snapshot.partition_fields() == [2] && snapshot.files()[0].partition == [.Int(7)]
+    assert snapshot.pruning_bounds(snapshot.files()[0], [0, 1, 2]) == [(0, 100, 200), (1, 1, 2)]
+    for key in ["part", "P.1", "p"] {
+        assert publish_refusal("$start\n${add.replace("\"p.1\"", "\"$key\"")}") == "corrupt: missing Delta partition key p.1"
+    }
+    // Bounds under logical names are of nothing.
+    let other: str = struct_of([mapped_field("v", "long", "c1", "1"), mapped_field("w", "long", "V", "2"), mapped_field("part", "integer", "p.1", "3")])
+    let none = published("${named(other, "[\"part\"]")}\n$add")?
+    assert none.pruning_bounds(none.files()[0], [0, 1, 2]) == []
+}
+
+/// The state from a checkpoint whose actions come in an unusual order.
+priv fn seeded_image(schema: str, protocol: CheckpointProtocol, mode: Option<str>) -> Image fails { Error } {
+    let rows: Vec<Result<CheckpointRow, Error>> = [
+        .Ok(CheckpointRow { add: .Some(CheckpointAdd { path: "a", size: 4, partition_values: [("c2", .Some("k"))] }) }),
+        .Ok(CheckpointRow { metadata: .Some(CheckpointMetadata {
+            id: "table", schema: schema.clone(), partition_columns: ["part"], provider: "parquet", configuration: [("delta.columnMapping.mode", mode.clone())],
+        }) }),
+        .Ok(CheckpointRow { protocol: .Some(protocol.clone()) }),
+    ]
+    seed_checkpoint(rows)?
+}
+
+priv fn seeded_from(schema: str, protocol: CheckpointProtocol, mode: Option<str>) -> Snapshot fails { Error } { snapshot_of(0, seeded_image(schema, protocol, mode)?)? }
+
+priv fn seed_refusal(schema: str, protocol: CheckpointProtocol, mode: Option<str>) -> str {
+    let _ = seeded_from(schema, protocol, mode) catch { e => return why_refused(e) }
+    "nothing"
+}
+
+test "a checkpoint of a mapped Delta table gives the snapshot of its commits, and keeps absent and empty features apart" {
+    let schema: str = struct_of([mapped_field("x", "long", "c1", "1"), mapped_field("part", "string", "c2", "9")])
+    let add: str = "{\"add\":{\"path\":\"a\",\"partitionValues\":{\"c2\":\"k\"},\"size\":4,\"modificationTime\":1,\"dataChange\":true}}"
+    let json = published("${named(schema, "[\"part\"]")}\n$add")?
+    for p in [
+        CheckpointProtocol { reader: 2, writer: 5 }, CheckpointProtocol { reader: 2, writer: 6 },
+        CheckpointProtocol { reader: 2, writer: 7, writer_features: ["columnMapping", "appendOnly"], writer_features_present: true },
+    ] {
+        let s = seeded_from(schema, p, .Some("name"))?
+        assert s.fields() == json.fields() && s.files() == json.files() && s.partition_fields() == json.partition_fields()
+    }
+    assert seed_refusal(schema, CheckpointProtocol { reader: 2, writer: 5, writer_features_present: true }, .Some("name")) == "corrupt: writerFeatures with minWriterVersion 5"
+    assert seed_refusal(schema, CheckpointProtocol { reader: 2, writer: 7 }, .Some("name")) == "corrupt: no writerFeatures with minWriterVersion 7"
+    assert seed_refusal(schema, CheckpointProtocol { reader: 2, writer: 7, writer_features_present: true }, .Some("name")) == "unsupported: Delta column mapping without its writer feature"
+    assert seed_refusal(schema, CheckpointProtocol { reader: 2, writer: 5, reader_features_present: true }, .Some("name")) == "unsupported: readerFeatures"
+    assert seed_refusal(schema, CheckpointProtocol { reader: 2, writer: 5 }, .Some("id")) == "unsupported: Delta column mapping mode id"
+    assert seed_refusal(schema, CheckpointProtocol { reader: 2, writer: 5 }, .Some("none")) == "unsupported: minReaderVersion 2"
+    assert seed_refusal(schema, CheckpointProtocol { reader: 1, writer: 2 }, .Some("name")) == "unsupported: Delta column mapping"
+    assert seed_refusal(schema, CheckpointProtocol { reader: 1, writer: 2 }, .None) == "unsupported: Delta column mapping"
+}
+
+/// Commits to a table that maps its columns `id` and `x`: a file with values under `p`, then the schemas `later`.
+priv fn mapped_history(later: Vec<Vec<str>>) -> Vec<str> {
+    let add: str = "{\"add\":{\"path\":\"a\",\"partitionValues\":{},\"size\":4,\"modificationTime\":1,\"dataChange\":true,\"stats\":\"{\\\"minValues\\\":{\\\"p\\\":10},\\\"maxValues\\\":{\\\"p\\\":10}}\"}}"
+    let out: Vec<str> = ["${named(struct_of([mapped_field("id", "long", "c_id", "1"), mapped_field("x", "long", "p", "2")]))}\n$add"]
+    for fields in later { out.push(mode_meta("name", struct_of(fields))) }
+    out
+}
+
+/// The snapshot after `commits`, on top of `image`.
+priv fn replayed(move image: Image, commits: Vec<str>) -> Snapshot fails { Error } {
+    let s: Image = move image
+    for doc in commits { replay(mut s, doc)? }
+    snapshot_of(0, s)?
+}
+
+priv fn history_refusal(commits: Vec<str>) -> str {
+    let _ = replayed(empty_image(), commits) catch { e => return why_refused(e) }
+    "nothing"
+}
+
+test "a Delta column can't take the physical name or the id that another one had in the replayed history" {
+    let id: str = mapped_field("id", "long", "c_id", "1")
+    let (x, renamed): (str, str) = (mapped_field("x", "long", "p", "2"), mapped_field("y", "long", "p", "2"))
+    // Renames, other orders, a drop and a column with a name and an id of its own are what writers do.
+    let valid: Vec<Vec<Vec<str>>> = [
+        [[id.clone(), renamed.clone()]], [[renamed.clone(), id.clone()], [id.clone(), x.clone()]],
+        [[id.clone()], [id.clone(), mapped_field("x", "long", "p2", "3")]], [[id.clone(), mapped_field("x", "long", "P", "3")]],
+        // The same column comes back, as after a restore.
+        [[id.clone()], [id.clone(), x.clone()]],
+    ]
+    for later in valid { assert history_refusal(mapped_history(later)) == "nothing" }
+    let taken: str = "corrupt: the Delta physical name p for the column mapping ids 2 and 3"
+    let moved: str = "corrupt: the Delta column mapping id 2 for the physical names p and q"
+    let refused: Vec<(Vec<Vec<str>>, str)> = [
+        ([[id.clone()], [id.clone(), mapped_field("x", "long", "p", "3")]], taken.clone()), ([[id.clone(), mapped_field("x", "long", "p", "3")]], taken.clone()),
+        ([[id.clone()], [id.clone()], [id.clone(), mapped_field("z", "string", "p", "3")]], taken.clone()),
+        // It doesn't help that the column is gone again, or that the schema between is one that can't be read.
+        ([[id.clone(), mapped_field("x", "long", "p", "3")], [id.clone()]], taken.clone()),
+        ([[id.clone(), mapped_field("t", "double", "d", "4")], [id.clone(), mapped_field("x", "long", "p", "3")]], taken.clone()),
+        ([[id.clone()], [id.clone(), mapped_field("x", "long", "q", "2")]], moved.clone()), ([[id.clone(), mapped_field("x", "long", "q", "2")]], moved.clone()),
+        ([[id.clone(), mapped_field("a", "long", "q", "5"), mapped_field("b", "long", "q", "6")], [id.clone()]], "corrupt: repeated Delta physical name q"),
+    ]
+    for (later, why) in refused { assert history_refusal(mapped_history(later)) == why }
+    // A schema that can't be read doesn't matter once it is replaced.
+    assert history_refusal(mapped_history([[id.clone(), mapped_field("t", "double", "d", "4")], [id.clone()]])) == "nothing"
+}
+
+test "names from before a Delta table mapped columns stay with the columns that had them" {
+    let (plain_id, plain_x): (str, str) = ("{\"name\":\"id\",\"type\":\"long\",\"nullable\":true,\"metadata\":{}}", "{\"name\":\"x\",\"type\":\"long\",\"nullable\":true,\"metadata\":{}}")
+    let start: str = "$PROTOCOL_JSON\n${mode_meta("", struct_of([plain_id.clone(), plain_x.clone()]))}"
+    let without: str = mode_meta("", struct_of([plain_id.clone()]))
+    let (id, x): (str, str) = (mapped_field("id", "long", "id", "1"), mapped_field("x", "long", "x", "2"))
+    let valid: Vec<Vec<str>> = [
+        [named(struct_of([id.clone(), x.clone()]))],
+        [named(struct_of([id.clone(), x.clone()])), mode_meta("name", struct_of([id.clone(), mapped_field("y", "long", "x", "2")]))],
+        [named(struct_of([id.clone(), mapped_field("new", "long", "c3", "3")]))],
+        // Until columns are mapped, a name is all that a column is.
+        [without.clone(), start.replace(PROTOCOL_JSON, "").trim(), named(struct_of([id.clone(), x.clone()]))],
+    ]
+    for later in valid {
+        let commits: Vec<str> = [start.clone()]
+        commits.append_cloned(later)
+        assert history_refusal(commits) == "nothing"
+    }
+    let lost: str = "corrupt: the Delta physical name x of a column from before the table mapped columns"
+    let refused: Vec<(Vec<str>, str)> = [
+        // Dropped before the mapping, with it or after it.
+        ([without.clone(), named(struct_of([id.clone(), x.clone()]))], lost.clone()),
+        ([without.clone(), named(struct_of([id.clone()])), mode_meta("name", struct_of([id.clone(), mapped_field("z", "long", "x", "2")]))], lost.clone()),
+        ([named(struct_of([id.clone()])), mode_meta("name", struct_of([id.clone(), x.clone()]))], lost.clone()),
+        ([named(struct_of([id.clone(), x.clone()])), mode_meta("name", struct_of([id.clone()])), mode_meta("name", struct_of([id.clone(), mapped_field("x", "long", "x", "3")]))],
+            "corrupt: the Delta physical name x for the column mapping ids 2 and 3"),
+        // Either a rename or another column: the log doesn't say.
+        ([named(struct_of([id.clone(), mapped_field("y", "long", "x", "2")]))], "unsupported: the name y for the column x in the commit that starts to map columns"),
+    ]
+    for (later, why) in refused {
+        let commits: Vec<str> = [start.clone()]
+        commits.append_cloned(later)
+        assert history_refusal(commits) == why
+    }
+}
+
+test "a Delta checkpoint's columns keep their physical names in the commits after it" {
+    let (x, part): (str, str) = (mapped_field("x", "long", "p", "2"), mapped_field("part", "string", "c2", "9"))
+    let five = CheckpointProtocol { reader: 2, writer: 5 }
+    let taken: str = mode_meta("name", struct_of([part.clone(), mapped_field("x", "long", "p", "3")]), "[\"part\"]")
+    let dropped: str = mode_meta("name", struct_of([part.clone()]), "[\"part\"]")
+    let renamed: str = mode_meta("name", struct_of([part.clone(), mapped_field("y", "long", "p", "2")]), "[\"part\"]")
+    let with_x: str = struct_of([x.clone(), part.clone()])
+    let tails: Vec<(Vec<str>, str)> = [
+        ([dropped.clone(), taken.clone()], "corrupt: the Delta physical name p for the column mapping ids 2 and 3"),
+        ([taken.clone()], "corrupt: the Delta physical name p for the column mapping ids 2 and 3"),
+        ([dropped.clone()], "nothing"), ([renamed.clone()], "nothing"),
+    ]
+    for (tail, why) in tails { assert tail_refusal(with_x, five, .Some("name"), tail) == why }
+    // A checkpoint from after the drop no longer says whose name it was. That writers don't use it again is then a matter of trust.
+    assert tail_refusal(struct_of([part.clone()]), five, .Some("name"), [taken.clone()]) == "nothing"
+    // The checkpoint may be from before the mapping.
+    let first = CheckpointProtocol { reader: 1, writer: 2 }
+    let upgrade: str = "${protocol_line(TWO_FIVE)}\n${mode_meta("name", struct_of([mapped_field("part", "string", "c2", "9")]), "[\"part\"]")}"
+    let again: str = mode_meta("name", struct_of([part.clone(), mapped_field("x", "long", "x", "3")]), "[\"part\"]")
+    assert tail_refusal(with_x, first, .Some("none"), [upgrade.clone()]) == "nothing"
+    assert tail_refusal(with_x, first, .Some("none"), [upgrade.clone(), again.clone()]) == "corrupt: the Delta physical name x of a column from before the table mapped columns"
+}
+
+/// Why the commits `tail` after a checkpoint are refused, or "nothing".
+priv fn tail_refusal(schema: str, protocol: CheckpointProtocol, mode: Option<str>, tail: Vec<str>) -> str {
+    let _ = replayed(seeded_image(schema, protocol, mode) catch { e => return "seed ${why_refused(e)}" }, tail) catch { e => return why_refused(e) }
+    "nothing"
+}
+
+priv fn plain_field(name: str, typ: str) -> str { "{\"name\":\"$name\",\"type\":\"$typ\",\"nullable\":true,\"metadata\":{}}" }
+
+/// A table whose columns aren't mapped.
+priv fn unmapped(schema: str, by: str = "[]") -> str { "$PROTOCOL_JSON\n${mode_meta("", schema, by)}" }
+
+test "a Delta decimal has the precision and scale of its schema, from the narrowest to the widest" {
+    for (typ, precision, scale) in [("decimal(15,2)", 15u32, 2u32), ("decimal(1,0)", 1, 0), ("decimal(1,1)", 1, 1), ("decimal(38,0)", 38, 0), ("decimal(38,38)", 38, 38)] {
+        let want: FieldType = .Decimal { precision: precision, scale: scale }
+        assert published(unmapped(struct_of([plain_field("x", typ)])))?.fields()[0].typ == want
+        let field = published(named(struct_of([mapped_field("x", typ, "col-1", "1")])))?.fields()[0].clone()
+        assert field.typ == want && field.physical_name() == "col-1"
+    }
+}
+
+test "a Delta decimal without a valid precision and scale is refused" {
+    for typ in ["decimal", "decimal()", "decimal(15)", "decimal(,2)", "decimal(15,)", "decimal(0,0)", "decimal(39,2)", "decimal(2,3)", "decimal(38,39)", "decimal(15,-2)", "decimal(-15,2)", "decimal(+15,2)",
+        "decimal(15,2,1)", "decimal(015,2)", "decimal(15,02)", "decimal(15, 2)", " decimal(15,2)", "decimal(15,2) ", "DECIMAL(15,2)", "decimal(1.5,2)", "decimal(18446744073709551631,2)", "decimal(4294967311,2)", "decimal(15,2"] {
+        let why: str = "unsupported: Delta type $typ on x"
+        assert publish_refusal(unmapped(struct_of([plain_field("x", typ)]))) == why
+        assert publish_refusal(named(struct_of([mapped_field("x", typ, "col-1", "1")]))) == why
+    }
+}
+
+test "a Delta table partitioned by a decimal is refused, with and without files" {
+    let schema: str = struct_of([plain_field("id", "long"), plain_field("x", "decimal(15,2)")])
+    let add: str = "{\"add\":{\"path\":\"a\",\"partitionValues\":{\"x\":\"1.50\"},\"size\":4,\"modificationTime\":1,\"dataChange\":true}}"
+    for more in ["", "\n$add"] { assert publish_refusal("${unmapped(schema, "[\"x\"]")}$more") == "unsupported: the Delta partition column x of a decimal type" }
+    assert publish_refusal(unmapped(schema, "[\"id\"]")) == "nothing"
+}
+
+test "a Delta decimal gets no bounds from the log, and other columns keep theirs" {
+    let schema: str = struct_of([plain_field("id", "long"), plain_field("x", "decimal(15,2)")])
+    let add: str = "{\"add\":{\"path\":\"a\",\"partitionValues\":{},\"size\":4,\"modificationTime\":1,\"dataChange\":true,\"stats\":\"{\\\"numRecords\\\":2,\\\"minValues\\\":{\\\"id\\\":1,\\\"x\\\":-1.50},\\\"maxValues\\\":{\\\"id\\\":2,\\\"x\\\":3}}\"}}"
+    let table = published("${unmapped(schema)}\n$add")?
+    assert table.pruning_bounds(table.files()[0], [0, 1]) == [(0, 1, 2)]
+}

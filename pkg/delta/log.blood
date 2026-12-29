@@ -1,0 +1,68 @@
+/// Pin the target from the names in the log once. No inference from data file names or mtimes, and no I/O.
+namespace delta
+
+/// A numbered log entry and its index in the supplied listing.
+@derive(Copy, Eq, Show)
+pub struct LogEntry {
+    pub version: i64,
+    pub index: u64,
+}
+
+/// What to read for one version. Only [[plan_log]] constructs a plan.
+pub struct Segment {
+    priv version: i64,
+    priv checkpoint: Option<LogEntry>,
+    priv commits: Vec<LogEntry>,
+}
+
+pub fn Segment.version(s: Segment) -> i64 { s.version }
+pub fn Segment.checkpoint(s: Segment) -> Option<LogEntry> { s.checkpoint }
+pub fn Segment.commits(s: Segment) -> Vec<LogEntry> { s.commits.clone() }
+
+pub fn plan_log(names: Vec<str>, requested: Option<i64>) -> Segment fails { Error } {
+    if requested is .Some(v) && v < 0 { fail .NoVersion { version: v } }
+    let json: Map<i64, u64> = Map.new()
+    let latest: i64 = -1
+    let at: i64 = -1
+    let other: i64 = -1
+    let checkpoints: Set<i64> = Set.new()
+    let base: Option<LogEntry> = .None
+    for n in 0..names.len() {
+        let name: view str = names[n]
+        if name.len() < 25 { continue }
+        let digits: bool = for i in 0..20 {
+            if name.byte(i) < '0' || name.byte(i) > '9' { break false }
+        } else { true }
+        if !digits { continue }
+        let tail: str = name[20..name.len()].clone()
+        if tail != ".json" && !tail.starts_with(".checkpoint.") { continue }
+        let v: i64 = std.text.parse_i64(name[0..20]) catch { _ => fail .Corrupt { what: "Delta version outside i64" } }
+        if tail == ".json" {
+            if json.contains(v) { fail .Corrupt { what: "duplicate Delta commit $v" } }
+            json.insert(v, n)
+        } else if tail == ".checkpoint.parquet" {
+            if !checkpoints.insert(v) { fail .Corrupt { what: "duplicate Delta checkpoint $v" } }
+            if v <= (requested ?? std.i64.MAX) && v > at { base = .Some(LogEntry { version: v, index: n }); at = v }
+        } else {
+            // A later unfamiliar checkpoint must never make us return a stale head.
+            if (tail.ends_with(".json") || tail.ends_with(".parquet")) && v <= (requested ?? std.i64.MAX) { other = std.num.max(other, v) }
+            continue
+        }
+        latest = std.num.max(latest, v)
+    }
+    if other > latest { fail .Unsupported { what: "a Delta checkpoint with a UUID or multiple parts" } }
+    if latest < 0 { fail .NoTable }
+    let target: i64 = requested ?? latest
+    if target > latest { fail .NoVersion { version: target } }
+    let commits: Vec<LogEntry> = []
+    // Bound work by the names actually seen, even for a huge version after a gap.
+    let v: i64 = at
+    while v < target {
+        v += 1
+        if json.lookup(v) is .Some(n) { commits.push(LogEntry { version: v, index: n }); continue }
+        if other >= v { fail .Unsupported { what: "a Delta checkpoint with a UUID or multiple parts" } }
+        if v == 0 && requested is .Some(_) { fail .NoVersion { version: target } }
+        fail .Corrupt { what: "Delta history is missing commit $v for version $target" }
+    }
+    Segment { version: target, checkpoint: base, commits: move commits }
+}

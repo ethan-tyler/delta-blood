@@ -1,0 +1,118 @@
+/// Project just the actions that determine a classic single-part checkpoint snapshot.
+namespace delta_iceblood
+
+/// The field order is the order of the cells below. A null sidecar column is legal in V1.
+priv fn checkpoint_fields(root: str) -> Vec<tabular.Field> fails { scan.ScanError } {
+    let schema: str = std.text.join([
+        "{\"fields\":[",
+        "{\"id\":1,\"name\":\"protocol\",\"type\":{\"type\":\"struct\",\"fields\":[",
+        "{\"id\":2,\"name\":\"minReaderVersion\",\"type\":\"int\"}",
+        ",{\"id\":3,\"name\":\"readerFeatures\",\"type\":{\"type\":\"list\",\"element-id\":4,\"element\":\"string\"}}",
+        ",{\"id\":5,\"name\":\"minWriterVersion\",\"type\":\"int\"}",
+        ",{\"id\":35,\"name\":\"writerFeatures\",\"type\":{\"type\":\"list\",\"element-id\":36,\"element\":\"string\"}}]}}",
+        ",{\"id\":6,\"name\":\"metaData\",\"type\":{\"type\":\"struct\",\"fields\":[",
+        "{\"id\":7,\"name\":\"id\",\"type\":\"string\"}",
+        ",{\"id\":8,\"name\":\"schemaString\",\"type\":\"string\"}",
+        ",{\"id\":9,\"name\":\"partitionColumns\",\"type\":{\"type\":\"list\",\"element-id\":10,\"element\":\"string\"}}",
+        ",{\"id\":11,\"name\":\"configuration\",\"type\":{\"type\":\"map\",\"key-id\":12,\"key\":\"string\",\"value-id\":13,\"value\":\"string\",\"value-required\":false}}",
+        ",{\"id\":14,\"name\":\"format\",\"type\":{\"type\":\"struct\",\"fields\":[{\"id\":15,\"name\":\"provider\",\"type\":\"string\"},{\"id\":32,\"name\":\"options\",\"type\":{\"type\":\"map\",\"key-id\":33,\"key\":\"string\",\"value-id\":34,\"value\":\"string\",\"value-required\":false}}]}}]}}",
+        ",{\"id\":16,\"name\":\"add\",\"type\":{\"type\":\"struct\",\"fields\":[",
+        "{\"id\":17,\"name\":\"path\",\"type\":\"string\"}",
+        ",{\"id\":18,\"name\":\"size\",\"type\":\"long\"}",
+        ",{\"id\":19,\"name\":\"partitionValues\",\"type\":{\"type\":\"map\",\"key-id\":20,\"key\":\"string\",\"value-id\":21,\"value\":\"string\",\"value-required\":false}}",
+        ",{\"id\":22,\"name\":\"deletionVector\",\"type\":{\"type\":\"struct\",\"fields\":[{\"id\":23,\"name\":\"storageType\",\"type\":\"string\"}]}},",
+        "{\"id\":37,\"name\":\"stats\",\"type\":\"string\"}]}}",
+        ",{\"id\":24,\"name\":\"remove\",\"type\":{\"type\":\"struct\",\"fields\":[",
+        "{\"id\":25,\"name\":\"path\",\"type\":\"string\"}",
+        ",{\"id\":26,\"name\":\"deletionVector\",\"type\":{\"type\":\"struct\",\"fields\":[{\"id\":27,\"name\":\"storageType\",\"type\":\"string\"}]}}]}}",
+        ",{\"id\":28,\"name\":\"sidecar\",\"type\":{\"type\":\"struct\",\"fields\":[",
+        "{\"id\":29,\"name\":\"path\",\"type\":\"string\"}]}}",
+        ",{\"id\":30,\"name\":\"checkpointMetadata\",\"type\":{\"type\":\"struct\",\"fields\":[",
+        "{\"id\":31,\"name\":\"version\",\"type\":\"long\"}]}}]}",
+    ], "")
+    let fields: Vec<tabular.Field> = tabular.parse_fields(std.json.Cursor.new(schema)) catch { _ => fail corrupt(root, "invalid checkpoint projection") }
+    for f in mut fields {
+        if f.name != "add" { continue }
+        for p in mut f.nested { if p.name == "stats" { p.optional_utf8 = true } }
+    }
+    move fields
+}
+
+priv fn checkpoint_text(c: scan.Cell, name: str) -> str fails { delta.Error } {
+    let .One(.Text(b)) = c else { fail .Corrupt { what: "missing checkpoint $name" } }
+    std.text.from_utf8(b) catch { _ => fail .Corrupt { what: "invalid UTF-8 in checkpoint $name" } }
+}
+
+priv fn checkpoint_pairs(c: scan.Cell, name: str) -> Vec<(str, Option<str>)> fails { delta.Error } {
+    let .Map(pairs) = c else { fail .Corrupt { what: "missing checkpoint $name" } }
+    let out: Vec<(str, Option<str>)> = []
+    for (k, v) in pairs {
+        let key: str = checkpoint_text(k, name)?
+        let value: Option<str> = if v.is_null() { .None } else { .Some(checkpoint_text(v, name)?) }
+        out.push((move key, move value))
+    }
+    out
+}
+
+priv fn checkpoint_meta(c: scan.Cell) -> delta.CheckpointMetadata fails { delta.Error } {
+    let id: str = checkpoint_text(c.field(0), "metaData.id")?
+    let schema: str = checkpoint_text(c.field(1), "schemaString")?
+    let .List(cols) = c.field(2) else { fail .Corrupt { what: "missing checkpoint partitionColumns" } }
+    let by: Vec<str> = [checkpoint_text(col, "partition column")? for col in cols]
+    let opts: scan.Cell = c.field(4).field(1)
+    delta.CheckpointMetadata {
+        id: move id, schema: move schema, partition_columns: move by,
+        configuration: checkpoint_pairs(c.field(3), "configuration")?,
+        provider: checkpoint_text(c.field(4).field(0), "format.provider")?,
+        format_options: if opts.is_null() { [] } else { checkpoint_pairs(opts, "format.options")? },
+    }
+}
+
+priv fn checkpoint_protocol(c: scan.Cell) -> delta.CheckpointProtocol fails { delta.Error } {
+    let .Some(reader) = c.field(0).int() else { fail .Corrupt { what: "missing checkpoint minReaderVersion" } }
+    let .Some(writer) = c.field(2).int() else { fail .Corrupt { what: "missing checkpoint minWriterVersion" } }
+    let writes: Vec<str> = []
+    if c.field(3) is .List(names) { for name in names { writes.push(checkpoint_text(name, "writer feature")?) } }
+    delta.CheckpointProtocol { reader: reader, writer: writer, reader_features_present: !c.field(1).is_null(), writer_features: move writes, writer_features_present: !c.field(3).is_null() }
+}
+
+priv fn checkpoint_add(c: scan.Cell) -> delta.CheckpointAdd fails { delta.Error } {
+    let path: str = checkpoint_text(c.field(0), "add.path")?
+    let .Some(size) = c.field(1).int() else { fail .Corrupt { what: "missing checkpoint add.size" } }
+    let partition: Vec<(str, Option<str>)> = checkpoint_pairs(c.field(2), "partitionValues")?
+    let stats: Option<str> = if c.field(4) is .One(.Text(bytes)) {
+        match (try std.text.from_utf8(bytes)) { .Ok(s) => .Some(move s), .Err(_) => .None }
+    } else { .None }
+    delta.CheckpointAdd { path: move path, size: size, partition_values: move partition, stats: move stats }
+}
+
+priv fn checkpoint_row(r: Vec<scan.Cell>) -> delta.CheckpointRow fails { delta.Error } {
+    if r.len() != 6 { fail .Corrupt { what: "invalid checkpoint row" } }
+    let sidecar: bool = !r[4].is_null()
+    let metadata: bool = !r[5].is_null()
+    let dv: bool = !r[2].field(3).is_null() || !r[3].field(1).is_null()
+    if sidecar || metadata || dv {
+        // These markers take precedence within the row even if their payloads cannot be decoded.
+        return delta.CheckpointRow { deletion_vector_present: dv, sidecar_present: sidecar, checkpoint_metadata_present: metadata }
+    }
+    let actions: u64 = 0
+    for c in r { if !c.is_null() { actions += 1 } }
+    if actions > 1 { fail .Corrupt { what: "multiple actions in one checkpoint row" } }
+    delta.CheckpointRow {
+        protocol: if r[0].is_null() { .None } else { .Some(checkpoint_protocol(r[0])?) },
+        metadata: if r[1].is_null() { .None } else { .Some(checkpoint_meta(r[1])?) },
+        add: if r[2].is_null() { .None } else { .Some(checkpoint_add(r[2])?) },
+        remove: if r[3].is_null() { .None } else { .Some(checkpoint_text(r[3].field(0), "remove.path")?) },
+    }
+}
+
+priv fn read_checkpoint(root: str, found: objstore.Found, pool: objstore.Pool) -> Vec<Result<delta.CheckpointRow, delta.Error>>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { scan.ScanError } {
+    let fields: Vec<tabular.Field> = checkpoint_fields(root)?
+    let groups: Vec<Vec<Vec<scan.Cell>>> = scan.read_rows([(found.version_url(), found.size)], fields, pool)?
+    let out: Vec<Result<delta.CheckpointRow, delta.Error>> = []
+    for rows in groups {
+        for r in rows { out.push(try checkpoint_row(r)) }
+    }
+    out
+}

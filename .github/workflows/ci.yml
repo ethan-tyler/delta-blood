@@ -1,0 +1,56 @@
+# Build and test the standalone reader and its Iceblood integration from a clean checkout.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  native:
+    name: Native (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: linux-x86_64, os: ubuntu-24.04 }
+          - { platform: macos-arm64, os: macos-15 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      # Blood's limit of 30 seconds for a test is short for a hosted machine. Iceblood's own CI has this one, too.
+      BLOOD_TEST_TIMEOUT_MS: 120000
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned Blood
+        run: |
+          uname -a
+          clang --version
+          integrations/iceblood/blood.sh "$RUNNER_TEMP/blood"
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+      - name: Check, build and test the standalone Delta workspace
+        run: |
+          blood check
+          blood lint pkg/delta
+          blood build delta.Replay.finish --emit staticlib --dev -o "$RUNNER_TEMP/libdelta.a"
+          blood test
+      - name: Materialize the pinned Iceblood with the reader
+        run: integrations/iceblood/iceblood.sh materialize "$RUNNER_TEMP/iceblood"
+      - name: Check, lint, test and build
+        run: |
+          time integrations/iceblood/iceblood.sh test "$RUNNER_TEMP/iceblood"
+          du -sh "$RUNNER_TEMP/iceblood/.blood"

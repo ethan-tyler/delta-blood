@@ -1,0 +1,42 @@
+/// Publish one complete in-memory snapshot of the planned Delta version.
+namespace delta
+
+/// A replay has exactly one next commit. Applying a commit consumes the previous state.
+pub struct Replay {
+    priv segment: Segment,
+    priv image: Image,
+    priv next: u64 = 0,
+}
+
+/// Supply the selected checkpoint's identity and its full row projection, or start from the JSON history.
+/// Projection errors are encountered in row order with replay errors.
+pub fn start_replay(move segment: Segment, checkpoint: Option<(LogEntry, Vec<Result<CheckpointRow, Error>>)>) -> Replay fails { Error } {
+    let image: Image = match checkpoint {
+        .Some((entry, rows)) => {
+            if segment.checkpoint != .Some(entry) { fail .Corrupt { what: "unexpected Delta checkpoint" } }
+            seed_checkpoint(rows)?
+        },
+        .None => {
+            if segment.checkpoint is .Some(_) { fail .Corrupt { what: "missing planned Delta checkpoint" } }
+            empty_image()
+        },
+    }
+    Replay { segment: move segment, image: move image }
+}
+
+pub fn Replay.apply(move s: Replay, entry: LogEntry, doc: [u8]) -> Replay fails { Error } {
+    if s.next >= s.segment.commits.len() || entry != s.segment.commits[s.next] {
+        fail .Corrupt { what: "unexpected Delta commit ${entry.version}" }
+    }
+    replay(mut s.image, doc)?
+    s.next += 1
+    move s
+}
+
+pub fn Replay.finish(move s: Replay) -> Snapshot fails { Error } {
+    if s.next != s.segment.commits.len() {
+        let version: i64 = s.segment.commits[s.next].version
+        fail .Corrupt { what: "missing planned Delta commit $version" }
+    }
+    snapshot_of(s.segment.version, s.image)?
+}

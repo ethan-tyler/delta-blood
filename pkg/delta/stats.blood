@@ -1,0 +1,68 @@
+/// Optional enclosing endpoints from the winning Delta add.
+namespace delta
+
+priv fn retain_pruning_stats(mut image: Image, move stats: Option<str>, add: std.json.Cursor) -> Option<str> {
+    let .Some(s) = move stats else { return .None }
+    // Charge even for short strings and don't replenish on remove or replacement.
+    let charge: u64 = s.len() + 64
+    if s.len() == 0 || s.len() > 4096 || charge > image.stats_budget { return .None }
+    if (add.get_field("stats_parsed") catch { std.json.Bad { .. } => return .None }) is .Some(_) { return .None }
+    image.stats_budget -= charge
+    .Some(move s)
+}
+
+pub fn Snapshot.pruning_bytes(s: Snapshot) -> u64 {
+    let bytes: u64 = 0
+    for f in s.files { if f.pruning_stats is .Some(text) { bytes += 64 + text.len() } }
+    bytes
+}
+
+pub fn Snapshot.pruning_bounds(s: Snapshot, file: File, columns: Vec<u64>) -> Vec<(u64, i64, i64)> {
+    let wanted: Vec<u64> = [i for i in columns if i < s.fields.len() && !s.partition_fields.contains(i) && (s.fields[i].typ is .Int | .Long | .Date)]
+    if wanted.len() == 0 { return [] }
+    let .Some(text) = file.pruning_stats else { return [] }
+    let doc: std.json.Doc = std.json.Doc.parse_with(text, std.json.ParseOptions { surrogates: .Reject }) catch { std.json.Bad { .. } => return [] }
+    let root = doc.root()
+    if !unambiguous_object(root) { return [] }
+    let keys = root.fields()
+    while keys.next(root) is .Some(f) {
+        match f.key_str() {
+            "minValues" | "maxValues" | "numRecords" | "nullCount" => {},
+            "tightBounds" => { if !f.value.is_bool() { return [] } },
+            _ => return [],
+        }
+    }
+    let .Some(lows) = root.get("minValues") else { return [] }
+    let .Some(highs) = root.get("maxValues") else { return [] }
+    if !unambiguous_object(lows) || !unambiguous_object(highs) { return [] }
+    let out: Vec<(u64, i64, i64)> = []
+    for i in wanted {
+        let f: view Field = s.fields[i]
+        let name: str = f.physical_name()
+        let .Some(l) = lows.get(name) else { continue }
+        let .Some(h) = highs.get(name) else { continue }
+        let .Some(lo) = pruning_endpoint(l, f.typ) else { continue }
+        let .Some(hi) = pruning_endpoint(h, f.typ) else { continue }
+        if lo <= hi { out.push((i, lo, hi)) }
+    }
+    out
+}
+
+priv fn unambiguous_object(node: std.json.DocNode) -> bool {
+    if !node.is_object() { return false }
+    let seen: Set<str> = Set.new()
+    let fields = node.fields()
+    while fields.next(node) is .Some(f) { if !seen.insert(f.key_str()) { return false } }
+    true
+}
+
+priv fn pruning_endpoint(node: std.json.DocNode, typ: FieldType) -> Option<i64> {
+    if typ == .Date {
+        // The standard parser requires YYYY-MM-DD and checks month length and leap years.
+        let date: std.time.Date = (try std.time.parse_date(node.as_str()?)).ok()?
+        return .Some(std.time.days_from_civil(date))
+    }
+    let n: i64 = (try std.json.Cursor.new(node.raw_bytes()).as_i64()).ok()?
+    if typ == .Int && (n < std.i32.MIN.to_i64() || n > std.i32.MAX.to_i64()) { return .None }
+    .Some(n)
+}

@@ -1,0 +1,266 @@
+/// Validate a flat Delta schema, its column mapping by name and its typed partition constants.
+namespace delta
+
+@derive(Copy, Eq, Show)
+pub enum FieldType {
+    Long
+    Int
+    Text
+    Bool
+    Date
+    /// A fixed-point number of up to `precision` digits, of which `scale` are after the point: `0 <= scale <= precision` and
+    /// `1 <= precision <= 38`. The log's values of such columns aren't read.
+    Decimal { precision: u32, scale: u32 }
+}
+
+@derive(Eq, Show)
+pub struct Field {
+    pub name: str,
+    pub typ: FieldType,
+    pub nullable: bool,
+    /// Set exactly if the snapshot maps columns by name.
+    pub mapping: Option<Mapping> = .None,
+}
+
+/// How data files and the log know a column of a table in NAME mode.
+@derive(Eq, Show)
+pub struct Mapping {
+    /// The exact name right below a data file's root, and the key of partition values and statistics. A dot in it is a
+    /// character like any other.
+    pub physical_name: str,
+    /// The column's identity across renames. Files may have other ids or none, so it finds nothing in them.
+    pub id: i32,
+}
+
+/// The name of the column in data files, partition values and statistics.
+pub fn Field.physical_name(f: Field) -> str { if f.mapping is .Some(m) { m.physical_name.clone() } else { f.name.clone() } }
+
+@derive(Eq, Show)
+pub enum PartitionValue {
+    Null
+    Long(i64)
+    Int(i32)
+    Text(str)
+    Bool(bool)
+    /// Days since 1970-01-01.
+    Date(i64)
+}
+
+@derive(Eq, Show)
+pub struct File {
+    pub path: str,
+    pub size: u64,
+    /// Physical rows reported by the active add. This is also the visible count for trusted DV-free tables.
+    pub num_records: Option<u64> = .None,
+    priv pruning_stats: Option<str> = .None,
+    /// Values in the order of the snapshot's partition field indexes.
+    pub partition: Vec<PartitionValue>,
+}
+
+/// The validated state at a numeric log version. Accessors return values owned by the caller.
+pub struct Snapshot {
+    priv table_id: str,
+    priv version: i64,
+    priv fields: Vec<Field>,
+    /// Indexes into fields, in metadata order.
+    priv partition_fields: Vec<u64>,
+    priv files: Vec<File>,
+}
+
+pub fn Snapshot.table_id(s: Snapshot) -> str { s.table_id.clone() }
+pub fn Snapshot.version(s: Snapshot) -> i64 { s.version }
+pub fn Snapshot.fields(s: Snapshot) -> Vec<Field> { s.fields.clone() }
+pub fn Snapshot.partition_fields(s: Snapshot) -> Vec<u64> { s.partition_fields.clone() }
+pub fn Snapshot.files(s: Snapshot) -> Vec<File> { s.files.clone() }
+
+/// The fields of `schema`, one element each.
+priv fn fields_in(schema: str) -> std.json.Cursor fails { std.json.Bad, Error } {
+    let doc: std.json.Cursor = std.json.Cursor.new(schema)
+    let check: std.json.Cursor = doc
+    check.skip_value()?
+    if !check.at_end() { fail Error.Corrupt { what: "trailing schema data" } }
+    unique_keys(doc)?
+    if doc.field("type")?.as_str()? != "struct" { fail Error.Corrupt { what: "non-struct Delta schema" } }
+    doc.field("fields")?
+}
+
+/// `mapped` says that columns are mapped by name. Otherwise what fields say about a mapping has no meaning and isn't checked.
+/// That a mapping's names and ids are distinct is up to [[note_columns]], which has seen every schema before this does.
+priv fn schema_fields(schema: str, mapped: bool = false) -> Vec<Field> fails { std.json.Bad, Error } {
+    let it: std.json.Cursor = fields_in(schema)?
+    let fields: Vec<Field> = []
+    let names: Set<str> = Set.new()
+    while it.next_elem()? is .Some(f) {
+        unique_keys(f)?
+        let name: str = f.field("name")?.as_str()?
+        if name.len() == 0 || name.contains(".") || !names.insert(std.text.lower(name)) {
+            fail Error.Unsupported { what: "ambiguous Delta column $name" }
+        }
+        let kind: std.json.Cursor = f.field("type")?
+        if kind.kind()? != .Str { fail Error.Unsupported { what: "nested Delta column $name" } }
+        let label: str = kind.as_str()?
+        let typ: FieldType = match label {
+            "long" => .Long, "integer" => .Int, "string" => .Text, "boolean" => .Bool, "date" => .Date,
+            _ => decimal_type(label) ?? fail Error.Unsupported { what: "Delta type $label on $name" },
+        }
+        if fields.len() >= 65536 { fail Error.Unsupported { what: "over 65536 Delta fields" } }
+        if mapped && f.get_field("metadata")? is .Some(meta) && meta.get_field("delta.typeChanges")? is .Some(_) {
+            fail Error.Unsupported { what: "Delta type widening on $name" }
+        }
+        let mapping: Option<Mapping> = if mapped { .Some(mapping_of(f, name)?) } else { .None }
+        fields.push(Field { name: move name, typ: typ, nullable: f.field("nullable")?.as_bool()?, mapping: move mapping })
+    }
+    if fields.len() == 0 { fail Error.Unsupported { what: "an empty Delta schema" } }
+    fields
+}
+
+/// The type `decimal(p,s)`, written as Spark does. Anything else, such as another spelling of it, is none.
+priv fn decimal_type(label: str) -> Option<FieldType> {
+    if !label.starts_with("decimal(") || !label.ends_with(")") { return .None }
+    let inner: view str = label[8..label.len() - 1]
+    let comma: u64 = inner.find(",") ?? return .None
+    let precision: u64 = (try std.text.parse_u64(inner[0..comma])).ok()?
+    let scale: u64 = (try std.text.parse_u64(inner[comma + 1..inner.len()])).ok()?
+    if precision < 1 || precision > 38 || scale > precision || label != "decimal($precision,$scale)" { return .None }
+    .Some(.Decimal { precision: precision.to_u32(), scale: scale.to_u32() })
+}
+
+priv fn mapping_of(f: std.json.Cursor, name: str) -> Mapping fails { std.json.Bad, Error } {
+    let .Some(meta) = f.get_field("metadata")? else { fail Error.Corrupt { what: "no column mapping on $name" } }
+    if meta.kind()? != .Object { fail Error.Corrupt { what: "invalid field metadata on $name" } }
+    unique_keys(meta)?
+    let .Some(physical) = meta.get_field("delta.columnMapping.physicalName")? else { fail Error.Corrupt { what: "no Delta physical name on $name" } }
+    if physical.kind()? != .Str { fail Error.Corrupt { what: "invalid Delta physical name on $name" } }
+    let text: str = physical.as_str()?
+    if text.len() == 0 { fail Error.Corrupt { what: "empty Delta physical name on $name" } }
+    let .Some(id) = meta.get_field("delta.columnMapping.id")? else { fail Error.Corrupt { what: "no Delta column mapping id on $name" } }
+    let n: i64 = id.as_i64() catch { std.json.Bad { .. } => fail Error.Corrupt { what: "invalid Delta column mapping id on $name" } }
+    if n < std.i32.MIN.to_i64() || n > std.i32.MAX.to_i64() { fail Error.Corrupt { what: "invalid Delta column mapping id on $name" } }
+    Mapping { physical_name: move text, id: n.to_i32() }
+}
+
+/// Which column has which physical name, by all schemas from the start of a replay on. The protocol wants a physical name to be
+/// one column's in all versions of a table. If it became another one's, that would show the values that active files have of the first.
+/// A checkpoint only has the columns of its own version, so what came before it isn't known here.
+priv struct Owners {
+    /// The mapping id of each physical name, and the other way round.
+    priv ids: Map<str, i32> = Map.new(),
+    priv names: Map<i32, str> = Map.new(),
+    /// The schemas from before the table mapped columns, which only matter once it does.
+    priv unmapped: Vec<str> = [],
+    /// Names from those schemas that no mapped column has kept.
+    priv lost: Set<str> = Set.new(),
+}
+
+/// Checks the columns of a schema that a commit or a checkpoint has brought against those before it, and keeps them.
+priv fn note_columns(mut image: Image) fails { Error } {
+    let .Some(meta) = image.meta else { return }
+    let (schema, mapped): (str, bool) = (meta.schema.clone(), meta.mode == "name")
+    if !mapped {
+        image.owners.unmapped.push(move schema)
+        return
+    }
+    image.owners.note_mapped(schema) catch {
+        std.json.Bad { at, .. } => fail Error.Corrupt { what: "invalid Delta schema near byte $at" }
+        e => fail e
+    }
+}
+
+priv fn Owners.note_mapped(mut o: Owners, schema: str) fails { std.json.Bad, Error } {
+    // Files from before the mapping have a column under the name that it had last. Only it may keep that name.
+    let last: Set<str> = Set.new()
+    for i in 0..o.unmapped.len() {
+        let it: std.json.Cursor = fields_in(o.unmapped[i])?
+        while it.next_elem()? is .Some(f) {
+            let name: str = f.field("name")?.as_str()?
+            if i + 1 == o.unmapped.len() { let _ = last.insert(name.clone()) }
+            let _ = o.lost.insert(move name)
+        }
+    }
+    o.unmapped = []
+    let (names, ids): (Set<str>, Set<i32>) = (Set.new(), Set.new())
+    let it: std.json.Cursor = fields_in(schema)?
+    while it.next_elem()? is .Some(f) {
+        unique_keys(f)?
+        let name: str = f.field("name")?.as_str()?
+        let m: Mapping = mapping_of(f, name)?
+        let physical: str = m.physical_name.clone()
+        if !names.insert(physical.clone()) { fail Error.Corrupt { what: "repeated Delta physical name $physical" } }
+        if !ids.insert(m.id) { fail Error.Corrupt { what: "repeated Delta column mapping id ${m.id}" } }
+        if o.lost.contains(physical) {
+            if !last.contains(physical) { fail Error.Corrupt { what: "the Delta physical name $physical of a column from before the table mapped columns" } }
+            if name != physical { fail Error.Unsupported { what: "the name $name for the column $physical in the commit that starts to map columns" } }
+            let _ = o.lost.remove(physical)
+        }
+        if o.ids.lookup(physical) is .Some(id) && id != m.id { fail Error.Corrupt { what: "the Delta physical name $physical for the column mapping ids $id and ${m.id}" } }
+        if o.names.lookup(m.id) is .Some(had) && had != physical { fail Error.Corrupt { what: "the Delta column mapping id ${m.id} for the physical names $had and $physical" } }
+        o.names.insert(m.id, physical.clone())
+        o.ids.insert(move physical, m.id)
+    }
+}
+
+priv fn partition_of(f: RawFile, fields: Vec<Field>, cols: Vec<u64>) -> Vec<PartitionValue> fails { Error } {
+    if f.partition.len() != cols.len() { fail .Corrupt { what: "wrong number of partition values for ${f.path}" } }
+    let out: Vec<PartitionValue> = []
+    for i in cols {
+        let col: view Field = fields[i]
+        let name: str = col.physical_name()
+        let found: bool = false
+        for (key, value) in f.partition {
+            if key != name { continue }
+            found = true
+            if value is .Some(s) && s.len() > 0 {
+                let .Some(d) = parse_partition(s, col.typ) else { fail .Corrupt { what: "invalid partition value for $key" } }
+                out.push(move d)
+            } else {
+                out.push(.Null)
+            }
+            break
+        }
+        if !found { fail .Corrupt { what: "missing Delta partition key $name" } }
+    }
+    out
+}
+
+priv fn parse_partition(s: str, typ: FieldType) -> Option<PartitionValue> {
+    match typ {
+        .Text => .Some(.Text(s.clone())),
+        .Bool => match std.text.lower(s) {
+            "true" => .Some(.Bool(true)), "false" => .Some(.Bool(false)), _ => .None,
+        },
+        .Int => {
+            let v: i64 = (try std.text.parse_i64(s)).ok()?
+            if v < std.i32.MIN.to_i64() || v > std.i32.MAX.to_i64() { .None } else { .Some(.Int(v.to_i32())) }
+        },
+        .Long => .Some(.Long((try std.text.parse_i64(s)).ok()?)),
+        .Date => .Some(.Date(std.time.days_from_civil((try std.time.parse_date(s)).ok()?))),
+        // [[snapshot_of]] refuses such a partition column.
+        .Decimal { .. } => .None,
+    }
+}
+
+priv fn snapshot_of(version: i64, image: Image) -> Snapshot fails { Error } {
+    let .Some(meta) = image.meta else { fail .Corrupt { what: "missing Delta metadata" } }
+    check_mode(image)?
+    let fields: Vec<Field> = schema_fields(meta.schema, meta.mode == "name") catch {
+        std.json.Bad { at, .. } => fail Error.Corrupt { what: "invalid Delta schema near byte $at" }
+        e => fail e
+    }
+    let cols: Vec<u64> = []
+    for name in meta.by {
+        for i in 0..fields.len() {
+            if fields[i].name != name { continue }
+            if cols.contains(i) { fail .Corrupt { what: "repeated Delta partition column $name" } }
+            // Its values are text in the log, and nothing here has proved an exact reading of them.
+            if fields[i].typ is .Decimal { .. } { fail .Unsupported { what: "the Delta partition column $name of a decimal type" } }
+            cols.push(i)
+        }
+    }
+    if cols.len() != meta.by.len() { fail .Corrupt { what: "a partition column absent from the schema" } }
+    let files: Vec<File> = []
+    for k in image.live.keys_view() {
+        let .Some(f) = image.live.get_view(k) else { fail .Corrupt { what: "lost Delta file" } }
+        files.push(File { path: f.path.clone(), size: f.size, num_records: f.num_records, pruning_stats: f.pruning_stats.clone(), partition: partition_of(f, fields, cols)? })
+    }
+    Snapshot { table_id: meta.id.clone(), version: version, fields: move fields, partition_fields: move cols, files: move files }
+}

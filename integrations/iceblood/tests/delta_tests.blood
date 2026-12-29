@@ -1,0 +1,322 @@
+/// SQL on Delta tables: checkpoints, spellings of one path, and sessions that read several versions.
+namespace engine
+
+/// Data files `a`, `b` and `c` in `d`, under a directory with a name beyond ASCII. Their ids are 1 and 2, 2, and 7.
+priv fn delta_files(d: str) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error, objstore.StoreError, std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$d/city=Zürich")?
+    std.sys.Fs.make_dir_all("$d/_delta_log")?
+    for (name, ids) in [("a", "(1), (2)"), ("b", "(2)"), ("c", "(7)")] {
+        let _ = told_in(d, "copy (select x::bigint as id from (values $ids) t(x)) to '$d/city=Zürich/$name.parquet'")?
+    }
+}
+
+/// Writes the commit `version`, with single quotes for JSON's double ones.
+priv fn commit_in(d: str, version: u64, actions: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write("$d/_delta_log/0000000000000000000$version.json", std.bytes.of_str(std.text.join(actions, "\n").replace("'", "\"")))?
+}
+
+priv const DELTA_SCHEMA: str = "{\"type\":\"struct\",\"fields\":[{\"name\":\"id\",\"type\":\"long\",\"nullable\":true},{\"name\":\"city\",\"type\":\"string\",\"nullable\":true}]}"
+
+priv fn delta_start() -> Vec<str> {
+    let schema: str = DELTA_SCHEMA.replace("\"", "\\'")
+    ["{'protocol':{'minReaderVersion':1,'minWriterVersion':2}}",
+     "{'metaData':{'id':'t','format':{'provider':'parquet'},'schemaString':'$schema','partitionColumns':['city'],'configuration':{}}}"]
+}
+
+priv fn delta_add(d: str, path: str, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    "{'add':{'path':'$path','partitionValues':{'city':'Zürich'},'size':${std.sys.Fs.read("$d/city=Zürich/$name.parquet")?.len()},'modificationTime':1,'dataChange':true}}"
+}
+
+priv fn delta_remove(path: str) -> str { "{'remove':{'path':'$path','dataChange':true}}" }
+
+/// A checkpoint of version 0 in which `path` names file `a`, with a tombstone of `gone`.
+priv fn checkpoint_in(d: str, path: str, gone: str, features: str = "['appendOnly']", stats_field: str = "") needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error, objstore.StoreError, std.sys.IoError } {
+    let size: u64 = std.sys.Fs.read("$d/city=Zürich/a.parquet")?.len()
+    let _ = told_in(d, "copy (select case when i = 0 then {'minReaderVersion': 1, 'minWriterVersion': 7, 'writerFeatures': $features} end as protocol, case when i = 1 then {'id': 't', 'schemaString': '$DELTA_SCHEMA', 'partitionColumns': ['city'], 'configuration': map(['k'], ['v']), 'format': {'provider': 'parquet'}} end as \"metaData\", case when i = 2 then {'path': '$path', 'size': $size, 'partitionValues': map(['city'], ['Zürich'])$stats_field} end as add, case when i = 3 then {'path': '$gone'} end as remove from range(4) t(i)) to '$d/_delta_log/00000000000000000000.checkpoint.parquet'")?
+}
+
+/// Why the scan refuses `text`.
+priv fn delta_refusal(d: str, text: str) -> str needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { objstore.StoreError } {
+    let rows: Vec<str> = told_in(d, text) catch {
+        Error.Scan { error: .Table { error: .Corrupt { what }, .. } } => return "corrupt: $what"
+        Error.Scan { error: .Table { error: .Unsupported { what }, .. } } => return "unsupported: $what"
+        objstore.StoreError.Local { path } => fail .Local { path: path.clone() }
+        _ => return "something else"
+    }
+    "nothing: ${std.text.join(rows, ";")}"
+}
+
+test "a Delta delete finds its file under another spelling" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        for (added, removed) in [("city=Zürich", "city=Z%C3%BCrich"), ("city=Z%C3%BCrich", "city=Zürich"), ("city%3dZ%c3%bcrich", "city%3DZ%C3%BCrich")] {
+            let d: str = files_dir()
+            delta_files(d)?
+            let first: Vec<str> = delta_start()
+            first.push(delta_add(d, "$added/a.parquet", "a")?)
+            commit_in(d, 0, first)?
+            commit_in(d, 1, [delta_add(d, "$added/b.parquet", "b")?, delta_remove("$removed/a.parquet")])?
+            for off in [0u64, std.u64.MAX] {
+                assert told_in(d, "select id from read_delta('$d', version => 0) order by id", off)? == ["1", "2"]
+                assert told_in(d, "select id, city from read_delta('$d') order by id", off)? == ["2|Zürich"]
+                assert told_in(d, "select count(*) from read_delta('$d')", off)? == ["1"]
+            }
+            std.sys.Fs.remove_tree(d)?
+        }
+    }
+}
+
+test "a Delta delete after a checkpoint finds its file under another spelling" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = files_dir()
+        delta_files(d)?
+        checkpoint_in(d, "city=Zürich/a.parquet", "old.parquet")?
+        commit_in(d, 1, [delta_remove("city=Z%C3%BCrich/a.parquet"), delta_add(d, "city=Zürich/b.parquet", "b")?])?
+        for off in [0u64, std.u64.MAX] {
+            assert told_in(d, "select id from read_delta('$d', version => 0) order by id", off)? == ["1", "2"]
+            assert told_in(d, "select id from read_delta('$d') order by id", off)? == ["2"]
+        }
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
+test "a Delta checkpoint that has a file both live and removed, or a protocol or path beyond this reader, is refused" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = files_dir()
+        delta_files(d)?
+        let q: str = "select count(*) from read_delta('$d')"
+        checkpoint_in(d, "city=Zürich/a.parquet", "old.parquet")?
+        assert told_in(d, q)? == ["2"]
+        // What delta-rs writes after a delete whose spelling it doesn't recognize.
+        checkpoint_in(d, "city=Zürich/a.parquet", "city=Z%C3%BCrich/a.parquet")?
+        assert delta_refusal(d, q)? == "corrupt: more than one checkpoint action for the file city=Zürich/a.parquet"
+        checkpoint_in(d, "city=Zürich/a.parquet", "file:///old.parquet")?
+        assert delta_refusal(d, q)? == "unsupported: the file path file:///old.parquet, which isn't a plain relative one"
+        checkpoint_in(d, "city=Zürich/a.parquet", "old.parquet", "['catalogManaged']")?
+        assert delta_refusal(d, q)? == "unsupported: a catalog-managed Delta table"
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
+/// The table in `d` at `version` as the source gives it: its schema, partition columns and version, and its files by name.
+priv fn delta_state(d: str, version: u64, trust: bool = false) -> (tabular.Table, str, Vec<tabular.Entry>) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { scan.ScanError, objstore.StoreError } {
+    let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
+    defer pool.close()
+    let opened: Vec<scan.OpenTable<delta_iceblood.Delta>> = delta_iceblood.open([(scan.SourceCall { url: d.clone(), options: [("version", "$version"), ("trust_log_stats", if trust { "true" } else { "false" })] }, .None)], pool)?
+    let files: Vec<tabular.Entry> = opened[0].state.list(opened[0].table, scan.Demand { filters: [], columns: [] }, pool)
+    files.sort_by(|a: tabular.Entry, b: tabular.Entry| -> std.Ordering { a.url.cmp(b.url) })
+    (opened[0].table.clone(), opened[0].version.clone(), move files)
+}
+
+test "optional checkpoint stats use only the JSON string leaf" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = files_dir()
+        delta_files(d)?
+        let cases: Vec<(str, Option<u64>)> = [
+            (", 'stats': '{\"numRecords\":2}'", .Some(2u64)),
+            (", 'stats': '{\"numRecords\":2,\"numRecords\":2}'", .None),
+            (", 'stats': '{\"numRecords\":2'", .None),
+            (", 'stats': 0", .None),
+            (", 'stats': {'numRecords': 0}", .None),
+            (", 'stats_parsed': {'numRecords': 0}", .None),
+        ]
+        for (field, expected) in cases {
+            checkpoint_in(d, "city=Zürich/a.parquet", "old.parquet", "['appendOnly']", field)?
+            let (_, _, safe) = delta_state(d, 0)?
+            assert safe.len() == 1 && !safe[0].counted && safe[0].rows == 0 && safe[0].pruning_bounds.len() == 0
+            let (_, _, files) = delta_state(d, 0, true)?
+            assert files.len() == 1 && files[0].counted == (expected is .Some(_))
+            assert files[0].rows == (expected ?? 0)
+            for off in [0u64, std.u64.MAX] {
+                assert told_in(d, "select count(*) from read_delta('$d')", off)? == ["2"]
+            }
+        }
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
+test "a Delta checkpoint and the commits after it give the schema and the files that all commits give" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = files_dir()
+        delta_files(d)?
+        // Version 1 adds a column in front and file c. Version 2 replaces a with b.
+        let wider: str = DELTA_SCHEMA.replace("[{", "[{\"name\":\"late\",\"type\":\"date\",\"nullable\":true},{")
+        let first: Vec<str> = delta_start()
+        let second: str = first[1].replace(DELTA_SCHEMA.replace("\"", "\\'"), wider.replace("\"", "\\'"))
+        first.push(delta_add(d, "city=Z%C3%BCrich/a.parquet", "a")?)
+        commit_in(d, 0, first)?
+        commit_in(d, 1, [move second, delta_add(d, "city=Z%C3%BCrich/c.parquet", "c")?])?
+        commit_in(d, 2, [delta_remove("city=Z%C3%BCrich/a.parquet"), delta_add(d, "city=Z%C3%BCrich/b.parquet", "b")?])?
+        let (table1, name1, files1) = delta_state(d, 1)?
+        let (table2, name2, files2) = delta_state(d, 2)?
+        assert [f.name.clone() for f in table2.fields] == ["late", "id", "city"]
+        assert [f.typ for f in table2.fields] == [.Date, .Long, .Text]
+        assert [f.url.clone() for f in files1] == ["$d/city=Zürich/a.parquet", "$d/city=Zürich/c.parquet"]
+        assert [f.url.clone() for f in files2] == ["$d/city=Zürich/b.parquet", "$d/city=Zürich/c.parquet"]
+
+        // The same state at version 1, with the paths spelled in another way, and nothing before it.
+        let size_a: u64 = std.sys.Fs.read("$d/city=Zürich/a.parquet")?.len()
+        let size_c: u64 = std.sys.Fs.read("$d/city=Zürich/c.parquet")?.len()
+        let _ = told_in(d, "copy (select case when i = 0 then {'minReaderVersion': 1, 'minWriterVersion': 2} end as protocol, case when i = 1 then {'id': 't', 'schemaString': '$wider', 'partitionColumns': ['city'], 'configuration': map(['k'], ['v']), 'format': {'provider': 'parquet'}} end as \"metaData\", case i when 2 then {'path': 'city=Zürich/c.parquet', 'size': $size_c, 'partitionValues': map(['city'], ['Zürich'])} when 3 then {'path': 'city=Zürich/a.parquet', 'size': $size_a, 'partitionValues': map(['city'], ['Zürich'])} end as add from range(4) t(i)) to '$d/_delta_log/00000000000000000001.checkpoint.parquet'")?
+        std.sys.Fs.remove("$d/_delta_log/00000000000000000000.json")?
+        std.sys.Fs.remove("$d/_delta_log/00000000000000000001.json")?
+        assert delta_state(d, 1)? == (table1.clone(), name1.clone(), files1.clone())
+        assert delta_state(d, 2)? == (table2.clone(), name2.clone(), files2.clone())
+        for off in [0u64, std.u64.MAX] {
+            assert told_in(d, "select * from read_delta('$d') order by id", off)? == ["NULL|2|Zürich", "NULL|7|Zürich"]
+        }
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
+test "a Delta checkpoint that is broken, incomplete or beyond this reader is refused, not passed over" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = files_dir()
+        delta_files(d)?
+        let q: str = "select count(*) from read_delta('$d')"
+        let at: str = "$d/_delta_log/00000000000000000000.checkpoint.parquet"
+        let protocol: str = "case when i = 0 then {'minReaderVersion': 1, 'minWriterVersion': 2} end as protocol"
+        let meta: str = "case when i = 1 then {'id': 't', 'schemaString': '$DELTA_SCHEMA', 'partitionColumns': ['city'], 'configuration': map(['k'], ['v']), 'format': {'provider': 'parquet'}} end as \"metaData\""
+        for (columns, why) in [
+            ("$protocol, $meta", "nothing: 0"),
+            (protocol.clone(), "corrupt: checkpoint lacks protocol or metaData"),
+            (meta.clone(), "corrupt: checkpoint lacks protocol or metaData"),
+            ("${protocol.replace("i = 0", "i < 2")}, ${meta.replace("i = 1", "i = 2")}", "corrupt: duplicate checkpoint protocol"),
+            ("${protocol.replace("'minReaderVersion': 1", "'minReaderVersion': 2")}, $meta", "unsupported: minReaderVersion 2"),
+            ("$protocol, ${meta.replace("['k'], ['v']", "['delta.columnMapping.mode'], ['name']")}", "unsupported: Delta column mapping"),
+            ("$protocol, $meta, case when i = 2 then {'path': 'x.parquet'} end as sidecar", "unsupported: Delta V2 checkpoint"),
+            ("$protocol, $meta, case when i = 2 then {'version': 0} end as \"checkpointMetadata\"", "unsupported: Delta V2 checkpoint"),
+            ("$protocol, $meta, case when i = 2 then {'path': 'city=Zürich/a.parquet', 'size': 1, 'partitionValues': map(['city'], ['Zürich']), 'deletionVector': {'storageType': 'u'}} end as add", "unsupported: Delta deletion vectors"),
+            ("$protocol, $meta, case when i = 2 then {'path': 'old.parquet', 'deletionVector': {'storageType': 'u'}} end as remove", "unsupported: Delta deletion vectors"),
+            ("${protocol.replace("'minReaderVersion': 1", "'minReaderVersion': 3")}, $meta, case when i = 2 then {'path': 'old.parquet', 'deletionVector': {'storageType': 'u'}} end as remove", "unsupported: minReaderVersion 3"),
+            ("$protocol, ${meta.replace("i = 1", "i = 0")}", "corrupt: multiple actions in one checkpoint row"),
+        ] {
+            let _ = told_in(d, "copy (select $columns from range(3) t(i)) to '$at'")?
+            assert delta_refusal(d, q)? == why
+        }
+        // Bytes that aren't Parquet, though the commit of that version is there, too.
+        commit_in(d, 0, delta_start())?
+        std.sys.Fs.write(at, std.bytes.of_str("PAR1, but no more"))?
+        assert !delta_refusal(d, q)?.starts_with("nothing")
+        std.sys.Fs.remove(at)?
+        assert delta_refusal(d, q)? == "nothing: 0"
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
+test "a session reads several versions of a Delta table and sees new commits" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = files_dir()
+        delta_files(d)?
+        checkpoint_in(d, "city=Zürich/a.parquet", "old.parquet")?
+        commit_in(d, 1, [delta_remove("city=Z%C3%BCrich/a.parquet"), delta_add(d, "city=Zürich/b.parquet", "b")?])?
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
+        defer pool.close()
+        let lake: Lake = Lake.folder(d)
+        let now: str = "select sum(id) from read_delta('$d')"
+        for _ in 0..2 {
+            assert rows_of("select sum(id) from read_delta('$d', version => 0)", mut lake, pool)? == "3"
+            assert rows_of(now, mut lake, pool)? == "2"
+        }
+        assert rows_of("select (select sum(id) from read_delta('$d', version => 0)), (select sum(id) from read_delta('$d', version => 1))", mut lake, pool)? == "3,2"
+        let _ = rows_of("begin", mut lake, pool)?
+        assert rows_of(now, mut lake, pool)? == "2"
+        commit_in(d, 2, [delta_add(d, "city=Zürich/c.parquet", "c")?])?
+        assert rows_of(now, mut lake, pool)? == "2"
+        let _ = rows_of("commit", mut lake, pool)?
+        assert rows_of(now, mut lake, pool)? == "9"
+        assert rows_of("select sum(id) from read_delta('$d', version => 1)", mut lake, pool)? == "2"
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
+test "Delta log statistics are opt-in per source in a shared session and statement" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = files_dir()
+        delta_files(d)?
+        let actions: Vec<str> = delta_start()
+        let a: str = delta_add(d, "city=Zürich/a.parquet", "a")?
+        let b: str = delta_add(d, "city=Zürich/b.parquet", "b")?
+        actions.push("${a[0..a.len() - 2]},'stats':'{\\'numRecords\\':998,\\'minValues\\':{\\'id\\':50},\\'maxValues\\':{\\'id\\':60}}'}}")
+        actions.push("${b[0..b.len() - 2]},'stats':'{\\'numRecords\\':1}'}}")
+        commit_in(d, 0, actions)?
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
+        defer pool.close()
+        let lake: Lake = Lake.folder(d)
+        let trusted: str = "read_delta('$d', trust_log_stats => true)"
+        let safe: str = "read_delta('$d')"
+        let explicit: str = "read_delta('$d', trust_log_stats => false)"
+        for _ in 0..2 {
+            assert rows_of("select count(*) from $trusted", mut lake, pool)? == "999"
+            assert rows_of("select count(*) from $safe", mut lake, pool)? == "3"
+            assert rows_of("select count(*) from $explicit", mut lake, pool)? == "3"
+            assert rows_of("select count(*) from $trusted where id = 1", mut lake, pool)? == "0"
+            assert rows_of("select count(*) from $safe where id = 1", mut lake, pool)? == "1"
+            assert rows_of("select (select count(*) from $trusted), (select count(*) from $safe), (select count(*) from $explicit)", mut lake, pool)? == "999,3,3"
+            assert rows_of("select (select count(*) from $trusted where id = 1), (select count(*) from $safe where id = 1)", mut lake, pool)? == "0,1"
+        }
+        assert set_up("ATTACH '$d' AS yes (TYPE delta, TRUST_LOG_STATS TRUE)", mut lake)?
+        assert set_up("ATTACH '$d' AS no (TYPE delta, TRUST_LOG_STATS FALSE)", mut lake)?
+        assert rows_of("select (select count(*) from yes), (select count(*) from no)", mut lake, pool)? == "999,3"
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
+/// File identity and partition values as the source exposes them, in a format the independent runner can compare.
+priv fn writer_snapshot_state(d: str, version: u64) -> str
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error, scan.ScanError, objstore.StoreError } {
+    let (table, token, files) = delta_state(d, version)?
+    let actual: Vec<str> = [token]
+    for f in table.fields {
+        let typ: str = match f.typ { .Int => "integer", .Long => "long", .Text => "string", _ => "unexpected" }
+        actual.push("${f.name}\t$typ\t${if f.required { "required" } else { "nullable" }}")
+    }
+    let .Some(spec) = table.spec(0) else { fail said("the Delta snapshot lacks its partition spec") }
+    let parts: Vec<str> = []
+    for p in spec.fields {
+        for f in table.fields { if f.id == p.source_id { parts.push(f.name.clone()) } }
+    }
+    actual.push(std.text.join(parts, "\t"))
+    for e in files {
+        if !e.url.starts_with("$d/") { fail said("Delta file ${e.url} is outside $d") }
+        let values: Vec<str> = []
+        for v in e.partition {
+            values.push(match v {
+                .Null => "null",
+                .Int(n) => "i:$n",
+                .Text(b) => "s:${std.bytes.to_str(b) catch { _ => fail said("the partition value is not UTF-8") }}",
+                .Raw(_) => "unexpected",
+            })
+        }
+        let path: view str = e.url[d.len() + 1..e.url.len()]
+        let fields: Vec<str> = [path.to_owned(), "${e.size}"]
+        fields.append_cloned(values)
+        actual.push(std.text.join(fields, "\t"))
+    }
+    std.text.join(actual, "\n")
+}
+
+/// The local release gate supplies independently read expectations for fixed versions.
+test "Delta writer snapshots expose canonical live files and typed partitions" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let manifest: Option<str> = std.sys.Env.var("DELTA_WRITER_SNAPSHOTS")
+        let sample: str = files_dir()
+        delta_files(sample)?
+        let actions: Vec<str> = delta_start()
+        actions.push(delta_add(sample, "city%3DZ%C3%BCrich/a.parquet", "a")?)
+        commit_in(sample, 0, actions)?
+        let size: u64 = std.sys.Fs.read("$sample/city=Zürich/a.parquet")?.len()
+        assert writer_snapshot_state(sample, 0)? == "t:0\nid\tlong\tnullable\ncity\tstring\tnullable\ncity\ncity=Zürich/a.parquet\t$size\ts:Zürich"
+        std.sys.Fs.remove_tree(sample)?
+        if manifest is .Some(path) {
+            let cases: str = std.sys.Fs.read_text(path)?
+            assert cases.len() > 0
+            for line in cases.split("\n") {
+                if line.len() == 0 { continue }
+                let names: Vec<str> = line.split("\t")
+                assert names.len() == 3
+                let version: u64 = std.text.parse_u64(names[1])?
+                assert writer_snapshot_state(names[0], version)? == std.sys.Fs.read_text(names[2])?
+            }
+        }
+    }
+}

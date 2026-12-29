@@ -1,0 +1,250 @@
+/// Forward replay for filesystem-managed Delta tables with Reader Version 1, or 2 with columns mapped by name. It knows no storage, SQL or engine type.
+namespace delta
+
+priv struct Metadata {
+    priv id: str,
+    priv schema: str,
+    priv by: Vec<str>,
+    /// `delta.columnMapping.mode`, or "none" without one.
+    priv mode: str = "none",
+}
+
+/// An active file. `path` is its [[file_identity]], not what the log has.
+priv struct RawFile {
+    priv path: str,
+    priv size: u64,
+    priv num_records: Option<u64>,
+    priv pruning_stats: Option<str> = .None,
+    priv partition: Vec<(str, Option<str>)>,
+}
+
+/// The in-progress projection of log state needed by a read. DVs are refused, so the identity of a data file is that
+/// of a logical file, and `live` has at most one file for each.
+priv struct Image {
+    priv reader: i64 = 0,
+    priv writer: i64 = 0,
+    /// None if the protocol has no such list, which isn't the same as an empty one.
+    priv writer_features: Option<Vec<str>> = .None,
+    priv meta: Option<Metadata> = .None,
+    priv live: Map<str, RawFile>,
+    priv stats_budget: u64 = 1_048_576,
+    priv owners: Owners = Owners {},
+}
+
+priv fn empty_image() -> Image { Image { live: Map.new() } }
+
+priv struct CommitState {
+    priv protocol: bool = false,
+    priv metadata: bool = false,
+    priv changed: Option<bool> = .None,
+    /// The identities of the files that the commit has touched.
+    priv paths: Set<str> = Set.new(),
+}
+
+/// The caller publishes the image only on success and discards it on any error.
+/// File actions commute here: a commit that touches one file twice, under whatever spellings, is refused, and so are
+/// deletion vectors. In a later commit an add of an active file replaces it, and a remove of any other file does nothing.
+priv fn replay(mut image: Image, doc: [u8]) fails { Error } {
+    if doc.len() == 0 { fail .Corrupt { what: "an empty Delta commit" } }
+    let seen = CommitState {}
+    let mapped: bool = if image.meta is .Some(m) { m.mode == "name" } else { false }
+    let start: u64 = 0
+    let line: u64 = 1
+    while start < doc.len() {
+        let end: u64 = std.bytes.find_byte(doc, start, doc.len(), '\n')
+        apply_action(mut image, mut seen, doc[start..end]) catch {
+            std.json.Bad { at, .. } => fail Error.Corrupt { what: "invalid Delta JSON on line $line near field offset $at" }
+            Error.Corrupt { what } => fail Error.Corrupt { what: "Delta line $line: $what" }
+            Error.Unsupported { what } => fail Error.Unsupported { what: "Delta line $line: $what" }
+            e => fail e
+        }
+        if end == doc.len() { break }
+        start = end + 1
+        line += 1
+    }
+    if image.reader == 0 || image.meta is .None { fail .Corrupt { what: "missing initial Delta protocol or metadata" } }
+    // The actions of a commit have no order, so only what they say together counts.
+    check_mode(image)?
+    if mapped && !(image.meta is .Some(m) && m.mode == "name") { fail .Unsupported { what: "a Delta table that no longer maps its columns" } }
+    if seen.metadata { note_columns(mut image)? }
+}
+
+/// Whether this reader can read a table with the protocol and the column mapping mode of `image`, which are of one version.
+priv fn check_mode(image: Image) fails { Error } {
+    let .Some(meta) = image.meta else { fail .Corrupt { what: "missing Delta metadata" } }
+    if image.reader == 1 {
+        if meta.mode != "none" { fail .Unsupported { what: "Delta column mapping" } }
+        return
+    }
+    // Reader version 2 is for column mapping alone. Without it, the version says that more is to come or that something is wrong.
+    if image.reader != 2 || meta.mode == "none" { fail .Unsupported { what: "minReaderVersion ${image.reader}" } }
+    if meta.mode != "name" { fail .Unsupported { what: "Delta column mapping mode ${meta.mode}" } }
+    if image.writer == 5 || image.writer == 6 {
+        if image.writer_features is .Some(_) { fail .Corrupt { what: "writerFeatures with minWriterVersion ${image.writer}" } }
+        return
+    }
+    if image.writer != 7 { fail .Unsupported { what: "Delta column mapping with minWriterVersion ${image.writer}" } }
+    let .Some(names) = image.writer_features else { fail .Corrupt { what: "no writerFeatures with minWriterVersion 7" } }
+    let seen: Set<str> = Set.new()
+    for name in names {
+        if !seen.insert(name.clone()) { fail .Corrupt { what: "repeated writer feature $name" } }
+        if is_for_readers(name) { fail .Unsupported { what: "the feature $name with minReaderVersion 2" } }
+    }
+    if !seen.contains("columnMapping") { fail .Unsupported { what: "Delta column mapping without its writer feature" } }
+}
+
+/// Whether readers have to know the feature, too, so that it needs reader version 3. Column mapping doesn't.
+priv fn is_for_readers(feature: str) -> bool {
+    match feature {
+        "deletionVectors" | "timestampNtz" | "typeWidening" | "typeWidening-preview" | "v2Checkpoint" | "vacuumProtocolCheck" => true,
+        "variantType" | "variantType-preview" | "variantShredding" | "variantShredding-preview" => true,
+        _ => false,
+    }
+}
+
+/// The reader version of a protocol that this reader may support, whether a commit or a checkpoint has it. Whether it does also
+/// depends on the metadata: see [[check_mode]].
+priv fn readable(reader: i64, writer: i64, reader_features: bool, writer_features: Vec<str>) -> i64 fails { Error } {
+    if reader < 1 || writer < 1 { fail .Corrupt { what: "invalid protocol version" } }
+    // Only its catalog knows the commits of such a table, so a listing of the log may lack some. The feature needs reader
+    // version 3, but a table that has it with another one is no safer to read. The second name is that of the preview.
+    for name in writer_features {
+        if name == "catalogManaged" || name == "catalogOwned-preview" { fail .Unsupported { what: "a catalog-managed Delta table" } }
+    }
+    if reader > 2 { fail .Unsupported { what: "minReaderVersion $reader" } }
+    if reader_features { fail .Unsupported { what: "readerFeatures" } }
+    reader
+}
+
+/// Cursor.field chooses the first occurrence. Reject ambiguous action payloads.
+priv fn unique_keys(c: std.json.Cursor, optional_add_stats: bool = false) fails { std.json.Bad, Error } {
+    let it: std.json.Cursor = c
+    let keys: Set<str> = Set.new()
+    while it.next_field()? is .Some(f) {
+        let key: str = f.key_str()?
+        if optional_add_stats && key == "stats" { continue }
+        if !keys.insert(move key) { fail Error.Corrupt { what: "duplicate object key" } }
+    }
+}
+
+priv fn apply_action(mut image: Image, mut seen: CommitState, line: [u8]) fails { std.json.Bad, Error } {
+    let row: std.json.Cursor = std.json.Cursor.new(line)
+    let .Some(action) = row.next_field()? else { fail Error.Corrupt { what: "empty action" } }
+    let v: std.json.Cursor = action.value
+    if action.key_eq("protocol") {
+        if seen.protocol { fail Error.Corrupt { what: "repeated protocol" } }
+        seen.protocol = true
+        unique_keys(v)?
+        let writes: Vec<str> = []
+        let listed: bool = false
+        if v.opt_field("writerFeatures")? is .Some(names) {
+            listed = true
+            while names.next_elem()? is .Some(name) { writes.push(name.as_str()?) }
+        }
+        image.writer = v.field("minWriterVersion")?.as_i64()?
+        image.reader = readable(v.field("minReaderVersion")?.as_i64()?, image.writer, v.get_field("readerFeatures")? is .Some(_), writes)?
+        image.writer_features = if listed { .Some(move writes) } else { .None }
+    } else if action.key_eq("metaData") {
+        if seen.metadata { fail Error.Corrupt { what: "repeated metaData" } }
+        seen.metadata = true
+        image.meta = .Some(read_metadata(v)?)
+    } else if action.key_eq("add") || action.key_eq("remove") {
+        apply_file(mut image, mut seen, v, action.key_eq("add"))?
+    } else if action.key_eq("sidecar") || action.key_eq("checkpointMetadata") {
+        fail Error.Corrupt { what: "checkpoint action in a commit" }
+    }
+    // CDC, transaction markers, commit info and unknown actions do not supply snapshot rows.
+    if row.next_field()? is .Some(_) || !row.at_end() { fail Error.Corrupt { what: "expected one action per line" } }
+}
+
+priv fn read_metadata(v: std.json.Cursor) -> Metadata fails { std.json.Bad, Error } {
+    unique_keys(v)?
+    let format: std.json.Cursor = v.field("format")?
+    unique_keys(format)?
+    if !std.text.eq_ignore_ascii_case(format.field("provider")?.as_str()?, "parquet") { fail Error.Unsupported { what: "non-Parquet data" } }
+    if format.get_field("options")? is .Some(opts) && opts.next_field()? is .Some(_) {
+        fail Error.Unsupported { what: "nonempty format options" }
+    }
+    let config: std.json.Cursor = v.field("configuration")?
+    unique_keys(config)?
+    let mode: str = if config.get_field("delta.columnMapping.mode")? is .Some(m) { m.as_str()? } else { "none" }
+    let id: str = v.field("id")?.as_str()?
+    if id.len() == 0 { fail Error.Corrupt { what: "empty table id" } }
+    let schema: str = v.field("schemaString")?.as_str()?
+    let inner: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(schema))
+    if inner.kind()? != .Object { fail Error.Corrupt { what: "invalid schemaString" } }
+    inner.skip_value()?
+    if !inner.at_end() { fail Error.Corrupt { what: "extra text in schemaString" } }
+    let by: Vec<str> = []
+    let parts: std.json.Cursor = v.field("partitionColumns")?
+    while parts.next_elem()? is .Some(item) {
+        let name: str = item.as_str()?
+        if by.contains(name) { fail Error.Corrupt { what: "repeated partition column" } }
+        by.push(move name)
+    }
+    Metadata { id: move id, schema: move schema, by: move by, mode: move mode }
+}
+
+priv fn apply_file(mut image: Image, mut seen: CommitState, v: std.json.Cursor, add: bool) fails { std.json.Bad, Error } {
+    unique_keys(v, add)?
+    if v.opt_field("deletionVector")? is .Some(_) { fail Error.Unsupported { what: "deletion vectors" } }
+    let path: str = file_identity(v.field("path")?.as_str()?)?
+    if !seen.paths.insert(path.clone()) { fail Error.Corrupt { what: "more than one action for the file $path" } }
+    // Physical rewrites still change the snapshot when dataChange is false.
+    let changed: bool = v.field("dataChange")?.as_bool()?
+    if seen.changed is .Some(prev) {
+        if prev != changed { fail Error.Corrupt { what: "mixed dataChange flags" } }
+    }
+    seen.changed = .Some(changed)
+    if !add {
+        let _ = image.live.remove(path)
+        return
+    }
+    let size: i64 = v.field("size")?.as_i64()?
+    if size < 0 { fail Error.Corrupt { what: "negative file size" } }
+    let _ = v.field("modificationTime")?.as_i64()?
+    let parts: std.json.Cursor = v.field("partitionValues")?
+    unique_keys(parts)?
+    let partition: Vec<(str, Option<str>)> = []
+    while parts.next_field()? is .Some(f) {
+        let value: str = if f.value.kind()? == .Null { "" } else { f.value.as_str()? }
+        let decoded: Option<str> = if value.len() == 0 { .None } else { .Some(move value) }
+        partition.push((f.key_str()?, move decoded))
+    }
+    let stats: Option<str> = optional_stats(v)
+    let file = RawFile {
+        path: path.clone(), size: size.to_u64(), partition: move partition,
+        num_records: if stats is .Some(s) { physical_count(s) } else { .None },
+        pruning_stats: retain_pruning_stats(mut image, move stats, v),
+    }
+    image.live.insert(move path, move file)
+}
+
+priv fn optional_stats(add: std.json.Cursor) -> Option<str> {
+    let it: std.json.Cursor = add
+    let found: Option<str> = .None
+    while (it.next_field() catch { std.json.Bad { .. } => return .None }) is .Some(f) {
+        if !f.key_eq("stats") { continue }
+        if found is .Some(_) { return .None }
+        let text: std.json.Pull = std.json.Pull.with_surrogates(f.value.raw() catch { std.json.Bad { .. } => return .None }, .Reject)
+        found = .Some(text.read_str() catch { std.json.Bad { .. } => return .None })
+    }
+    found
+}
+
+/// Decode the optional JSON statistics text used by both add encodings.
+priv fn physical_count(stats: str) -> Option<u64> {
+    let doc: std.json.Doc = std.json.Doc.parse_with(stats, std.json.ParseOptions { surrogates: .Reject }) catch { std.json.Bad { .. } => return .None }
+    let root = doc.root()
+    if !root.is_object() { return .None }
+    let fields = root.fields()
+    let count: Option<u64> = .None
+    while fields.next(root) is .Some(field) {
+        if !field.key_eq("numRecords") { continue }
+        if count is .Some(_) { return .None }
+        let n: i64 = std.json.Cursor.new(field.value.raw_bytes()).as_i64() catch { std.json.Bad { .. } => return .None }
+        if n < 0 { return .None }
+        count = .Some(n.to_u64())
+    }
+    count
+}

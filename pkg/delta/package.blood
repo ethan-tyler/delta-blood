@@ -1,0 +1,4 @@
+/// In-memory Delta log planning and snapshot replay.
+Package {
+    name: "delta"
+}
