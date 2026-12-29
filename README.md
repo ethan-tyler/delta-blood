@@ -33,6 +33,10 @@ Deletion vectors, `id` mapping, nested schemas, timestamp travel, and V2 or mult
 
 Counts and pruning bounds from the Delta log are off by default. Set `trust_log_stats => true` only when you trust the publisher’s counts and bounds. Inaccurate statistics can change query results.
 
+## Benchmarks
+
+The [December 2026 SF1 report](benchmarks/2026-12-29-sf1) compares a pre-release Iceblood + Delta Blood build with DuckDB + Delta and delta-rs + DataFusion on local Delta tables. It includes timings for all 22 queries and a closer look at how each engine handled the joins in Q8.
+
 ## Development
 
 The standalone snapshot reader is in [`pkg/delta`](pkg/delta). It depends only on Blood’s standard library. Run `blood test` from the repository root for the core tests. The Iceblood `test` command above builds the CLI and runs the integration checks against [synthetic fixtures](fixtures/README.md).

@@ -1,0 +1,272 @@
+{
+  "graviton_open": {
+    "iceblood_pipelines": {
+      "scans_in_plan_order": [
+        {
+          "rows_read": 5,
+          "rows": 1
+        },
+        {
+          "rows_read": 25,
+          "rows": 5
+        },
+        {
+          "rows_read": 150000,
+          "rows": 29952
+        },
+        {
+          "rows_read": 200000,
+          "rows": 1451
+        },
+        {
+          "rows_read": 6001215,
+          "rows": 43693
+        },
+        {
+          "rows_read": 25,
+          "rows": 25
+        },
+        {
+          "rows_read": 10000,
+          "rows": 9996
+        },
+        {
+          "rows_read": 1500000,
+          "rows": 2567
+        }
+      ],
+      "joins_in_plan_order": [
+        {
+          "step": "inner join with 29952 rows on o_custkey = c_custkey",
+          "rows": 2567
+        },
+        {
+          "step": "inner join with 5 rows on c_nationkey = n_nationkey",
+          "rows": 2567
+        },
+        {
+          "step": "inner join with 2567 rows on l_orderkey = o_orderkey",
+          "rows": 2603
+        },
+        {
+          "step": "left join with 9996 rows on l_suppkey = s_suppkey",
+          "rows": 2603
+        },
+        {
+          "step": "left join with 25 rows on s_nationkey = n_nationkey",
+          "rows": 2603
+        }
+      ]
+    },
+    "iceblood_without_keys_pipelines": {
+      "scans_in_plan_order": [
+        {
+          "rows_read": 5,
+          "rows": 1
+        },
+        {
+          "rows_read": 25,
+          "rows": 25
+        },
+        {
+          "rows_read": 150000,
+          "rows": 150000
+        },
+        {
+          "rows_read": 200000,
+          "rows": 1451
+        },
+        {
+          "rows_read": 6001215,
+          "rows": 6001215
+        },
+        {
+          "rows_read": 25,
+          "rows": 25
+        },
+        {
+          "rows_read": 10000,
+          "rows": 10000
+        },
+        {
+          "rows_read": 1500000,
+          "rows": 457263
+        }
+      ],
+      "joins_in_plan_order": [
+        {
+          "step": "inner join with 1 rows on n_regionkey = r_regionkey",
+          "rows": 5
+        },
+        {
+          "step": "inner join with 1451 rows on l_partkey = p_partkey",
+          "rows": 43693
+        },
+        {
+          "step": "inner join with 43693 rows on o_orderkey = l_orderkey",
+          "rows": 13389
+        },
+        {
+          "step": "inner join with 13389 rows on c_custkey = o_custkey",
+          "rows": 13389
+        },
+        {
+          "step": "inner join with 5 rows on c_nationkey = n_nationkey",
+          "rows": 2603
+        },
+        {
+          "step": "left join with 10000 rows on l_suppkey = s_suppkey",
+          "rows": 2603
+        },
+        {
+          "step": "left join with 25 rows on s_nationkey = n_nationkey",
+          "rows": 2603
+        }
+      ]
+    },
+    "duckdb": {
+      "lineitem": {
+        "output_rows": 5995043
+      },
+      "joins_in_plan_order": [
+        {
+          "on": "l_partkey = p_partkey",
+          "output_rows": 13389
+        },
+        {
+          "on": "l_orderkey = o_orderkey",
+          "output_rows": 1827536
+        }
+      ]
+    },
+    "delta-rs": {
+      "lineitem": {
+        "predicate": "DynamicFilter [ CASE hash_repartition % 2 WHEN 0 THEN l_orderkey@0 >= 2 AND l_orderkey@0 <= 6000000 AND hash_lookup WHEN 1 THEN l_orderkey@0 >= 1 AND l_orderkey@0 <= 5999969 AND hash_lookup ELSE false END ] AND DynamicFilter [ l_partkey@1 >= 157 AND l_partkey@1 <= 199949 AND hash_lookup ]",
+        "output_rows": "6.00 M",
+        "pushdown_rows_matched": "0",
+        "pushdown_rows_pruned": "0",
+        "row_groups_pruned_dynamic_filter": "0"
+      },
+      "joins_in_plan_order": [
+        {
+          "on": "[(p_partkey@0, l_partkey@0)]",
+          "output_rows": "13.39 K"
+        },
+        {
+          "on": "[(o_orderkey@2, l_orderkey@0)]",
+          "output_rows": "1.83 M"
+        }
+      ]
+    }
+  },
+  "x86_follow_up": {
+    "duckdb_lineitem": {
+      "default": {
+        "operator_name": "DELTA_SCAN ",
+        "operator_cardinality": 5995043,
+        "extra_info": {
+          "Table": "lineitem",
+          "Projections": [
+            "l_orderkey",
+            "l_partkey",
+            "l_suppkey",
+            "l_extendedprice",
+            "l_discount"
+          ],
+          "Estimated Cardinality": "6001215",
+          "Total Files Read": "2"
+        }
+      },
+      "disabled_optimizers=join_filter_pushdown": {
+        "operator_name": "DELTA_SCAN ",
+        "operator_cardinality": 6001215,
+        "extra_info": {
+          "Table": "lineitem",
+          "Projections": [
+            "l_orderkey",
+            "l_partkey",
+            "l_suppkey",
+            "l_extendedprice",
+            "l_discount"
+          ],
+          "Estimated Cardinality": "6001215",
+          "Total Files Read": "2"
+        }
+      },
+      "dynamic_or_filter_threshold=2000": {
+        "operator_name": "DELTA_SCAN ",
+        "operator_cardinality": 5995043,
+        "extra_info": {
+          "Table": "lineitem",
+          "Projections": [
+            "l_orderkey",
+            "l_partkey",
+            "l_suppkey",
+            "l_extendedprice",
+            "l_discount"
+          ],
+          "Estimated Cardinality": "6001215",
+          "Total Files Read": "2"
+        }
+      }
+    },
+    "delta-rs": {
+      "default": {
+        "lineitem": {
+          "predicate": "DynamicFilter [ CASE hash_repartition % 2 WHEN 0 THEN l_orderkey@0 >= 2 AND l_orderkey@0 <= 6000000 AND hash_lookup WHEN 1 THEN l_orderkey@0 >= 1 AND l_orderkey@0 <= 5999969 AND hash_lookup ELSE false END ] AND DynamicFilter [ l_partkey@1 >= 157 AND l_partkey@1 <= 199949 AND hash_lookup ]",
+          "output_rows": "6.00 M",
+          "pushdown_rows_matched": "0",
+          "pushdown_rows_pruned": "0",
+          "row_groups_pruned_dynamic_filter": "0"
+        },
+        "joins_in_plan_order": [
+          {
+            "on": "[(p_partkey@0, l_partkey@0)]",
+            "output_rows": "13.39 K"
+          },
+          {
+            "on": "[(o_orderkey@2, l_orderkey@0)]",
+            "output_rows": "1.83 M"
+          }
+        ]
+      },
+      "datafusion.execution.parquet.pushdown_filters=true": {
+        "lineitem": {
+          "predicate": "DynamicFilter [ CASE hash_repartition % 2 WHEN 0 THEN l_orderkey@0 >= 2 AND l_orderkey@0 <= 6000000 AND hash_lookup WHEN 1 THEN l_orderkey@0 >= 1 AND l_orderkey@0 <= 5999969 AND hash_lookup ELSE false END ] AND DynamicFilter [ l_partkey@1 >= 157 AND l_partkey@1 <= 199949 AND hash_lookup ]",
+          "output_rows": "13.39 K",
+          "pushdown_rows_matched": "13.39 K",
+          "pushdown_rows_pruned": "5.99 M",
+          "row_groups_pruned_dynamic_filter": "0"
+        },
+        "joins_in_plan_order": [
+          {
+            "on": "[(p_partkey@0, l_partkey@0)]",
+            "output_rows": "13.39 K"
+          },
+          {
+            "on": "[(o_orderkey@2, l_orderkey@0)]",
+            "output_rows": "13.39 K"
+          }
+        ]
+      },
+      "datafusion.optimizer.enable_join_dynamic_filter_pushdown=false": {
+        "lineitem": {
+          "output_rows": "6.00 M",
+          "pushdown_rows_matched": "0",
+          "pushdown_rows_pruned": "0",
+          "row_groups_pruned_dynamic_filter": "0"
+        },
+        "joins_in_plan_order": [
+          {
+            "on": "[(p_partkey@0, l_partkey@0)]",
+            "output_rows": "13.39 K"
+          },
+          {
+            "on": "[(o_orderkey@2, l_orderkey@0)]",
+            "output_rows": "1.83 M"
+          }
+        ]
+      }
+    }
+  }
+}
