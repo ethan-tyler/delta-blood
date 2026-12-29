@@ -1,0 +1,251 @@
+<!doctype html>
+<html lang=en><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
+<title>Iceblood | SF1 benchmark rerun</title><style>
+:root{color-scheme:dark;--accent:#ff5265;--sub:#c0b7bd;--line:#403537;--mono:ui-monospace,Consolas,monospace}
+*{box-sizing:border-box}body{font:16px/1.5 system-ui,sans-serif;margin:0;color:#fff4f6;background:#100e0f;font-variant-numeric:tabular-nums}
+main{max-width:900px;margin:auto;padding:40px 32px 64px}header,.flex{display:flex;align-items:center;gap:9px;justify-content:space-between}
+header{border-bottom:1px solid var(--line);padding-bottom:16px}b.brand{letter-spacing:2px;font-size:20px;display:flex;align-items:center;gap:10px}
+header span,.eyebrow{font:12px var(--mono);letter-spacing:1px;color:var(--sub);text-transform:uppercase}
+.drop{height:20px;width:20px;border-radius:3px 50% 50% 50%;background:linear-gradient(120deg,#ff8390,#f00e37 45%,#900010);transform:rotate(45deg);display:block}
+nav{display:flex;gap:10px;flex-wrap:wrap;margin:24px 0}
+nav div{padding:4px;background:#262124;border-radius:9px;display:flex}
+input{position:absolute;opacity:0;width:1px;height:1px}label{padding:7px 15px;border-radius:6px;font-size:14px;cursor:pointer;color:var(--sub);font-weight:550}
+#arm:checked~nav [for=arm],#x86:checked~nav [for=x86],#open:checked~nav [for=open],#fresh:checked~nav [for=fresh]{background:#534248;color:white}
+#arm:focus-visible~nav [for=arm],#x86:focus-visible~nav [for=x86],#open:focus-visible~nav [for=open],#fresh:focus-visible~nav [for=fresh]{outline:2px solid white}
+#arm:checked~.x86,#x86:checked~.arm,#open:checked~.fresh,#fresh:checked~.open{display:none}
+h1,h2{letter-spacing:-.04em;line-height:1.15;margin:0}h1{font-size:clamp(25px,4vw,39px);margin:8px 0 14px}h2{font-size:26px;margin:36px 0 8px}
+p{color:var(--sub);margin:8px 0 18px;max-width:740px}strong{color:#fff}
+.stats{display:flex;gap:12%;margin:24px 0}.stats b{font-size:clamp(40px,8vw,78px);font-weight:650;color:var(--accent);line-height:1;letter-spacing:-.065em;display:block;margin-bottom:6px}
+.stats small{display:block;color:#f7e6eb;font-size:16px;line-height:1.3}
+.bar{margin:14px 0 19px}.track{height:12px;background:#2e2528;border-radius:2px;margin-top:6px}.track div{height:100%;border-radius:2px;background:#a5999f}.bar.base .track div{background:#fb304d}.bar b,td{font-family:var(--mono)}
+.note,footer{color:var(--sub);font-size:14px;line-height:1.55}footer{margin-top:32px;border-top:1px solid var(--line);padding-top:20px}
+table{width:100%;text-align:right;border-collapse:collapse;margin:14px 0}td,th{padding:10px 7px;border-bottom:1px solid var(--line);font-size:14px}
+th{font-weight:550}th[scope=row],thead th:first-child{text-align:left;padding-left:0}
+thead th{color:var(--sub);font-size:13px}th code{display:block;font-size:12px;color:var(--sub);font-weight:400}
+tr:hover{background:#282123}.fast{background:#50232a;color:#ffbfc7;font-weight:700}.muted{color:var(--sub)}
+details{margin:18px 0}summary{font-weight:600;cursor:pointer;color:white}summary:hover{color:var(--accent)}
+.alert{border-left:3px solid var(--accent);padding-left:14px}article{margin-top:28px}
+@media(max-width:600px){main{padding:22px 16px 36px}header span{font-size:10px;letter-spacing:0;text-align:right}b.brand{font-size:16px}.drop{width:16px;height:16px}.stats{gap:10px;justify-content:space-between}.stats small{font-size:14px}.stats>div{width:49%}label{padding:7px 11px;font-size:13px}nav{gap:7px}
+p{font-size:15px}td,th,thead th{font-size:12px;padding:9px 4px}th code{font-size:10px;overflow-wrap:anywhere}h2{font-size:23px}.eyebrow{font-size:11px}.extra{display:none}}
+@media print{body{color:black;background:white}nav{display:none}p,.note,thead th,footer,header span,.eyebrow,strong,.stats small,th code,summary{color:#393237}tr{break-inside:avoid}.fast{color:#b1001c}.track{print-color-adjust:exact}}
+</style></head>
+<body><main><header><b class=brand><i class=drop></i>ICEBLOOD</b><span>Written in Blood / Delta Lake</span></header>
+<input name=host type=radio id=arm checked><input name=host type=radio id=x86>
+<input name=mode type=radio id=open checked><input name=mode type=radio id=fresh>
+<nav aria-label="Select a run"><div><label for=arm>Graviton</label><label for=x86>x86-64</label></div>
+<div><label for=open>Already open</label><label for=fresh>Fresh process</label></div></nav>
+<article class="arm open"><div class=eyebrow>AWS c7g.xlarge &nbsp; / &nbsp; SF1 &nbsp; / &nbsp; Local Delta</div><h1>Same query, second execution</h1><p>The caller runs the same query twice in one session. The clock covers only the second request through delivery of its Arrow table.</p>
+<div class=stats>
+<div><b>2.41×</b><small>vs DuckDB + Delta</small></div>
+<div><b>3.19×</b><small>vs delta-rs + DataFusion</small></div>
+</div>
+<div class="bar base"><div class=flex><span>Iceblood + Delta Blood</span><b>1.817 s</b></div><div class=track><div style="width:31.3337%"></div></div></div>
+<div class="bar duckdb"><div class=flex><span>DuckDB + Delta</span><b>4.385 s</b></div><div class=track><div style="width:75.6308%"></div></div></div>
+<div class="bar delta-rs"><div class=flex><span>delta-rs + DataFusion</span><b>5.797 s</b></div><div class=track><div style="width:100.0000%"></div></div></div>
+<div class=note>Lower times are better. Each bar sums 22 query medians over six rounds. Speedup divides the other engine’s time by Iceblood’s time.</div>
+<h2>Which optimizations mattered?</h2><p>Each row changes one Iceblood setting. A positive time change means the default was faster. The last row repeats the defaults to show ordinary variation.</p>
+<table><thead><tr><th>Experiment</th><th>Total</th><th>Change</th><th class=extra>Largest penalty</th></tr></thead><tbody>
+<tr><th scope=row>Disable join key filters<code>--without keys</code></th><td>2.730 s</td><td>+50.3%</td><td class=extra>Q08 &nbsp; +240.0 ms</td></tr>
+<tr><th scope=row>Disable shared work<code>--without share</code></th><td>1.863 s</td><td>+2.6%</td><td class=extra>Q17 &nbsp; +12.0 ms</td></tr>
+<tr><th scope=row>Disable early grouping<code>--without early-groups</code></th><td>1.850 s</td><td>+1.9%</td><td class=extra>Q21 &nbsp; +9.3 ms</td></tr>
+<tr><th scope=row>Disable early filters<code>--without screen</code></th><td>1.850 s</td><td>+1.8%</td><td class=extra>Q21 &nbsp; +4.4 ms</td></tr>
+<tr><th scope=row>Set cache to zero<code>--cache-memory 0</code></th><td>1.840 s</td><td>+1.3%</td><td class=extra>Q21 &nbsp; +29.2 ms</td></tr>
+<tr><th scope=row>Force early payload<code>--payload early</code></th><td>1.824 s</td><td>+0.4%</td><td class=extra>Q05 &nbsp; +3.9 ms</td></tr>
+<tr><th scope=row>Repeat defaults<code>A/A control</code></th><td>1.825 s</td><td>+0.5%</td><td class=extra>Q05 &nbsp; +5.8 ms</td></tr>
+</tbody></table><div class=note>Settings interact. Their effects cannot be added together. Changing cache size also changes available operator memory.</div>
+<h2>Q8 shows what changed</h2>
+<p>Iceblood used the matching part keys to filter line items during the scan. Both runs examined 6,001,215 line items. With filtering, fewer rows reached the rest of the query.</p>
+<table><thead><tr><th>Join key filters</th><th>Rows passed on</th><th>Median time</th></tr></thead><tbody>
+<tr><th scope=row>Enabled</th><td>43,693</td><td>115.5 ms</td></tr>
+<tr><th scope=row>Disabled</th><td>6,001,215</td><td>355.5 ms</td></tr>
+</tbody></table><div class=note>Counts come from separate profiling runs. The times come from uninstrumented trials.</div>
+<h2>All 22 queries</h2><p>Median elapsed time in milliseconds. The shortest time in each row is highlighted. DataFusion uses delta-rs.</p>
+<table><thead><tr><th>Query</th><th>Iceblood</th><th>DuckDB</th><th>DataFusion</th></tr></thead><tbody>
+<tr><th scope=row>Q01</th><td class=fast>109.25</td><td class=other>214.64</td><td class=other>274.68</td></tr>
+<tr><th scope=row>Q02</th><td class=fast>23.58</td><td class=other>97.72</td><td class=other>84.07</td></tr>
+<tr><th scope=row>Q03</th><td class=fast>88.13</td><td class=other>151.88</td><td class=other>163.19</td></tr>
+<tr><th scope=row>Q04</th><td class=fast>48.10</td><td class=other>107.39</td><td class=other>184.37</td></tr>
+<tr><th scope=row>Q05</th><td class=fast>112.06</td><td class=other>240.41</td><td class=other>264.14</td></tr>
+<tr><th scope=row>Q06</th><td class=fast>51.70</td><td class=other>65.89</td><td class=other>166.65</td></tr>
+<tr><th scope=row>Q07</th><td class=fast>100.41</td><td class=other>204.32</td><td class=other>766.70</td></tr>
+<tr><th scope=row>Q08</th><td class=fast>115.45</td><td class=other>267.65</td><td class=other>308.92</td></tr>
+<tr><th scope=row>Q09</th><td class=fast>143.60</td><td class=other>347.42</td><td class=other>275.14</td></tr>
+<tr><th scope=row>Q10</th><td class=fast>146.29</td><td class=other>217.65</td><td class=other>239.73</td></tr>
+<tr><th scope=row>Q11</th><td class=fast>15.60</td><td class=other>57.06</td><td class=other>56.23</td></tr>
+<tr><th scope=row>Q12</th><td class=fast>54.15</td><td class=other>112.50</td><td class=other>203.68</td></tr>
+<tr><th scope=row>Q13</th><td class=fast>135.08</td><td class=other>319.30</td><td class=other>391.44</td></tr>
+<tr><th scope=row>Q14</th><td class=fast>81.88</td><td class=other>113.78</td><td class=other>107.18</td></tr>
+<tr><th scope=row>Q15</th><td class=fast>56.76</td><td class=other>75.16</td><td class=other>203.40</td></tr>
+<tr><th scope=row>Q16</th><td class=fast>22.43</td><td class=other>72.35</td><td class=other>73.75</td></tr>
+<tr><th scope=row>Q17</th><td class=fast>78.54</td><td class=other>307.52</td><td class=other>349.45</td></tr>
+<tr><th scope=row>Q18</th><td class=fast>131.91</td><td class=other>344.56</td><td class=other>564.00</td></tr>
+<tr><th scope=row>Q19</th><td class=fast>78.42</td><td class=other>165.65</td><td class=other>186.33</td></tr>
+<tr><th scope=row>Q20</th><td class=fast>63.58</td><td class=other>191.07</td><td class=other>215.95</td></tr>
+<tr><th scope=row>Q21</th><td class=fast>128.62</td><td class=other>649.17</td><td class=other>646.51</td></tr>
+<tr><th scope=row>Q22</th><td class=fast>31.03</td><td class=other>61.58</td><td class=other>71.96</td></tr>
+</tbody></table><details><summary>How sensitive was the speedup to individual rounds?</summary><p>Dropping one full round at a time and recalculating the six ratios gave these ranges. They describe this run’s stability and do not estimate a confidence interval.</p>
+<p>DuckDB + Delta &nbsp; <strong>2.41× to 2.42×</strong></p>
+<p>delta-rs + DataFusion &nbsp; <strong>3.18× to 3.20×</strong></p>
+</details></article>
+<article class="arm fresh"><div class=eyebrow>AWS c7g.xlarge &nbsp; / &nbsp; SF1 &nbsp; / &nbsp; Local Delta</div><h1>Process launch to first result</h1><p>The clock starts before launching a new process. It includes imports, table registration, query execution and delivery of the first Arrow table.</p>
+<div class=stats>
+<div><b>2.19×</b><small>vs DuckDB + Delta</small></div>
+<div><b>1.99×</b><small>vs delta-rs + DataFusion</small></div>
+</div>
+<div class="bar base"><div class=flex><span>Iceblood + Delta Blood</span><b>4.916 s</b></div><div class=track><div style="width:45.7557%"></div></div></div>
+<div class="bar duckdb"><div class=flex><span>DuckDB + Delta</span><b>10.744 s</b></div><div class=track><div style="width:100.0000%"></div></div></div>
+<div class="bar delta-rs"><div class=flex><span>delta-rs + DataFusion</span><b>9.800 s</b></div><div class=track><div style="width:91.2158%"></div></div></div>
+<div class=note>Lower times are better. Each bar sums 22 query medians over six rounds. Speedup divides the other engine’s time by Iceblood’s time.</div>
+<h2>Which optimizations mattered?</h2><p>Each row changes one Iceblood setting. A positive time change means the default was faster. The last row repeats the defaults to show ordinary variation.</p>
+<table><thead><tr><th>Experiment</th><th>Total</th><th>Change</th><th class=extra>Largest penalty</th></tr></thead><tbody>
+<tr><th scope=row>Disable join key filters<code>--without keys</code></th><td>5.995 s</td><td>+22.0%</td><td class=extra>Q08 &nbsp; +251.5 ms</td></tr>
+<tr><th scope=row>Disable shared work<code>--without share</code></th><td>4.998 s</td><td>+1.7%</td><td class=extra>Q17 &nbsp; +42.9 ms</td></tr>
+<tr><th scope=row>Disable early grouping<code>--without early-groups</code></th><td>4.968 s</td><td>+1.1%</td><td class=extra>Q18 &nbsp; +8.5 ms</td></tr>
+<tr><th scope=row>Disable early filters<code>--without screen</code></th><td>4.956 s</td><td>+0.8%</td><td class=extra>Q21 &nbsp; +6.2 ms</td></tr>
+<tr><th scope=row>Force early payload<code>--payload early</code></th><td>4.920 s</td><td>+0.1%</td><td class=extra>Q09 &nbsp; +2.5 ms</td></tr>
+<tr><th scope=row>Set cache to zero<code>--cache-memory 0</code></th><td>4.918 s</td><td>+0.1%</td><td class=extra>Q11 &nbsp; +4.8 ms</td></tr>
+<tr><th scope=row>Repeat defaults<code>A/A control</code></th><td>4.917 s</td><td>+0.0%</td><td class=extra>Q05 &nbsp; +2.7 ms</td></tr>
+</tbody></table><div class=note>Settings interact. Their effects cannot be added together. Changing cache size also changes available operator memory.</div>
+<h2>Q8 shows what changed</h2>
+<p>Iceblood used the matching part keys to filter line items during the scan. Both runs examined 6,001,215 line items. With filtering, fewer rows reached the rest of the query.</p>
+<table><thead><tr><th>Join key filters</th><th>Rows passed on</th><th>Median time</th></tr></thead><tbody>
+<tr><th scope=row>Enabled</th><td>43,693</td><td>256.5 ms</td></tr>
+<tr><th scope=row>Disabled</th><td>6,001,215</td><td>508.0 ms</td></tr>
+</tbody></table><div class=note>Counts come from separate profiling runs. The times come from uninstrumented trials.</div>
+<h2>All 22 queries</h2><p>Median elapsed time in milliseconds. The shortest time in each row is highlighted. DataFusion uses delta-rs.</p>
+<table><thead><tr><th>Query</th><th>Iceblood</th><th>DuckDB</th><th>DataFusion</th></tr></thead><tbody>
+<tr><th scope=row>Q01</th><td class=fast>241.29</td><td class=other>496.92</td><td class=other>418.40</td></tr>
+<tr><th scope=row>Q02</th><td class=fast>172.25</td><td class=other>378.10</td><td class=other>236.21</td></tr>
+<tr><th scope=row>Q03</th><td class=fast>223.35</td><td class=other>437.58</td><td class=other>324.45</td></tr>
+<tr><th scope=row>Q04</th><td class=fast>179.60</td><td class=other>386.13</td><td class=other>344.16</td></tr>
+<tr><th scope=row>Q05</th><td class=fast>256.99</td><td class=other>532.59</td><td class=other>445.21</td></tr>
+<tr><th scope=row>Q06</th><td class=fast>183.32</td><td class=other>345.55</td><td class=other>337.44</td></tr>
+<tr><th scope=row>Q07</th><td class=fast>242.78</td><td class=other>496.37</td><td class=other>1,148.79</td></tr>
+<tr><th scope=row>Q08</th><td class=fast>256.52</td><td class=other>559.84</td><td class=other>478.87</td></tr>
+<tr><th scope=row>Q09</th><td class=fast>288.06</td><td class=other>651.53</td><td class=other>446.61</td></tr>
+<tr><th scope=row>Q10</th><td class=fast>306.47</td><td class=other>504.71</td><td class=other>447.70</td></tr>
+<tr><th scope=row>Q11</th><td class=fast>154.46</td><td class=other>334.42</td><td class=other>198.61</td></tr>
+<tr><th scope=row>Q12</th><td class=fast>186.80</td><td class=other>396.96</td><td class=other>367.13</td></tr>
+<tr><th scope=row>Q13</th><td class=fast>274.74</td><td class=other>604.06</td><td class=other>565.03</td></tr>
+<tr><th scope=row>Q14</th><td class=fast>215.34</td><td class=other>398.11</td><td class=other>256.00</td></tr>
+<tr><th scope=row>Q15</th><td class=fast>187.14</td><td class=other>359.51</td><td class=other>359.94</td></tr>
+<tr><th scope=row>Q16</th><td class=fast>160.37</td><td class=other>356.61</td><td class=other>224.58</td></tr>
+<tr><th scope=row>Q17</th><td class=fast>212.56</td><td class=other>597.25</td><td class=other>503.39</td></tr>
+<tr><th scope=row>Q18</th><td class=fast>278.03</td><td class=other>634.01</td><td class=other>867.64</td></tr>
+<tr><th scope=row>Q19</th><td class=fast>209.13</td><td class=other>451.94</td><td class=other>357.39</td></tr>
+<tr><th scope=row>Q20</th><td class=fast>200.84</td><td class=other>488.86</td><td class=other>381.72</td></tr>
+<tr><th scope=row>Q21</th><td class=fast>304.76</td><td class=other>989.13</td><td class=other>871.63</td></tr>
+<tr><th scope=row>Q22</th><td class=fast>181.09</td><td class=other>343.56</td><td class=other>219.09</td></tr>
+</tbody></table><details><summary>How sensitive was the speedup to individual rounds?</summary><p>Dropping one full round at a time and recalculating the six ratios gave these ranges. They describe this run’s stability and do not estimate a confidence interval.</p>
+<p>DuckDB + Delta &nbsp; <strong>2.18× to 2.19×</strong></p>
+<p>delta-rs + DataFusion &nbsp; <strong>1.99× to 2.00×</strong></p>
+</details></article>
+<article class="x86 open"><div class=eyebrow>Shared AMD EPYC 9V74 &nbsp; / &nbsp; SF1 &nbsp; / &nbsp; Local Delta</div><h1>Same query, second execution</h1><p>The caller runs the same query twice in one session. The clock covers only the second request through delivery of its Arrow table.</p>
+<div class=stats>
+<div><b>2.50×</b><small>vs DuckDB + Delta</small></div>
+<div><b>5.05×</b><small>vs delta-rs + DataFusion</small></div>
+</div>
+<div class="bar base"><div class=flex><span>Iceblood + Delta Blood</span><b>2.973 s</b></div><div class=track><div style="width:19.8100%"></div></div></div>
+<div class="bar duckdb"><div class=flex><span>DuckDB + Delta</span><b>7.437 s</b></div><div class=track><div style="width:49.5506%"></div></div></div>
+<div class="bar delta-rs"><div class=flex><span>delta-rs + DataFusion</span><b>15.008 s</b></div><div class=track><div style="width:100.0000%"></div></div></div>
+<div class=note>Lower times are better. Each bar sums 22 query medians over six rounds. Speedup divides the other engine’s time by Iceblood’s time.</div>
+<p class=alert>This shared machine had variable load. Use the Graviton run for the closest comparison with the original benchmark.</p>
+<h2>Which optimizations mattered?</h2><p>Each row changes one Iceblood setting. A positive time change means the default was faster. The last row repeats the defaults to show ordinary variation.</p>
+<table><thead><tr><th>Experiment</th><th>Total</th><th>Change</th><th class=extra>Largest penalty</th></tr></thead><tbody>
+<tr><th scope=row>Disable join key filters<code>--without keys</code></th><td>6.990 s</td><td>+135.1%</td><td class=extra>Q08 &nbsp; +1217.5 ms</td></tr>
+<tr><th scope=row>Set cache to zero<code>--cache-memory 0</code></th><td>3.467 s</td><td>+16.6%</td><td class=extra>Q04 &nbsp; +133.4 ms</td></tr>
+<tr><th scope=row>Force early payload<code>--payload early</code></th><td>3.444 s</td><td>+15.8%</td><td class=extra>Q05 &nbsp; +121.7 ms</td></tr>
+<tr><th scope=row>Disable shared work<code>--without share</code></th><td>3.395 s</td><td>+14.2%</td><td class=extra>Q21 &nbsp; +163.9 ms</td></tr>
+<tr><th scope=row>Disable early grouping<code>--without early-groups</code></th><td>3.227 s</td><td>+8.5%</td><td class=extra>Q10 &nbsp; +125.3 ms</td></tr>
+<tr><th scope=row>Disable early filters<code>--without screen</code></th><td>3.158 s</td><td>+6.2%</td><td class=extra>Q09 &nbsp; +73.7 ms</td></tr>
+<tr><th scope=row>Repeat defaults<code>A/A control</code></th><td>3.267 s</td><td>+9.9%</td><td class=extra>Q21 &nbsp; +139.0 ms</td></tr>
+</tbody></table><div class=note>Settings interact. Their effects cannot be added together. Changing cache size also changes available operator memory.</div>
+<h2>Q8 shows what changed</h2>
+<p>Iceblood used the matching part keys to filter line items during the scan. Both runs examined 6,001,215 line items. With filtering, fewer rows reached the rest of the query.</p>
+<table><thead><tr><th>Join key filters</th><th>Rows passed on</th><th>Median time</th></tr></thead><tbody>
+<tr><th scope=row>Enabled</th><td>43,693</td><td>156.8 ms</td></tr>
+<tr><th scope=row>Disabled</th><td>6,001,215</td><td>1,374.3 ms</td></tr>
+</tbody></table><div class=note>Counts come from separate profiling runs. The times come from uninstrumented trials.</div>
+<h2>All 22 queries</h2><p>Median elapsed time in milliseconds. The shortest time in each row is highlighted. DataFusion uses delta-rs.</p>
+<table><thead><tr><th>Query</th><th>Iceblood</th><th>DuckDB</th><th>DataFusion</th></tr></thead><tbody>
+<tr><th scope=row>Q01</th><td class=fast>134.35</td><td class=other>326.45</td><td class=other>529.77</td></tr>
+<tr><th scope=row>Q02</th><td class=fast>43.02</td><td class=other>165.72</td><td class=other>145.64</td></tr>
+<tr><th scope=row>Q03</th><td class=fast>175.05</td><td class=other>220.89</td><td class=other>326.48</td></tr>
+<tr><th scope=row>Q04</th><td class=fast>81.04</td><td class=other>133.83</td><td class=other>391.66</td></tr>
+<tr><th scope=row>Q05</th><td class=fast>188.65</td><td class=other>348.04</td><td class=other>738.66</td></tr>
+<tr><th scope=row>Q06</th><td class=fast>84.15</td><td class=other>103.44</td><td class=other>738.96</td></tr>
+<tr><th scope=row>Q07</th><td class=fast>145.00</td><td class=other>250.01</td><td class=other>2,011.53</td></tr>
+<tr><th scope=row>Q08</th><td class=fast>156.77</td><td class=other>664.73</td><td class=other>537.30</td></tr>
+<tr><th scope=row>Q09</th><td class=fast>189.80</td><td class=other>782.99</td><td class=other>897.34</td></tr>
+<tr><th scope=row>Q10</th><td class=fast>270.24</td><td class=other>337.39</td><td class=other>433.01</td></tr>
+<tr><th scope=row>Q11</th><td class=fast>23.94</td><td class=other>92.02</td><td class=other>94.82</td></tr>
+<tr><th scope=row>Q12</th><td class=fast>78.67</td><td class=other>148.40</td><td class=other>499.96</td></tr>
+<tr><th scope=row>Q13</th><td class=fast>305.45</td><td class=other>414.16</td><td class=other>713.58</td></tr>
+<tr><th scope=row>Q14</th><td class=fast>100.34</td><td class=other>165.08</td><td class=other>190.13</td></tr>
+<tr><th scope=row>Q15</th><td class=fast>78.48</td><td class=other>96.96</td><td class=other>772.50</td></tr>
+<tr><th scope=row>Q16</th><td class=fast>48.31</td><td class=other>140.28</td><td class=other>148.82</td></tr>
+<tr><th scope=row>Q17</th><td class=fast>89.92</td><td class=other>493.28</td><td class=other>995.14</td></tr>
+<tr><th scope=row>Q18</th><td class=fast>306.61</td><td class=other>504.32</td><td class=other>1,904.22</td></tr>
+<tr><th scope=row>Q19</th><td class=fast>83.62</td><td class=other>207.07</td><td class=other>557.46</td></tr>
+<tr><th scope=row>Q20</th><td class=fast>94.19</td><td class=other>371.29</td><td class=other>439.58</td></tr>
+<tr><th scope=row>Q21</th><td class=fast>244.42</td><td class=other>1,313.69</td><td class=other>1,752.16</td></tr>
+<tr><th scope=row>Q22</th><td class=fast>51.08</td><td class=other>156.60</td><td class=other>189.36</td></tr>
+</tbody></table><details><summary>How sensitive was the speedup to individual rounds?</summary><p>Dropping one full round at a time and recalculating the six ratios gave these ranges. They describe this run’s stability and do not estimate a confidence interval.</p>
+<p>DuckDB + Delta &nbsp; <strong>2.40× to 2.59×</strong></p>
+<p>delta-rs + DataFusion &nbsp; <strong>4.85× to 5.23×</strong></p>
+</details></article>
+<article class="x86 fresh"><div class=eyebrow>Shared AMD EPYC 9V74 &nbsp; / &nbsp; SF1 &nbsp; / &nbsp; Local Delta</div><h1>Process launch to first result</h1><p>The clock starts before launching a new process. It includes imports, table registration, query execution and delivery of the first Arrow table.</p>
+<div class=stats>
+<div><b>2.43×</b><small>vs DuckDB + Delta</small></div>
+<div><b>2.63×</b><small>vs delta-rs + DataFusion</small></div>
+</div>
+<div class="bar base"><div class=flex><span>Iceblood + Delta Blood</span><b>10.998 s</b></div><div class=track><div style="width:38.0390%"></div></div></div>
+<div class="bar duckdb"><div class=flex><span>DuckDB + Delta</span><b>26.674 s</b></div><div class=track><div style="width:92.2547%"></div></div></div>
+<div class="bar delta-rs"><div class=flex><span>delta-rs + DataFusion</span><b>28.914 s</b></div><div class=track><div style="width:100.0000%"></div></div></div>
+<div class=note>Lower times are better. Each bar sums 22 query medians over six rounds. Speedup divides the other engine’s time by Iceblood’s time.</div>
+<p class=alert>This shared machine had variable load. Use the Graviton run for the closest comparison with the original benchmark.</p>
+<h2>Which optimizations mattered?</h2><p>Each row changes one Iceblood setting. A positive time change means the default was faster. The last row repeats the defaults to show ordinary variation.</p>
+<table><thead><tr><th>Experiment</th><th>Total</th><th>Change</th><th class=extra>Largest penalty</th></tr></thead><tbody>
+<tr><th scope=row>Disable join key filters<code>--without keys</code></th><td>14.920 s</td><td>+35.7%</td><td class=extra>Q08 &nbsp; +1144.5 ms</td></tr>
+<tr><th scope=row>Force early payload<code>--payload early</code></th><td>11.280 s</td><td>+2.6%</td><td class=extra>Q20 &nbsp; +557.0 ms</td></tr>
+<tr><th scope=row>Disable early grouping<code>--without early-groups</code></th><td>11.219 s</td><td>+2.0%</td><td class=extra>Q07 &nbsp; +679.9 ms</td></tr>
+<tr><th scope=row>Disable early filters<code>--without screen</code></th><td>10.582 s</td><td>-3.8%</td><td class=extra>Q04 &nbsp; +276.3 ms</td></tr>
+<tr><th scope=row>Disable shared work<code>--without share</code></th><td>10.385 s</td><td>-5.6%</td><td class=extra>Q10 &nbsp; +282.4 ms</td></tr>
+<tr><th scope=row>Set cache to zero<code>--cache-memory 0</code></th><td>10.357 s</td><td>-5.8%</td><td class=extra>Q11 &nbsp; +149.9 ms</td></tr>
+<tr><th scope=row>Repeat defaults<code>A/A control</code></th><td>10.324 s</td><td>-6.1%</td><td class=extra>Q21 &nbsp; +1041.2 ms</td></tr>
+</tbody></table><div class=note>Settings interact. Their effects cannot be added together. Changing cache size also changes available operator memory.</div>
+<h2>Q8 shows what changed</h2>
+<p>Iceblood used the matching part keys to filter line items during the scan. Both runs examined 6,001,215 line items. With filtering, fewer rows reached the rest of the query.</p>
+<table><thead><tr><th>Join key filters</th><th>Rows passed on</th><th>Median time</th></tr></thead><tbody>
+<tr><th scope=row>Enabled</th><td>43,693</td><td>677.7 ms</td></tr>
+<tr><th scope=row>Disabled</th><td>6,001,215</td><td>1,822.2 ms</td></tr>
+</tbody></table><div class=note>Counts come from separate profiling runs. The times come from uninstrumented trials.</div>
+<h2>All 22 queries</h2><p>Median elapsed time in milliseconds. The shortest time in each row is highlighted. DataFusion uses delta-rs.</p>
+<table><thead><tr><th>Query</th><th>Iceblood</th><th>DuckDB</th><th>DataFusion</th></tr></thead><tbody>
+<tr><th scope=row>Q01</th><td class=fast>755.52</td><td class=other>1,079.09</td><td class=other>787.69</td></tr>
+<tr><th scope=row>Q02</th><td class=fast>328.60</td><td class=other>1,627.92</td><td class=other>455.69</td></tr>
+<tr><th scope=row>Q03</th><td class=fast>446.60</td><td class=other>1,065.52</td><td class=other>665.26</td></tr>
+<tr><th scope=row>Q04</th><td class=fast>460.22</td><td class=other>979.75</td><td class=other>1,238.81</td></tr>
+<tr><th scope=row>Q05</th><td class=fast>555.25</td><td class=other>1,403.94</td><td class=other>1,020.07</td></tr>
+<tr><th scope=row>Q06</th><td class=fast>348.13</td><td class=other>1,429.44</td><td class=other>821.39</td></tr>
+<tr><th scope=row>Q07</th><td class=fast>403.54</td><td class=other>963.30</td><td class=other>4,826.70</td></tr>
+<tr><th scope=row>Q08</th><td class=fast>677.71</td><td class=other>1,079.91</td><td class=other>930.23</td></tr>
+<tr><th scope=row>Q09</th><td class=fast>838.18</td><td class=other>1,180.04</td><td class=other>1,189.72</td></tr>
+<tr><th scope=row>Q10</th><td class=fast>731.35</td><td class=other>1,401.91</td><td class=other>949.17</td></tr>
+<tr><th scope=row>Q11</th><td class=fast>266.21</td><td class=other>784.21</td><td class=other>500.66</td></tr>
+<tr><th scope=row>Q12</th><td class=fast>461.81</td><td class=other>825.59</td><td class=other>954.88</td></tr>
+<tr><th scope=row>Q13</th><td class=fast>710.44</td><td class=other>1,404.61</td><td class=other>949.84</td></tr>
+<tr><th scope=row>Q14</th><td class=fast>345.63</td><td class=other>1,002.50</td><td class=other>799.75</td></tr>
+<tr><th scope=row>Q15</th><td class=fast>323.21</td><td class=other>847.74</td><td class=other>813.43</td></tr>
+<tr><th scope=row>Q16</th><td class=fast>253.09</td><td class=other>731.91</td><td class=other>385.48</td></tr>
+<tr><th scope=row>Q17</th><td class=fast>395.53</td><td class=other>1,097.61</td><td class=other>1,462.98</td></tr>
+<tr><th scope=row>Q18</th><td class=fast>1,199.56</td><td class=other>2,000.67</td><td class=other>4,896.33</td></tr>
+<tr><th scope=row>Q19</th><td class=fast>329.37</td><td class=other>1,135.42</td><td class=other>788.66</td></tr>
+<tr><th scope=row>Q20</th><td class=fast>371.15</td><td class=other>1,233.95</td><td class=other>1,412.39</td></tr>
+<tr><th scope=row>Q21</th><td class=fast>512.46</td><td class=other>2,530.60</td><td class=other>2,693.69</td></tr>
+<tr><th scope=row>Q22</th><td class=fast>284.91</td><td class=other>868.59</td><td class=other>370.83</td></tr>
+</tbody></table><details><summary>How sensitive was the speedup to individual rounds?</summary><p>Dropping one full round at a time and recalculating the six ratios gave these ranges. They describe this run’s stability and do not estimate a confidence interval.</p>
+<p>DuckDB + Delta &nbsp; <strong>2.27× to 2.82×</strong></p>
+<p>delta-rs + DataFusion &nbsp; <strong>2.45× to 2.96×</strong></p>
+</details></article>
+<footer>29 December 2026 &nbsp; / &nbsp; TPC-H-derived workload, unaudited<br>New SF1 fixture with a warmed OS cache. The same files were used on both machines. Two workers or target partitions per engine. Iceblood with Delta Blood, DuckDB 1.4.0 with Delta, and delta-rs 1.7.0 with DataFusion 55.3.0.</footer></main></body></html>
