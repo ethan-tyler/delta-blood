@@ -13,7 +13,7 @@ RUNS = 0
 def source(table, version="latest"):
     path = table.as_posix().replace("'", "''")
     option = "" if version == "latest" else f", version => {int(version)}"
-    return f"read_delta('{path}'{option})"
+    return f"delta_scan('{path}'{option})"
 
 
 def query(binary, sql, expected=None, *, without=False, error=None):
@@ -189,6 +189,8 @@ def partition_and_binding(binary, temp):
           f"JOIN {new} b USING (order_id) WHERE a.amount <> b.amount",
           [{"order_id": 2, "reduction": 20}])
     quoted = path.as_posix().replace("'", "''")
+    query(binary, f"SELECT sum(amount) AS total FROM read_delta('{quoted}', version => 1)",
+          [{"total": 350}])
     query(binary, f"ATTACH '{quoted}' AS shop (TYPE delta); "
           "SELECT sum(amount) AS total FROM shop AT (VERSION => 1)", [{"total": 350}])
     query(binary, f"SELECT coupon FROM {source(path, 0)}")

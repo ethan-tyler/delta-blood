@@ -91,7 +91,7 @@ index 383417b..f5b8130 100644
      let applying: u64 = pool.trace.begin("apply statistics")
      let counted: Option<Statement> = with_listed_counts(p.statement, stats) catch { e => fail located("", e) }
 diff --git a/pkg/engine/sources.blood b/pkg/engine/sources.blood
-index 9f7a1f5..8a6fb83 100644
+index 9f7a1f5..85c4f9f 100644
 --- a/pkg/engine/sources.blood
 +++ b/pkg/engine/sources.blood
 @@ -9,18 +9,21 @@ namespace engine
@@ -112,7 +112,7 @@ index 9f7a1f5..8a6fb83 100644
  /// The format that table function `name` reads.
  priv fn source_called(name: str) -> Option<SourceKind> {
      match name {
-+        "read_delta" => .Some(.Delta),
++        "delta_scan" | "read_delta" => .Some(.Delta),
          "read_listing" => .Some(.Listing),
          _ => .None,
      }

@@ -12,15 +12,17 @@ integrations/iceblood/iceblood.sh materialize ../iceblood-scratch
 integrations/iceblood/iceblood.sh test ../iceblood-scratch
 integrations/iceblood/iceblood.sh sql ../iceblood-scratch \
   "SELECT state, sum(amount) AS revenue
-   FROM read_delta('$PWD/fixtures/orders', version => 2)
+   FROM delta_scan('$PWD/fixtures/orders', version => 2)
    GROUP BY state ORDER BY state"
 ```
 
 The bundled table returns `IN,150` and `OH,180`. To query your own table, pass the directory containing `_delta_log`. Omit `version` to read the latest snapshot.
 
 ```sql
-SELECT * FROM read_delta('/path/to/table') LIMIT 10;
+SELECT * FROM delta_scan('/path/to/table') LIMIT 10;
 ```
+
+Iceblood also accepts `read_delta` with the same options. Use `delta_scan` for SQL shared with DuckDB.
 
 ## Supported tables
 
