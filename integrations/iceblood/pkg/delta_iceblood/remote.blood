@@ -1,4 +1,4 @@
-/// Cold reads of Delta tables in S3 and R2 whose publisher promises immutable keys: `immutable => true`.
+/// Cold reads of Delta tables in S3, R2 and OneLake whose publisher promises immutable keys: `immutable => true`.
 ///
 /// The promise is about one root, such as `s3://bucket/tables/orders`. Data is there before the commit that names it, and no key
 /// is written twice, renamed, or removed while a version that needs it may be read. A rebuilt table gets a new root. Nothing here
@@ -56,20 +56,35 @@ priv fn remote_call(call: scan.SourceCall) -> (str, Asked) fails { scan.ScanErro
     (if call.url.ends_with("/") { call.url[0..call.url.len() - 1].clone() } else { call.url.clone() }, asked)
 }
 
-/// Why `url` can't be the root of a table. A root is plain text that means one prefix of keys whoever reads it: nothing in it is an
-/// escape, a selector or a mark of objstore's own.
+priv const ONELAKE: str = "@onelake.dfs.fabric.microsoft.com"
+
+/// The authority and key of a supported URL. Only OneLake has a host after its container.
+priv fn remote_parts(url: str) -> (str, str) {
+    let start: u64 = if url.starts_with("abfss://") { 8 } else { 5 }
+    let rest: view str = url[start..url.len()]
+    let slash: u64 = rest.find("/") ?? rest.len()
+    (rest[0..slash].clone(), rest[slash..rest.len()].clone())
+}
+
+/// Why `url` can't be the root of a table. Keep the authority separate from the plain path.
 priv fn root_fault(url: str) -> Option<str> {
-    if !url.starts_with("s3://") && !url.starts_with("r2://") { return .Some("it has to be s3://bucket/prefix or r2://bucket/prefix") }
-    let rest: view str = url[5..url.len()]
+    let azure: bool = url.starts_with("abfss://")
+    if !azure && !url.starts_with("s3://") && !url.starts_with("r2://") { return .Some("it has to be an S3, R2 or OneLake abfss:// root") }
+    let (authority, rest): (str, str) = remote_parts(url)
+    if azure {
+        if !authority.ends_with(ONELAKE) || authority.len() <= ONELAKE.len() { return .Some("it needs a workspace@onelake.dfs.fabric.microsoft.com authority") }
+        for c in std.bytes.of_str(authority[0..authority.len() - ONELAKE.len()]) {
+            if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_') { return .Some("use a simple workspace name or its GUID") }
+        }
+    } else if !is_bucket(authority) { return .Some("its bucket isn't a name of 3 to 63 lowercase letters, digits, dots and hyphens") }
     for c in std.bytes.of_str(rest) {
         if c < ' ' || c == 127 { return .Some("it has a control character") }
-        if c is '?' | '#' | '%' | '\\' | ':' | '@' { return .Some("it can't have any of ? # % \\ : @") }
+        if c is '?' | '#' | '%' | '\\' | ':' | '@' { return .Some("its path has a reserved character") }
     }
-    let slash: u64 = rest.find("/") ?? rest.len()
-    if !is_bucket(rest[0..slash]) { return .Some("its bucket isn't a name of 3 to 63 lowercase letters, digits, dots and hyphens") }
     let end: u64 = if rest.ends_with("/") { rest.len() - 1 } else { rest.len() }
-    if slash + 1 >= end { return .Some("it needs a prefix below the bucket") }
-    let parts: Vec<str> = rest[slash + 1..end].clone().split("/")
+    if end <= 1 { return .Some("it needs a prefix below the bucket") }
+    let parts: Vec<str> = rest[1..end].clone().split("/")
+    if azure && parts.len() < 2 { return .Some("it needs an item and a table path") }
     for part in parts {
         if part.len() == 0 || part == "." || part == ".." { return .Some("its prefix has an empty, . or .. part") }
     }
@@ -92,8 +107,7 @@ priv fn list_log(log: str, pool: objstore.Pool) -> Vec<objstore.Found> needs { s
     [objstore.Found { url: "$log/$name", size: 0, changed: .None } for name in names]
 }
 
-/// Notes the size and the strong ETag of each entry that `segment` selects, and fails if one has none or is too large. A request for
-/// the last byte tells both.
+/// Notes the size and the strong ETag of each entry that `segment` selects, and fails if one has none or is too large. Azure uses HEAD, the others a suffix range.
 priv fn probe_log(mut found: Vec<objstore.Found>, segment: delta.Segment, pool: objstore.Pool) needs { std.sys.Fs, objstore.Host } fails { scan.ScanError } {
     let commits: Vec<delta.LogEntry> = segment.commits()
     let chosen: Vec<u64> = [entry.index for entry in commits]
@@ -117,7 +131,7 @@ priv fn probe_log(mut found: Vec<objstore.Found>, segment: delta.Segment, pool: 
     }
 }
 
-/// The bytes of the probed `commits`, in their order. Each is read as its last `size` bytes, whose answer has to have the
+/// The bytes of the probed `commits`, in their order. Azure uses a bounded GET and the others a suffix range. Both require the
 /// size and the strong ETag of the probe. Unlike a read of a pinned URL, this refuses an answer without a tag.
 priv fn read_commits(commits: Vec<objstore.Found>, pool: objstore.Pool) -> Vec<Vec<u8>> needs { std.sys.Fs, objstore.Host } fails { scan.ScanError } {
     let out: Vec<Vec<u8>> = []
@@ -130,6 +144,21 @@ priv fn read_commits(commits: Vec<objstore.Found>, pool: objstore.Pool) -> Vec<V
             if next * (to + 1 - from) > READ_AHEAD_BYTES { break }
             largest = next
             to += 1
+        }
+        if commits[from].url.starts_with("abfss://") {
+            let requests: Vec<objstore.Request> = []
+            for i in from..to {
+                requests.push(pool.blob_get(commits[i].url, commits[i].size) catch { e => fail .Store { error: e.clone() } })
+            }
+            let replies: Vec<objstore.Reply> = pool.call(requests) catch { e => fail .Store { error: e.clone() } }
+            if replies.len() != to - from { fail corrupt(commits[from].url, "incomplete Delta commit reads") }
+            for reply in move replies {
+                let want: view objstore.Found = commits[out.len()]
+                if reply.status != 200 { fail .Store { error: .Http { url: want.url.clone(), status: reply.status } } }
+                if reply.tag != want.tag || reply.body.len() != want.size { fail corrupt(want.url, "the log entry changed after it was found, or its store sent no strong ETag with it") }
+                out.push(move reply.body)
+            }
+            continue
         }
         let got: Vec<Result<objstore.End, objstore.StoreError>> = pool.ends([commits[i].url.clone() for i in from..to], largest) catch { e => fail .Store { error: e.clone() } }
         if got.len() != to - from { fail corrupt(commits[from].url, "incomplete Delta commit reads") }

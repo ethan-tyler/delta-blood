@@ -82,6 +82,8 @@ python3 decimals.py --generate ./fresh-decimals
 
 `python3 check_remote.py /path/to/iceblood` puts the same tables in `loopback_store.py`, a store in memory on 127.0.0.1, once for `s3://` and once for `r2://`. It compares the rows and the requests, and has the store misbehave: listings that break, never end or are damaged in some way, ETags that are weak, missing or another one, cut answers, and objects that are too large, appended or rewritten between two requests. Add names of checks to run only those. All requests stay on loopback. The store checks the synthetic key ID in the authorization header.
 
+The `onelake` check uses a scoped synthetic Azure bearer token and a loopback Blob endpoint. It covers named and GUID roots, paginated listings, HEAD probes, bounded commit GETs, checkpoint and data reads, and refusals for malformed pages and changed commit tags. Run it alone with `python3 fixtures/check_remote.py /path/to/iceblood onelake` from the repository root.
+
 ## Iceblood queries
 
 Use explicit projection for row comparisons. Check `SELECT *` separately against `schema_order`. Repeat with the default settings and with counts and skipping disabled.

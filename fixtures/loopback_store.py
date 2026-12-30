@@ -1,7 +1,6 @@
-"""An S3-compatible store on 127.0.0.1 that keeps objects in memory, notes every request and can misbehave on purpose.
+"""S3-compatible and Azure Blob stores on 127.0.0.1 that keeps objects in memory, notes every request and can misbehave on purpose.
 
-It answers ListObjectsV2 and ranged GETs in path style. It checks which key signed a request but not the signature, and it
-says nothing about how S3 or R2 themselves behave.
+The fixtures check synthetic credentials and request shapes. They do not verify signatures or contact live providers.
 """
 from base64 import urlsafe_b64decode, urlsafe_b64encode
 from dataclasses import dataclass
@@ -50,6 +49,9 @@ class Store:
 
         class Handler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
+
+            def do_HEAD(self):
+                store.head(self)
 
             def do_GET(self):
                 store.serve(self)
@@ -102,6 +104,9 @@ class Store:
                 self.put(f"{at}/{path.relative_to(directory).as_posix()}", path.read_bytes())
 
     # ---- Requests
+
+    def head(self, http):
+        self.refuse(http)
 
     def refuse(self, http):
         with self.lock:
@@ -188,3 +193,49 @@ class Store:
             http.wfile.flush()
             http.close_connection = True
             http.connection.shutdown(socket.SHUT_RDWR)
+
+
+class AzureStore(Store):
+    """Azure Blob List Blobs, HEAD and GET through a scoped test secret."""
+
+    def serve(self, http):
+        raw, _, text = http.path.partition("?")
+        query = dict(parse_qsl(text, keep_blank_values=True))
+        path = unquote(raw)[1:]
+        with self.lock:
+            if http.headers.get("Authorization") != f"Bearer {self.access_key}":
+                self.wrong.append(f"missing test bearer: {http.path}")
+            if query.get("comp") == "list":
+                return self.list(http, path, query)
+            if http.headers.get("Range"):
+                return self.read(http, path, query)
+            head = http.command == "HEAD"
+            note = Asked("probe" if head else "read", http.path, path, "", query)
+            self.asked.append(note)
+            if path not in self.objects or query:
+                return self.send(http, 404, b"")
+            data = self.objects[path]
+            answer = Answer(b"" if head else data, len(data), tag_of(data), 200)
+            self.on_object(note, answer)
+            self.send(http, answer.status, answer.body, {"ETag": answer.tag} if answer.tag else {},
+                      claim=answer.total if head else None)
+
+    head = serve
+
+    def list(self, http, bucket, query):
+        self.asked.append(Asked("list", http.path, bucket, "", query))
+        self.pages += 1
+        prefix, marker = query.get("prefix", ""), query.get("marker", "")
+        if query.get("restype") != "container" or query.get("delimiter") != "/" or not prefix.endswith("/_delta_log/"):
+            self.wrong.append(http.path)
+        keys = sorted(k[len(bucket) + 1:] for k in self.objects if k.startswith(f"{bucket}/{prefix}"))
+        start = int(marker[2:]) if marker.startswith("&+") else 0
+        end = start + self.page_size
+        next_marker = f"&amp;+{end}" if end < len(keys) else ""
+        blobs = "".join(f"<Blob><Name>{escape(k)}</Name><Properties><Content-Length>1</Content-Length></Properties></Blob>"
+                        for k in keys[start:end])
+        text = (f'<EnumerationResults ServiceEndpoint="https://onelake.blob.fabric.microsoft.com/" ContainerName="{bucket}">'
+                f'<Prefix>{escape(prefix)}</Prefix><Marker>{escape(marker)}</Marker><Delimiter>/</Delimiter>'
+                f'<Blobs>{blobs}<BlobPrefix><Name>{escape(prefix)}_sidecars/</Name></BlobPrefix></Blobs>'
+                f'<NextMarker>{next_marker}</NextMarker></EnumerationResults>')
+        self.send(http, 200, self.on_page(self.pages, text).encode(), {"Content-Type": "application/xml"})

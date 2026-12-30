@@ -1,4 +1,4 @@
-"""Run python3 check_remote.py /path/to/iceblood: Delta tables with immutable keys on loopback S3 and R2 routes.
+"""Run python3 check_remote.py /path/to/iceblood: Delta tables with immutable keys on loopback S3, R2 and Azure Blob routes.
 
 Everything stays on 127.0.0.1 with made-up keys. The environment has no credentials and no settings of the user.
 """
@@ -17,7 +17,7 @@ from time import monotonic, sleep
 
 # The runner's last check is that nothing was added to the checkout.
 sys.dont_write_bytecode = True
-from loopback_store import Store  # noqa: E402
+from loopback_store import AzureStore, Store  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent
 EXPECTED = json.loads((ROOT / "expected.json").read_text(encoding="utf-8"))
@@ -953,6 +953,70 @@ def attached(c):
     assert lists == {"wh/tä ble/_delta_log/"}, lists
 
 
+def onelake(c):
+    store = AzureStore("test-token")
+    setup = c.setup
+    c.env["ONELAKE_TEST_TOKEN"] = "test-token"
+    try:
+        for workspace, item, table in [("MyWorkspace", "Sales.Lakehouse", "orders"),
+                                       ("f9cfa232-609e-4ea8-baba-5450971b5560", "5482cd99-c497-4a94-a369-b7684a685673", "orders_checkpoint")]:
+            store.reset()
+            path = f"{item}/Tables/dbo/tä ble"
+            root = f"{workspace}@onelake.dfs.fabric.microsoft.com/{path}"
+            url = f"abfss://{root}"
+            store.put_tree(f"{workspace}/{path}", ROOT / table)
+            store.page_size = 1
+            c.setup = (f"CREATE SECRET fabric (TYPE azure, PROVIDER access_token, ACCESS_TOKEN getenv('ONELAKE_TEST_TOKEN'), "
+                       f"SCOPE '{url}', ENDPOINT '{store.address}'); ")
+            query = f"SELECT sum(amount) AS total FROM {source(root, scheme='abfss')}"
+            c.refused(f"SELECT * FROM {source(root, scheme='abfss', immutable=None)}", OPT_IN)
+            assert not store.asked
+            c.rows(query, [{"total": 330}])
+            assert store.pages > 1 and not store.wrong, store.wrong
+            c.rows(f"SELECT count(*) AS n FROM {source(root, scheme='abfss')}", [{"n": 3}])
+            c.rows(f"SELECT sum(amount) AS total FROM {source(root, version=1, scheme='abfss')}", [{"total": 350}])
+            c.rows(f"ATTACH '{url}' AS shop (TYPE delta, IMMUTABLE true); SELECT sum(amount) AS total FROM shop", [{"total": 330}])
+            assert not store.wrong, store.wrong
+
+        store.page_size = 5000
+        # A page with no direct files can still point at the next page.
+        store.pages = 0
+        store.on_page = lambda n, text: (re.sub(r"<Blobs>.*</Blobs>", "<Blobs/>", text)
+                                         .replace("<NextMarker></NextMarker>", "<NextMarker>&amp;+0</NextMarker>") if n == 1 else text)
+        c.rows(query, [{"total": 330}])
+        assert store.pages == 2
+        store.on_page = lambda n, text: text
+        for i in range(1001):
+            store.put(f"{workspace}/{path}/_delta_log/ignored-{i}", b"")
+        c.rows(query, [{"total": 330}])
+        for old, new in [("<NextMarker></NextMarker>", ""), ("</NextMarker>", "</NextMarker><NextMarker/>"),
+                         ("<Blobs>", "<Blobs/><Blobs>"), ('ContainerName="', 'ContainerName="other'),
+                         ("<Name>", "<Name>elsewhere/"), ("<Name>", '<Name Encoded="true">')]:
+            store.on_page = lambda n, text: text.replace(old, new)
+            c.refused(query, "page of the listing")
+        store.page_size = 1
+        store.pages = 0
+        store.on_page = lambda n, text: text if n == 1 else text[:-1]
+        c.refused(query, "page of the listing")
+        store.on_page = lambda n, text: re.sub(r"<NextMarker>.*?</NextMarker>", "<NextMarker>&amp;+1</NextMarker>", text)
+        c.refused(query, "same continuation token")
+        store.page_size = 5000
+        store.on_page = lambda n, text: text
+        for tag in ["", '"different"']:
+            store.on_object = on(f"{workspace}/{path}/_delta_log/{2:020d}.json", "read", setter(tag=tag))
+            c.refused(query, "log entry changed")
+        assert not store.wrong, store.wrong
+        store.reset()
+        for bad in ["@onelake.dfs.fabric.microsoft.com/item/t", "user@"+root, root.replace(".com/", ".com.other/"),
+                    root.replace(".com/", ".com:443/"), root + "/../t", root + "?token=hush", root + "/a%2Fb"]:
+            c.refused(f"SELECT * FROM {source(bad, scheme='abfss')}", "root of a remote Delta table")
+        assert not store.asked
+    finally:
+        c.setup = setup
+        del c.env["ONELAKE_TEST_TOKEN"]
+        store.close()
+
+
 def outside(c):
     """Nothing in the log leads out of the root."""
     for path in ["s3://other/x.parquet", "file:///etc/hosts", "/etc/hosts", "../x.parquet", "a/%2E%2E/%2E%2E/x.parquet", "a%2Fb", "https://example.invalid/x"]:
@@ -967,7 +1031,7 @@ def outside(c):
 
 
 CHECKS = [snapshots, json_requests, checkpoint_requests, physical_counts, false_counts, physical_counts_filters, pruning_bounds, mapped_bounds, pruned, encoding, versions, lookalikes, pages, damaged_pages, spaced_pages, large_page, appended, probed_tags, budgets, large_commits,
-          changed_commits, changed_checkpoints, ranges, opt_in, roots, attached, outside]
+          changed_commits, changed_checkpoints, ranges, opt_in, roots, attached, outside, onelake]
 
 
 def main():
@@ -995,7 +1059,7 @@ def main():
                 print("FAIL remote", check.__name__, "—", str(e)[:3000])
     if failed:
         raise SystemExit(f"{len(failed)} remote checks failed: {', '.join(failed)}")
-    print(f"PASS — {c.runs} CLI invocations against loopback S3 and R2 routes")
+    print(f"PASS — {c.runs} CLI invocations against loopback S3, R2 and Azure Blob routes")
 
 
 if __name__ == "__main__":
