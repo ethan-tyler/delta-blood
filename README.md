@@ -29,11 +29,34 @@ Iceblood also accepts `read_delta` with the same options. Use `delta_scan` for S
 - Local tables with immutable files, JSON commits, and classic single-file Parquet checkpoints.
 - Delta reader protocol 1 and a subset of protocol 2 with flat `name` column mapping.
 - Flat `long`, `integer`, `string`, `boolean`, `date`, and `decimal(p,s)` columns. Decimal data requires matching Parquet precision and scale, up to 38 digits. Iceblood returns `DOUBLE` for `AVG` and division.
-- Experimental S3 and R2 reads require `immutable => true` and credentials scoped to the table root. Keep referenced objects under immutable keys and use a new root when rebuilding a table. The bundled tests exercise both providers on loopback.
+- Experimental S3, R2 and Microsoft Fabric OneLake reads require `immutable => true` and credentials scoped to the table root. Keep referenced objects under immutable keys and use a new root when rebuilding a table. The bundled tests exercise all three on loopback.
 
 Deletion vectors, `id` mapping, nested schemas, timestamp travel, and V2 or multipart checkpoints are outside the supported scope.
 
 Counts and pruning bounds from the Delta log are off by default. Set `trust_log_stats => true` only when you trust the publisher’s counts and bounds. Inaccurate statistics can change query results.
+
+## OneLake (experimental)
+
+Use the canonical OneLake host and a table-scoped [Iceblood Azure secret](https://github.com/nicosuave/iceblood/blob/f957a57f699d321d243e10ee6c9c202257911a1b/docs/storage.md). For example, with a Microsoft Entra token for Azure Storage in `ONELAKE_TOKEN`:
+
+```sql
+CREATE SECRET fabric (
+    TYPE azure, PROVIDER access_token, ACCESS_TOKEN getenv('ONELAKE_TOKEN'),
+    SCOPE 'abfss://MyWorkspace@onelake.dfs.fabric.microsoft.com/Sales.Lakehouse/Tables/dbo/orders'
+);
+
+SELECT count(*) FROM read_delta(
+    'abfss://MyWorkspace@onelake.dfs.fabric.microsoft.com/Sales.Lakehouse/Tables/dbo/orders',
+    immutable => true
+);
+
+ATTACH 'abfss://MyWorkspace@onelake.dfs.fabric.microsoft.com/Sales.Lakehouse/Tables/dbo/orders'
+    AS orders (TYPE delta, IMMUTABLE true);
+```
+
+For [GUID addressing](https://learn.microsoft.com/en-us/fabric/onelake/onelake-access-api), replace both `MyWorkspace` and `Sales.Lakehouse` with their GUIDs. Use this form for workspace names containing characters outside ASCII letters, digits, underscores and hyphens. The path must be plain text without URI escapes, query parameters or fragments.
+
+The adapter uses Azure Blob listing, HEAD and GET through Iceblood. Tests cover a simulated Blob endpoint. Live OneLake compatibility is unverified. The same Delta protocol, schema and checkpoint limits apply.
 
 ## Benchmarks
 

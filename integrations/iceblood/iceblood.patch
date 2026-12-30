@@ -928,3 +928,23 @@ diff --git a/pkg/sql/session.blood b/pkg/sql/session.blood
              s.value = t.text.clone()
              p.i += 1
          }
+diff --git a/pkg/objstore/list.blood b/pkg/objstore/list.blood
+index 27596ed..a61e8d2 100644
+--- a/pkg/objstore/list.blood
++++ b/pkg/objstore/list.blood
+@@ -228,3 +228,15 @@
++/// A bounded Blob GET with the same grant and endpoint as the object's listing.
++/// Azure's HEAD has no bytes, and a Delta commit needs the response ETag as well as its body.
++pub fn Pool.blob_get(p: Pool, at: str, most: u64) -> Request needs { objstore.Host, std.sys.Fs } fails { StoreError } {
++    let shelf: Shelf = p.shelf(at)?
++    let .Some(place) = parts_of(at) else { fail .BadUrl { url: at.clone() } }
++    if !shelf.azure { fail .BadUrl { url: at.clone() } }
++    let r: Request = shelf.ask.clone()
++    r.url = "${shelf.base}/${encode_key(place.key)}"
++    r.most = most
++    r
++}
++
+ /// Asks for the names that start with `prefix`, on from where the page before said. `flat` leaves out what
+ /// is in directories below. Google's XML API lists as S3 does.
+ pub fn Shelf.page(s: Shelf, prefix: str, flat: bool, from: str) -> Request {

@@ -1,11 +1,11 @@
-/// The names in a remote log, from a listing whose every page is what ListObjectsV2 promises, or none at all.
+/// The names in a remote log, from a listing whose every page is what the store promises, or none at all.
 ///
 /// A page that is damaged, or doesn't say clearly whether another follows, may hide the latest commits, and what is left can look
 /// like a whole history. Iceblood's own listings look for the names in a page and pass over the rest, which suits stores of all
 /// kinds. Here only a page that parses as XML, answers this request and has one meaning counts.
 namespace delta_iceblood
 
-/// Pages of a log to ask for at most, of up to 1,000 names each.
+/// Pages of a log to ask for at most, with at most 100,000 names in total.
 priv const MOST_PAGES: u64 = 100
 /// A page of 1,000 keys of 1,024 bytes takes less, even with each byte escaped.
 priv const MOST_PAGE_BYTES: u64 = 16_777_216
@@ -30,9 +30,11 @@ priv struct Page {
 /// The names right in the log. With `any`, those of the first page that has some will do.
 priv fn list_names(log: str, pool: objstore.Pool, any: bool = false) -> Vec<str> needs { std.sys.Fs, objstore.Host } fails { scan.ScanError } {
     let shelf: objstore.Shelf = pool.shelf("$log/") catch { e => fail .Store { error: e.clone() } }
-    // Its root was checked: the bucket ends at the first slash.
-    let slash: u64 = 5 + (log[5..log.len()].find("/") ?? 0)
-    let (bucket, prefix): (str, str) = (log[5..slash].clone(), "${log[slash + 1..log.len()]}/")
+    let azure: bool = log.starts_with("abfss://")
+    let (authority, path): (str, str) = remote_parts(log)
+    let bucket: str = authority[0..authority.find("@") ?? authority.len()].clone()
+    let prefix: str = "${path[1..path.len()]}/"
+    let names: u64 = 0
     let out: Vec<str> = []
     let used: Set<str> = Set.new()
     let from: str = ""
@@ -47,7 +49,9 @@ priv fn list_names(log: str, pool: objstore.Pool, any: bool = false) -> Vec<str>
         if got.len() != 1 { fail corrupt(log, "a listing without an answer") }
         if got[0].keyless.len() > 0 { fail .Store { error: .Credentials { what: got[0].keyless.clone() } } }
         if got[0].status != 200 { fail .Store { error: .Http { url: log.clone(), status: got[0].status } } }
-        let page: Page = read_page(got[0].body, bucket, prefix, from) catch { e => fail corrupt(log, "a page of the listing: ${e.why}") }
+        let page: Page = read_page(got[0].body, bucket, prefix, from, azure) catch { e => fail corrupt(log, "a page of the listing: ${e.why}") }
+        names += page.keys.len()
+        if names > MOST_PAGES * MOST_NAMES { fail unsupported(log, "too many names in a remote Delta log") }
         for key in page.keys {
             let name: str = key[prefix.len()..key.len()].clone()
             // The directory itself may be an object. A store that ignores the delimiter gives the names below, too.
@@ -61,8 +65,9 @@ priv fn list_names(log: str, pool: objstore.Pool, any: bool = false) -> Vec<str>
 }
 
 /// The page in `body`, the answer to a request for `prefix` in `bucket` that sent the token `sent`, if any.
-priv fn read_page(body: Vec<u8>, bucket: str, prefix: str, sent: str) -> Page fails { BadPage } {
-    let root: Element = parse_document(body)?
+priv fn read_page(body: Vec<u8>, bucket: str, prefix: str, sent: str, azure: bool) -> Page fails { BadPage } {
+    let root: Element = parse_document(body, azure)?
+    if azure { return azure_page(root, bucket, prefix, sent)? }
     if root.name != "ListBucketResult" { fail BadPage { why: "it is ${root.name}, not ListBucketResult" } }
     if !is_blank(root.text) { fail BadPage { why: "text between its elements" } }
     let said: str = match one_text(root, "IsTruncated")? { .Some(t) => t.trim(), .None => fail BadPage { why: "no IsTruncated" } }
@@ -124,6 +129,7 @@ priv struct Element {
     /// Its own text, without that of the elements in it.
     priv text: str,
     priv inner: Vec<Element>,
+    priv container: str = "",
 }
 
 /// An element that hasn't ended.
@@ -145,7 +151,7 @@ priv fn broken(what: str) -> BadPage { BadPage { why: "it isn't well-formed XML:
 /// Bytes of a token, which the scanner found to be UTF-8.
 priv fn text_of(b: [u8]) -> str fails { BadPage } { std.text.from_utf8_slice(b) catch { _ => fail broken("it isn't UTF-8") } }
 
-priv fn parse_document(body: Vec<u8>) -> Element fails { BadPage } {
+priv fn parse_document(body: Vec<u8>, azure: bool) -> Element fails { BadPage } {
     let s: xml.Scanner = xml.Scanner.new()
     let mark: bool = body.len() >= 3 && body[0] == 0xef && body[1] == 0xbb && body[2] == 0xbf
     let from: u64 = if mark { 3 } else { 0 }
@@ -182,10 +188,18 @@ priv fn parse_document(body: Vec<u8>) -> Element fails { BadPage } {
                 let (prefix, name): (str, str) = bind(t, s.buffer(), tag, mut bound)?
                 let own: str = meaning(bound, prefix)?
                 if open.len() == 0 {
-                    if own != "" && own != LISTING_NAMESPACE { fail BadPage { why: "another namespace" } }
+                    if own != "" && (azure || own != LISTING_NAMESPACE) { fail BadPage { why: "another namespace" } }
                     space = own
                 } else if own != space { fail BadPage { why: "$tag is of another namespace" } }
                 let e = Element { name: move name, text: "", inner: [] }
+                if azure && (open.len() == 0 || e.name == "Name") {
+                    let attrs: xml.Attributes = t.attrs(s.buffer())
+                    while attrs.next(s.buffer()) is .Some(a) {
+                        let key: str = text_of(a.qualified(s.buffer()))?
+                        if key == "ContainerName" { e.container = plain_text(text_of(a.raw_value(s.buffer()))?)? }
+                        if key == "Encoded" { fail BadPage { why: "an encoded Azure name" } }
+                    }
+                }
                 if t.kind is .EmptyTag {
                     bound.truncate(before)
                     done = .Some(move e)
@@ -281,4 +295,32 @@ priv fn plain_text(raw: str) -> str fails { BadPage } {
         rest = rest[at + end + 1..rest.len()]
     }
     xml.decode(std.bytes.of_str(raw))
+}
+
+/// Azure List Blobs uses an explicit empty NextMarker on the last page, even for an empty listing.
+priv fn azure_page(root: Element, container: str, prefix: str, sent: str) -> Page fails { BadPage } {
+    if root.name != "EnumerationResults" || root.container != container || !is_blank(root.text) { fail BadPage { why: "expected EnumerationResults for this container" } }
+    for (name, asked) in [("Prefix", prefix.clone()), ("Delimiter", "/"), ("Marker", sent.clone())] {
+        if (one_text(root, name)? ?? "") != asked { fail BadPage { why: "it is for another $name" } }
+    }
+    let .Some(next) = one_text(root, "NextMarker")? else { fail BadPage { why: "no NextMarker" } }
+    for c in std.bytes.of_str(next) { if c <= ' ' || c == 127 { fail BadPage { why: "a bad NextMarker" } } }
+    let keys: Vec<str> = []
+    let seen: bool = false
+    for group in root.inner {
+        if group.name != "Blobs" { continue }
+        if seen || !is_blank(group.text) { fail BadPage { why: "ambiguous Blobs" } }
+        seen = true
+        // Shelf.page leaves maxresults unspecified. Azure defaults to 5,000 entries.
+        if group.inner.len() > 5000 { fail BadPage { why: "too many Azure names" } }
+        for entry in group.inner {
+            if (entry.name != "Blob" && entry.name != "BlobPrefix") || !is_blank(entry.text) { fail BadPage { why: "unexpected entry in Blobs" } }
+            let .Some(key) = one_text(entry, "Name")? else { fail BadPage { why: "missing Azure name" } }
+            if !key.starts_with(prefix) { fail BadPage { why: "a name that isn't below the prefix" } }
+            if entry.name == "Blob" { keys.push(move key) }
+            else if !key.ends_with("/") { fail BadPage { why: "invalid BlobPrefix" } }
+        }
+    }
+    if !seen { fail BadPage { why: "no Blobs" } }
+    Page { keys: move keys, next: move next }
 }
