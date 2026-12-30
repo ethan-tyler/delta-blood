@@ -87,11 +87,11 @@ python3 decimals.py --generate ./fresh-decimals
 Use explicit projection for row comparisons. Check `SELECT *` separately against `schema_order`. Repeat with the default settings and with counts and skipping disabled.
 
 ```sql
-SELECT order_id, state, amount FROM read_delta('orders', version => 0) ORDER BY order_id;
-SELECT order_id, state, amount, coupon FROM read_delta('orders', version => 1) ORDER BY order_id;
-SELECT order_id, state, amount, coupon FROM read_delta('orders_checkpoint') ORDER BY order_id;
-SELECT count(*), sum(amount) FROM read_delta('orders');
-SELECT sum(amount) FROM read_delta('orders_checkpoint') WHERE state = 'IN';
+SELECT order_id, state, amount FROM delta_scan('orders', version => 0) ORDER BY order_id;
+SELECT order_id, state, amount, coupon FROM delta_scan('orders', version => 1) ORDER BY order_id;
+SELECT order_id, state, amount, coupon FROM delta_scan('orders_checkpoint') ORDER BY order_id;
+SELECT count(*), sum(amount) FROM delta_scan('orders');
+SELECT sum(amount) FROM delta_scan('orders_checkpoint') WHERE state = 'IN';
 ```
 
 ## Additional cases on disposable copies
