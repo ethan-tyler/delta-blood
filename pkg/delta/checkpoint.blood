@@ -62,10 +62,32 @@ priv fn checkpoint_metadata(m: CheckpointMetadata) -> Metadata fails { Error } {
     Metadata { id: m.id.clone(), schema: m.schema.clone(), by: m.partition_columns.clone(), mode: move mode }
 }
 
-/// Tombstones don't affect the active set. A path in both sets leaves the order of its actions unknowable.
+// Bound speculative allocation even when a caller has only an estimate. Both
+// collections can grow past this point without changing validation.
+priv fn checkpoint_capacity(n: u64) -> u64 { if n > 1_048_576 { 1_048_576 } else { n } }
+
 priv fn seed_checkpoint(rows: Vec<Result<CheckpointRow, Error>>) -> Image fails { Error } {
-    let image: Image = empty_image()
-    let seen: Set<str> = Set.new()
+    // Count projected actions, not checkpoint bytes or untrusted log metadata.
+    // A remove needs duplicate tracking but no live-file slot.
+    let adds: u64 = 0
+    let actions: u64 = 0
+    for row in rows {
+        if row is .Err(_) { break }
+        if row is .Ok(r) {
+            if r.add is .Some(_) { adds += 1 }
+            if r.add is .Some(_) || r.remove is .Some(_) { actions += 1 }
+        }
+    }
+    let image = Image { live: Map.with_capacity(checkpoint_capacity(adds)) }
+    {
+        let seen: Set<str> = Set.with_capacity(checkpoint_capacity(actions))
+        append_checkpoint(mut image, mut seen, rows)?
+    }
+    finish_checkpoint(move image)?
+}
+
+/// Tombstones don't affect the active set. A path in both sets leaves the order of its actions unknowable.
+priv fn append_checkpoint(mut image: Image, mut seen: Set<str>, rows: Vec<Result<CheckpointRow, Error>>) fails { Error } {
     for row in rows {
         let r: CheckpointRow = match row {
             .Ok(value) => value.clone(),
@@ -90,8 +112,8 @@ priv fn seed_checkpoint(rows: Vec<Result<CheckpointRow, Error>>) -> Image fails 
             if a.size < 0 { fail .Corrupt { what: "negative checkpoint file size" } }
             unique_pairs(a.partition_values, "partitionValues")?
             if !seen.insert(path.clone()) { fail .Corrupt { what: "more than one checkpoint action for the file $path" } }
-            image.live.insert(path.clone(), RawFile {
-                path: move path, size: a.size.to_u64(), partition: a.partition_values.clone(),
+            image.live.insert(move path, RawFile {
+                size: a.size.to_u64(), partition: a.partition_values.clone(),
                 num_records: if a.stats is .Some(s) { physical_count(s) } else { .None },
             })
         }
@@ -100,9 +122,12 @@ priv fn seed_checkpoint(rows: Vec<Result<CheckpointRow, Error>>) -> Image fails 
             if !seen.insert(path.clone()) { fail .Corrupt { what: "more than one checkpoint action for the file $path" } }
         }
     }
+}
+
+priv fn finish_checkpoint(move image: Image) -> Image fails { Error } {
     if image.protocol.reader == 0 || image.meta is .None { fail .Corrupt { what: "checkpoint lacks protocol or metaData" } }
     check_mode(image)?
     check_schema_features(image)?
     note_columns(mut image)?
-    image
+    move image
 }

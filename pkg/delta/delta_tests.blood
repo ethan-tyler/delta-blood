@@ -103,7 +103,7 @@ test "Delta partition values are typed in metadata order and empty strings are n
     let s = seeded()
     replay(mut s, "{\"add\":{\"path\":\"p\",\"partitionValues\":{\"other\":\"\",\"n\":\"45\"},\"size\":3,\"modificationTime\":1,\"dataChange\":true}}")?
     let fields = schema_fields("{\"type\":\"struct\",\"fields\":[{\"name\":\"n\",\"type\":\"integer\",\"nullable\":true},{\"name\":\"other\",\"type\":\"string\",\"nullable\":true}]}")?
-    assert partition_of(s.live.get("p")?, fields, [0, 1])? == [.Int(45), .Null]
+    assert partition_of("p", s.live.get("p")?, fields, [0, 1])? == [.Int(45), .Null]
 }
 
 test "spellings of one Delta path have one identity, each escape decoded once" {
@@ -752,4 +752,38 @@ test "Delta NTZ requires a feature through upgrades and checkpoint tails" {
     assert first_refusal("$old\n$meta") == why
     assert seed_refusal(schema, CheckpointProtocol { reader: 3, writer: 7, reader_features: .Some(["columnMapping"]), writer_features: .Some(["columnMapping"]) }, .Some("name")) == why
     assert tail_refusal(schema, seed, .Some("name"), [old.clone()]) == why
+}
+
+test "checkpoint reservations are bounded and do not limit replay across batches" {
+    assert checkpoint_capacity(0) == 0
+    assert checkpoint_capacity(1_000_000) == 1_000_000
+    assert checkpoint_capacity(std.u64.MAX) == 1_048_576
+    let image = Image { live: Map.with_capacity(1) }
+    let seen: Set<str> = Set.with_capacity(1)
+    append_checkpoint(mut image, mut seen, base_rows())?
+    for i in 0..64 {
+        append_checkpoint(mut image, mut seen, [.Ok(CheckpointRow { add: .Some(CheckpointAdd {
+            path: "p$i", size: i.to_i64(), partition_values: [],
+        }) })])?
+    }
+    assert image.live.len() == 64 && seen.len() == 64
+    assert (try append_checkpoint(mut image, mut seen, [.Ok(CheckpointRow { remove: .Some("p%30") })])) is .Err(.Corrupt { what: "more than one checkpoint action for the file p0" })
+}
+
+test "snapshot pairs canonical keys and values after a swap removal and replacement" {
+    let image = seeded()
+    let schema: str = "{\"type\":\"struct\",\"fields\":[{\"name\":\"p\",\"type\":\"integer\",\"nullable\":true}]}"
+    image.meta = .Some(Metadata { id: "table", schema: schema, by: ["p"] })
+    for i in 1..5 {
+        replay(mut image, "{\"add\":{\"path\":\"p%20$i\",\"partitionValues\":{\"p\":\"$i\"},\"size\":$i,\"modificationTime\":1,\"dataChange\":true}}")?
+    }
+    replay(mut image, "{\"remove\":{\"path\":\"p%202\",\"dataChange\":true}}")?
+    replay(mut image, "{\"add\":{\"path\":\"p%201\",\"partitionValues\":{\"p\":\"9\"},\"size\":9,\"modificationTime\":1,\"dataChange\":true}}")?
+    let snap = snapshot_of(7, image)?
+    assert snap.files.len() == 3
+    for f in snap.files {
+        if f.path == "p 1" { assert f.size == 9 && f.partition == [.Int(9)] }
+        else if f.path == "p 3" { assert f.size == 3 && f.partition == [.Int(3)] }
+        else { assert f.path == "p 4" && f.size == 4 && f.partition == [.Int(4)] }
+    }
 }
