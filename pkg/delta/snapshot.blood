@@ -14,6 +14,7 @@ pub fn start_replay(move segment: Segment, checkpoint: Option<(LogEntry, Vec<Res
     let image: Image = match checkpoint {
         .Some((entry, rows)) => {
             if segment.checkpoint != .Some(entry) { fail .Corrupt { what: "unexpected Delta checkpoint" } }
+            if segment.uuid { fail .Unsupported { what: "use incremental replay for a UUID checkpoint" } }
             seed_checkpoint(rows)?
         },
         .None => {

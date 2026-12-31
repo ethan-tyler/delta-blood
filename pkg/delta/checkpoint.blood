@@ -1,4 +1,4 @@
-/// Replay the projected actions of a classic single-file checkpoint.
+/// Replay projected checkpoint actions in physical order.
 namespace delta
 
 pub struct CheckpointProtocol {
@@ -34,6 +34,8 @@ pub struct CheckpointRow {
     pub remove: Option<str> = .None,
     pub deletion_vector_present: bool = false,
     pub vector: Option<Vector> = .None,
+    pub sidecar: Option<Sidecar> = .None,
+    pub checkpoint_version: Option<i64> = .None,
     pub sidecar_present: bool = false,
     pub checkpoint_metadata_present: bool = false,
 }
@@ -98,6 +100,7 @@ priv fn append_checkpoint(mut image: Image, mut seen: Set<str>, rows: Vec<Result
             (if r.metadata is .Some(_) { 1u64 } else { 0 }) +
             (if r.add is .Some(_) { 1u64 } else { 0 }) +
             (if r.remove is .Some(_) { 1u64 } else { 0 })
+        if r.sidecar is .Some(_) || r.checkpoint_version is .Some(_) { fail .Corrupt { what: "unexpected V2 action" } }
         validate_checkpoint_row(actions, r.deletion_vector_present, r.sidecar_present || r.checkpoint_metadata_present)?
         if r.vector is .Some(_) { image.checkpoint_vector = true }
         if r.vector is .Some(_) && r.add is .None && r.remove is .None { fail .Corrupt { what: "orphan checkpoint vector" } }
@@ -140,10 +143,14 @@ priv fn finish_checkpoint(move image: Image) -> Image fails { Error } {
     move image
 }
 
-/// Incremental projection of one classic checkpoint. Batches must follow physical
+/// Incremental projection of a checkpoint or one of its sidecars. Batches must follow physical
 /// row order. A failed batch poisons the builder, even if its caller keeps feeding.
 pub struct CheckpointReplay {
     priv entry: LogEntry,
+    priv metadata_seen: bool = false,
+    priv references: Vec<Sidecar> = [],
+    priv names: Set<str> = Set.new(),
+    priv consumed: u64 = 0,
     priv image: Image,
     priv seen: Set<str>,
     priv error: Option<Error> = .None,
@@ -157,13 +164,27 @@ pub fn begin_checkpoint(entry: LogEntry, estimate: u64) -> CheckpointReplay {
 
 pub fn CheckpointReplay.feed(mut s: CheckpointReplay, rows: Vec<Result<CheckpointRow, Error>>) {
     if s.error is .Some(_) { return }
-    if (try append_checkpoint(mut s.image, mut s.seen, rows)) is .Err(e) { s.error = .Some(e.clone()) }
+    if s.references.len() == 0 && !rows.any(|item: Result<CheckpointRow, Error>| -> bool {
+        item is .Ok(r) && (r.sidecar is .Some(_) || r.checkpoint_version is .Some(_))
+    }) {
+        if (try append_checkpoint(mut s.image, mut s.seen, rows)) is .Err(e) { s.error = .Some(e.clone()) }
+        return
+    }
+    for item in rows {
+        if item is .Err(e) { s.error = .Some(e.clone()); return }
+        if item is .Ok(r) {
+            if (try project_v2(mut s, r)) is .Err(e) { s.error = .Some(e.clone()); return }
+        }
+    }
 }
 
 /// Publish a replay only after the selected checkpoint and every action passed.
 pub fn CheckpointReplay.finish(move s: CheckpointReplay, move segment: Segment) -> Replay fails { Error } {
     if segment.checkpoint != .Some(s.entry) { fail .Corrupt { what: "unexpected Delta checkpoint" } }
     if s.error is .Some(e) { fail e.clone() }
+    if segment.uuid && !s.metadata_seen { fail .Corrupt { what: "missing checkpointMetadata" } }
+    if s.references.len() != s.consumed { fail .Corrupt { what: "unread checkpoint sidecar" } }
+    if s.metadata_seen || s.references.len() > 0 { validate_v2(s)? }
     s.seen = Set.new()
     let image = finish_checkpoint(move s.image)?
     Replay { segment: move segment, image: move image }

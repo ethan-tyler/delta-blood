@@ -22,9 +22,9 @@ test "an explicit Delta read ignores later gaps while latest fails" {
     assert plan_log(found, .Some(0))?.commits == [LogEntry { version: 0, index: 0 }]
 }
 
-test "a Delta checkpoint with a UUID or in parts is only passed over where the version is complete without it" {
+test "a Delta checkpoint in parts is only passed over where the version is complete without it" {
     let commits: Vec<str> = ["00000000000000000000.json", "00000000000000000001.json", "00000000000000000002.json"]
-    for other in ["00000000000000000001.checkpoint.0000000001.0000000002.parquet", "00000000000000000001.checkpoint.80a083e8-7026-4e79-81be-64bd76c43a11.parquet", "00000000000000000001.checkpoint.80a083e8-7026-4e79-81be-64bd76c43a11.json"] {
+    for other in ["00000000000000000001.checkpoint.0000000001.0000000002.parquet"] {
         let whole: Vec<str> = commits.clone()
         whole.push(other.clone())
         let plan = plan_log(whole, .None)?

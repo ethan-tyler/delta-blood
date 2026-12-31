@@ -1,0 +1,122 @@
+/// Top-level V2 actions and ordered, complete sidecar replay.
+namespace delta
+
+@derive(Eq, Show)
+pub struct Sidecar {
+    pub path: str,
+    pub size: i64,
+    pub modified: i64,
+}
+
+priv fn project_v2(mut s: CheckpointReplay, r: CheckpointRow) fails { Error } {
+    if r.sidecar is .None && r.checkpoint_version is .None {
+        if s.references.len() > 0 && (r.add is .Some(_) || r.remove is .Some(_)) { fail .Corrupt { what: "mixed inline and sidecar actions" } }
+        append_checkpoint(mut s.image, mut s.seen, [.Ok(r.clone())])?
+        return
+    }
+    if r.add is .Some(_) || r.remove is .Some(_) || r.protocol is .Some(_) || r.metadata is .Some(_) ||
+        r.vector is .Some(_) || r.deletion_vector_present || r.sidecar_present || r.checkpoint_metadata_present || (r.sidecar is .Some(_) && r.checkpoint_version is .Some(_)) {
+        fail .Corrupt { what: "mixed V2 action" }
+    }
+    if r.checkpoint_version is .Some(v) {
+        if v != s.entry.version || s.metadata_seen { fail .Corrupt { what: "invalid checkpointMetadata version" } }
+        s.metadata_seen = true
+    }
+    if r.sidecar is .Some(d) {
+        if s.seen.len() > 0 || s.consumed > 0 { fail .Corrupt { what: "mixed inline and sidecar actions" } }
+        let name = file_identity(d.path)?
+        if name.contains("/") || !name.ends_with(".parquet") || name.contains("?") || name.contains("#") { fail .Unsupported { what: "non-local sidecar name" } }
+        if d.size <= 0 || !s.names.insert(name.clone()) { fail .Corrupt { what: "invalid or repeated sidecar" } }
+        s.references.push(Sidecar { path: move name, size: d.size, modified: d.modified })
+    }
+}
+
+priv fn validate_v2(s: CheckpointReplay) fails { Error } {
+    if !s.metadata_seen || !declared(s.image.protocol, "v2Checkpoint") { fail .Corrupt { what: "missing V2 metadata or protocol" } }
+}
+
+pub fn CheckpointReplay.sidecars(s: CheckpointReplay) -> Vec<Sidecar> fails { Error } {
+    if s.error is .Some(e) { fail e.clone() }
+    if s.references.len() > 0 { validate_v2(s)? }
+    s.references.clone()
+}
+
+/// A sidecar scan has its own ordered sink. Only merge a complete scan, in manifest order.
+pub fn CheckpointReplay.include(move s: CheckpointReplay, ref: Sidecar, move part: CheckpointReplay) -> CheckpointReplay fails { Error } {
+    if s.error is .Some(e) { fail e.clone() }
+    if part.error is .Some(e) { fail e.clone() }
+    if s.consumed >= s.references.len() || s.references[s.consumed] != ref || s.entry != part.entry { fail .Corrupt { what: "unexpected checkpoint sidecar" } }
+    if part.image.meta is .Some(_) || part.image.protocol.reader != 0 || part.metadata_seen || part.references.len() > 0 { fail .Corrupt { what: "non-file action in sidecar" } }
+    if part.image.checkpoint_vector { s.image.checkpoint_vector = true }
+    // Reuse the first sidecar's reservations and file state without a second full copy.
+    if s.consumed == 0 {
+        s.seen = move part.seen
+        s.image.live = move part.image.live
+        s.image.vectors = move part.image.vectors
+        s.consumed += 1
+        return move s
+    }
+    for path in part.seen.items() {
+        if !s.seen.insert(path.clone()) { fail .Corrupt { what: "more than one checkpoint action across sidecars" } }
+    }
+    for (path, file) in part.image.live.entries() {
+        if s.image.live.contains(path) { fail .Corrupt { what: "multiple active vectors on $path" } }
+        s.image.live.insert(path.clone(), file.clone())
+    }
+    for (path, vector) in part.image.vectors.entries() { s.image.vectors.insert(path.clone(), vector.clone()) }
+    s.consumed += 1
+    move s
+}
+
+priv fn json_checkpoint_action(mut s: CheckpointReplay, mut seen: CommitState, line: [u8]) fails { Error, std.json.Bad } {
+    let row = std.json.Cursor.new(line)
+    let .Some(action) = row.next_field()? else { fail Error.Corrupt { what: "empty checkpoint action" } }
+    let v = action.value
+    if action.key_eq("checkpointMetadata") {
+        unique_keys(v)?
+        project_v2(mut s, CheckpointRow { checkpoint_version: .Some(v.field("version")?.as_i64()?) })?
+    } else if action.key_eq("sidecar") {
+        unique_keys(v)?
+        project_v2(mut s, CheckpointRow { sidecar: .Some(Sidecar {
+            path: v.field("path")?.as_str()?, size: v.field("sizeInBytes")?.as_i64()?, modified: v.field("modificationTime")?.as_i64()?,
+        }) })?
+    } else if action.key_eq("add") || action.key_eq("remove") {
+        let add = action.key_eq("add")
+        unique_keys(v, add)?
+        let path = v.field("path")?.as_str()?
+        let vector = read_vector(v)?
+        if add {
+            let values = v.field("partitionValues")?
+            let pairs: Vec<(str, Option<str>)> = []
+            while values.next_field()? is .Some(f) {
+                let value: Option<str> = if f.value.kind()? == .Null { .None } else { .Some(f.value.as_str()?) }
+                pairs.push((f.key_str()?, move value))
+            }
+            project_v2(mut s, CheckpointRow { vector: move vector, add: .Some(CheckpointAdd {
+                path: move path, size: v.field("size")?.as_i64()?, partition_values: move pairs, stats: optional_stats(v),
+            }) })?
+        } else { project_v2(mut s, CheckpointRow { vector: move vector, remove: .Some(move path) })? }
+    } else {
+        apply_action(mut s.image, mut seen, line)?
+        return
+    }
+    if row.next_field()? is .Some(_) || !row.at_end() { fail Error.Corrupt { what: "multiple checkpoint actions" } }
+}
+
+pub fn json_checkpoint(entry: LogEntry, doc: [u8]) -> CheckpointReplay fails { Error } {
+    let s = begin_checkpoint(entry, 0)
+    let seen = CommitState {}
+    let start: u64 = 0
+    while start < doc.len() {
+        let end = std.bytes.find_byte(doc, start, doc.len(), '\n')
+        json_checkpoint_action(mut s, mut seen, doc[start..end]) catch {
+            std.json.Bad { .. } => fail Error.Corrupt { what: "invalid checkpoint JSON" }
+            e => fail e
+        }
+        start = end + 1
+    }
+    validate_v2(s)?
+    move s
+}
+
+pub fn CheckpointReplay.file_actions(s: CheckpointReplay) -> u64 { s.seen.len() }

@@ -1,0 +1,31 @@
+namespace delta
+
+test "UUID checkpoints require metadata for the selected version and every referenced sidecar" {
+    let names: Vec<str> = ["00000000000000000002.checkpoint.80a083e8-7026-4e79-81be-64bd76c43a11.json", "00000000000000000003.json"]
+    let plan = plan_log(names, .None)?
+    assert plan.version() == 3 && plan.commits().len() == 1
+    let .Some(entry) = plan.checkpoint() else { assert false; return }
+    let s = begin_checkpoint(entry, 0)
+    assert (try CheckpointReplay.finish(move s, plan_log(names, .None)?)) is .Err(.Corrupt { what: "missing checkpointMetadata" })
+    let s = begin_checkpoint(entry, 0)
+    s.feed([.Ok(CheckpointRow { checkpoint_version: .Some(1) })])
+    assert (try s.sidecars()) is .Err(.Corrupt { what: "invalid checkpointMetadata version" })
+    let s = begin_checkpoint(entry, 0)
+    let ref = Sidecar { path: "a.parquet", size: 12, modified: 3 }
+    s.feed([.Ok(CheckpointRow { checkpoint_version: .Some(2) }), .Ok(CheckpointRow { sidecar: .Some(move ref) })])
+    assert (try CheckpointReplay.finish(move s, move plan)) is .Err(.Corrupt { what: "unread checkpoint sidecar" })
+}
+
+test "sidecar aliases, traversal and mixed file actions are refused" {
+    let base = LogEntry { index: 0, version: 2 }
+    for path in ["../a.parquet", "a%2fb.parquet", "s3://other/o.parquet", "%61.parquet"] {
+        let s = begin_checkpoint(base, 0)
+        let ref = Sidecar { path: "a.parquet", size: 2, modified: 1 }
+        s.feed([.Ok(CheckpointRow { sidecar: .Some(ref.clone()) })])
+        s.feed([.Ok(CheckpointRow { sidecar: .Some(Sidecar { path: path.clone(), ..ref.clone() }) })])
+        assert (try s.sidecars()) is .Err(_)
+    }
+    let s = begin_checkpoint(base, 0)
+    s.feed([.Ok(CheckpointRow { remove: .Some("x") }), .Ok(CheckpointRow { sidecar: .Some(Sidecar { path: "a.parquet", size: 2, modified: 1 }) })])
+    assert (try s.sidecars()) is .Err(.Corrupt { what: "mixed inline and sidecar actions" })
+}

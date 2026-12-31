@@ -1,4 +1,4 @@
-/// Project just the actions that determine a classic single-part checkpoint snapshot.
+/// Project just the actions that determine a checkpoint or sidecar snapshot.
 namespace delta_iceblood
 
 /// The field order is the order of the cells below. A null sidecar column is legal in V1.
@@ -26,7 +26,7 @@ priv fn checkpoint_fields(root: str) -> Vec<tabular.Field> fails { scan.ScanErro
         "{\"id\":25,\"name\":\"path\",\"type\":\"string\"}",
         ",{\"id\":26,\"name\":\"deletionVector\",\"type\":{\"type\":\"struct\",\"fields\":[{\"id\":27,\"name\":\"storageType\",\"type\":\"string\"},{\"id\":44,\"name\":\"pathOrInlineDv\",\"type\":\"string\"},{\"id\":45,\"name\":\"offset\",\"type\":\"int\"},{\"id\":46,\"name\":\"sizeInBytes\",\"type\":\"int\"},{\"id\":47,\"name\":\"cardinality\",\"type\":\"long\"}]}}]}}",
         ",{\"id\":28,\"name\":\"sidecar\",\"type\":{\"type\":\"struct\",\"fields\":[",
-        "{\"id\":29,\"name\":\"path\",\"type\":\"string\"}]}}",
+        "{\"id\":29,\"name\":\"path\",\"type\":\"string\"},{\"id\":38,\"name\":\"sizeInBytes\",\"type\":\"long\"},{\"id\":39,\"name\":\"modificationTime\",\"type\":\"long\"}]}}",
         ",{\"id\":30,\"name\":\"checkpointMetadata\",\"type\":{\"type\":\"struct\",\"fields\":[",
         "{\"id\":31,\"name\":\"version\",\"type\":\"long\"}]}}]}",
     ], "")
@@ -107,14 +107,18 @@ priv fn checkpoint_row(r: Vec<scan.Cell>) -> delta.CheckpointRow fails { delta.E
     if r.len() != 6 { fail .Corrupt { what: "invalid checkpoint row" } }
     let sidecar: bool = !r[4].is_null()
     let metadata: bool = !r[5].is_null()
-    let dv: bool = !r[2].field(3).is_null() || !r[3].field(1).is_null()
-    if sidecar || metadata {
-        // These markers take precedence within the row even if their payloads cannot be decoded.
-        return delta.CheckpointRow { deletion_vector_present: dv, sidecar_present: sidecar, checkpoint_metadata_present: metadata }
-    }
     let actions: u64 = 0
     for c in r { if !c.is_null() { actions += 1 } }
     if actions > 1 { fail .Corrupt { what: "multiple actions in one checkpoint row" } }
+    if sidecar {
+        let .Some(size) = r[4].field(1).int() else { fail .Corrupt { what: "missing sidecar size" } }
+        let .Some(time) = r[4].field(2).int() else { fail .Corrupt { what: "missing sidecar modificationTime" } }
+        return delta.CheckpointRow { sidecar: .Some(delta.Sidecar { path: checkpoint_text(r[4].field(0), "sidecar.path")?, size: size, modified: time }) }
+    }
+    if metadata {
+        let .Some(v) = r[5].field(0).int() else { fail .Corrupt { what: "missing checkpointMetadata version" } }
+        return delta.CheckpointRow { checkpoint_version: .Some(v) }
+    }
     delta.CheckpointRow {
         vector: if r[2].is_null() { checkpoint_vector(r[3].field(1))? } else { checkpoint_vector(r[2].field(3))? },
         protocol: if r[0].is_null() { .None } else { .Some(checkpoint_protocol(r[0])?) },
@@ -168,15 +172,62 @@ impl scan.Sink<Vec<tabular.Field>> for CheckpointSink {
 }
 
 /// Keep the pinned URL for both reads. No state escapes a failed or incomplete scan.
-priv fn checkpoint_replay(root: str, move segment: delta.Segment, base: delta.LogEntry, found: objstore.Found, pool: objstore.Pool) -> delta.Replay
+priv fn checkpoint_rows(root: str, found: objstore.Found, pool: objstore.Pool) -> u64
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { scan.ScanError } {
-    let fields = checkpoint_fields(root)?
     let url = found.version_url()
     let files: Vec<scan.PlainFile> = [scan.PlainFile { name: "", url: url.clone(), size: found.size, end: [] }]
     let metadata = scan.read_footers(files, pool)?
     if metadata.len() != 1 || metadata[0].num_rows < 0 { fail corrupt(root, "invalid checkpoint row count") }
-    let total = metadata[0].num_rows.to_u64()
-    let sink = scan.stream_rows<CheckpointSink>(url, found.size, fields, pool, checkpoint_sink(base, total))?
+    metadata[0].num_rows.to_u64()
+}
+
+priv fn parquet_state(root: str, base: delta.LogEntry, found: objstore.Found, pool: objstore.Pool,
+    sidecar: bool, total: u64, estimate: u64) -> delta.CheckpointReplay
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { scan.ScanError } {
+    let fields = checkpoint_fields(root)?
+    let sink = scan.stream_rows<CheckpointSink>(found.version_url(), found.size, fields, pool, checkpoint_sink(base, estimate))?
     if sink.unordered || sink.count != total { fail corrupt(root, "incomplete or unordered checkpoint scan") }
-    delta.CheckpointReplay.finish(move sink.state, move segment) catch { e => fail translated(root, e) }
+    if sidecar && sink.state.file_actions() != total { fail corrupt(root, "non-file action in sidecar") }
+    move sink.state
+}
+
+priv fn checkpoint_replay(root: str, move segment: delta.Segment, base: delta.LogEntry, found: objstore.Found, pool: objstore.Pool) -> delta.Replay
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { scan.ScanError } {
+    let state = if found.url.ends_with(".json") {
+        if found.size > MOST_COMMIT_BYTES { fail unsupported(root, "oversized JSON checkpoint") }
+        let docs = if objstore.is_local(root) {
+            pool.read_all([found.url.clone()]) catch { e => fail .Store { error: e.clone() } }
+        } else { read_commits([found.clone()], pool)? }
+        if docs.len() != 1 || docs[0].len() != found.size { fail corrupt(root, "incomplete JSON checkpoint") }
+        delta.json_checkpoint(base, docs[0]) catch { e => fail translated(root, e) }
+    } else {
+        let count = checkpoint_rows(root, found, pool)?
+        parquet_state(root, base, found, pool, false, count, count)?
+    }
+    let refs = state.sidecars() catch { e => fail translated(root, e) }
+    let total = found.size
+    // Pin each sidecar before reading its footer. The first sink becomes the aggregate.
+    let inputs: Vec<(objstore.Found, u64)> = []
+    let estimate: u64 = 0
+    for d in refs {
+        let url = "$root/_delta_log/_sidecars/${d.path}"
+        scan.check_named(scan.source_table(root, [], [], []), url)?
+        if !objstore.is_local(root) && d.size.to_u64() > MOST_CHECKPOINT_BYTES - total { fail unsupported(root, "oversized remote checkpoint") }
+        total += d.size.to_u64()
+        let ends = pool.ends([url.clone()], 1) catch { e => fail .Store { error: e.clone() } }
+        if ends.len() != 1 { fail corrupt(root, "missing sidecar probe") }
+        let end = match ends[0] { .Ok(v) => v.clone(), .Err(e) => fail .Store { error: e.clone() } }
+        if end.size != d.size.to_u64() { fail corrupt(root, "incorrect sidecar size") }
+        if !objstore.is_local(root) && end.tag.len() == 0 { fail unsupported(root, "sidecar without strong ETag") }
+        let file = objstore.Found { url: url.clone(), size: end.size, changed: .None, tag: end.tag.clone() }
+        let count = checkpoint_rows(root, file, pool)?
+        estimate = std.num.min(1_048_576, estimate + count)
+        inputs.push((move file, count))
+    }
+    for i in 0..inputs.len() {
+        let (file, count) = inputs[i]
+        let part = parquet_state(root, base, file, pool, true, count, if i == 0 { estimate } else { count })?
+        state = delta.CheckpointReplay.include(move state, refs[i], move part) catch { e => fail translated(root, e) }
+    }
+    delta.CheckpointReplay.finish(move state, move segment) catch { e => fail translated(root, e) }
 }
