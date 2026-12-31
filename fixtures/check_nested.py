@@ -41,6 +41,15 @@ def check(binary, table):
           [dict(items="[3, NULL]",labels="{x=7, y=NULL}"),dict(items="[]",labels="{}"),dict(items=None,labels=None)])
     write(pa.int32())
     query(binary, f"select info.x from {scan}")
+    # The retired type is unsupported when requested, but must not block version 1.
+    write(pa.int64())
+    first = log / "00000000000000000000.json"
+    protocol, metadata, add = first.read_text().splitlines()
+    old = dict(type="struct", fields=[field("old", dict(type="struct", fields=[field("x","byte")]))])
+    first.write_text(protocol+"\n"+json.dumps(dict(metaData=dict(meta,schemaString=json.dumps(old))))+"\n")
+    (log/"00000000000000000001.json").write_text(metadata+"\n"+add+"\n")
+    query(binary, f"select * from {source(table,0)}")
+    query(binary, f"select id from {source(table,1)} order by id", [dict(id=i) for i in [1,2,3]])
     print("PASS nested")
 
 
