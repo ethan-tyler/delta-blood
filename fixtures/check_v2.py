@@ -55,7 +55,7 @@ def run(binary, parent, suffix):
         write(broken)
         query(binary,sql)
     write(top)
-    mixed = pq.read_table(file).append_column("txn", [{"appId":"test","version":1}])
+    mixed = pq.read_table(file).append_column("txn", pa.array([{"appId":"test","version":1}]))
     pq.write_table(mixed, file)
     write(top[:-1]+[{"sidecar":dict(top[-1]["sidecar"],sizeInBytes=file.stat().st_size)}])
     query(binary,sql,error="non-file action")
