@@ -1,0 +1,62 @@
+/// Preorder schema. A part's size includes itself and all descendants.
+namespace delta
+
+@derive(Copy, Eq, Show)
+pub enum Form {
+    Struct
+    List
+    Map
+    Value
+}
+
+@derive(Eq, Show)
+pub struct Part {
+    pub name: str,
+    pub nullable: bool,
+    pub form: Form,
+    pub typ: FieldType = .Nested,
+    pub size: u64 = 1,
+}
+
+priv fn scalar_type(label: str, name: str) -> FieldType fails { Error } {
+    match label {
+        "long" => .Long, "integer" => .Int, "string" => .Text, "boolean" => .Bool, "date" => .Date,
+        "timestamp" => .Timestamp, "timestamp_ntz" => .TimestampNtz,
+        "binary" => .Binary, "float" => .Float, "double" => .Double,
+        _ => decimal_type(label) ?? fail Error.Unsupported { what: "Delta type $label on $name" },
+    }
+}
+
+priv fn parse_part(mut parts: Vec<Part>, node: std.json.Cursor, name: str, nullable: bool, depth: u64) fails { Error, std.json.Bad } {
+    if depth > 32 || parts.len() >= 65536 { fail Error.Unsupported { what: "oversized nested Delta type" } }
+    let at = parts.len()
+    if node.kind()? == .Str {
+        parts.push(Part { name: name.clone(), nullable: nullable, form: .Value, typ: scalar_type(node.as_str()?, name)? })
+        return
+    }
+    unique_keys(node)?
+    let tag = node.field("type")?.as_str()?
+    let form: Form = match tag {
+        "struct" => .Struct, "array" => .List, "map" => .Map,
+        _ => fail Error.Unsupported { what: "nested Delta type $tag" },
+    }
+    parts.push(Part { name: name.clone(), nullable: nullable, form: form })
+    if form == .Struct {
+        let fields = node.field("fields")?
+        let names: Set<str> = Set.new()
+        while fields.next_elem()? is .Some(f) {
+            unique_keys(f)?
+            let child = f.field("name")?.as_str()?
+            if child.len() == 0 || child.contains(".") || !names.insert(std.text.lower(child)) { fail Error.Unsupported { what: "ambiguous nested Delta column $child" } }
+            if f.get_field("metadata")? is .Some(meta) && meta.get_field("delta.typeChanges")? is .Some(_) { fail Error.Unsupported { what: "nested type widening" } }
+            parse_part(mut parts, f.field("type")?, child, f.field("nullable")?.as_bool()?, depth + 1)?
+        }
+        if names.len() == 0 { fail Error.Unsupported { what: "empty nested Delta struct" } }
+    } else if form == .List {
+        parse_part(mut parts, node.field("elementType")?, "element", node.field("containsNull")?.as_bool()?, depth + 1)?
+    } else {
+        parse_part(mut parts, node.field("keyType")?, "key", false, depth + 1)?
+        parse_part(mut parts, node.field("valueType")?, "value", node.field("valueContainsNull")?.as_bool()?, depth + 1)?
+    }
+    parts[at].size = parts.len() - at
+}

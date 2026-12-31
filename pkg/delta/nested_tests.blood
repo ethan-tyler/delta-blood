@@ -1,0 +1,16 @@
+namespace delta
+
+test "nested array of structs retains nullability and validates duplicate children" {
+    let x = "{\"name\":\"x\",\"type\":\"long\",\"nullable\":true}"
+    let doc = "{\"type\":\"struct\",\"fields\":[{\"name\":\"items\",\"nullable\":false,\"type\":{\"type\":\"array\",\"containsNull\":false,\"elementType\":{\"type\":\"struct\",\"fields\":[$x]}}}]}"
+    let f = schema_fields(doc)?
+    assert f.len() == 1 && f[0].typ == .Nested && f[0].parts.len() == 3
+    assert f[0].parts[0].size == 3 && f[0].parts[1].size == 2
+    assert !f[0].parts[1].nullable && f[0].parts[2].nullable
+    let duplicate: Option<Vec<Field>> = try schema_fields(doc.replace(x, "$x,$x"))
+    let mapped: Option<Vec<Field>> = try schema_fields(doc, true)
+    assert duplicate is .None && mapped is .None
+    let image = seeded()
+    image.meta = .Some(Metadata { id: "test", schema: doc.replace("long", "timestamp_ntz"), by: [] })
+    assert (try check_schema_features(image)) is .Err(.Unsupported { what: "timestamp_ntz without timestampNtz" })
+}

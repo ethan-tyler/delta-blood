@@ -499,7 +499,7 @@ test "Delta physical names and ids have to be there, valid and distinct" {
     }
     for (schema, why) in [
         (struct_of([good.replace("\"metadata\":{", "\"metadata\":{\"delta.typeChanges\":[],")]), "Delta type widening on x"),
-        (struct_of([good.replace("\"long\"", "{\"type\":\"struct\",\"fields\":[]}")]), "nested Delta column x"),
+        (struct_of([good.replace("\"long\"", "{\"type\":\"struct\",\"fields\":[]}")]), "empty nested Delta struct"),
         (struct_of([good.clone(), mapped_field("X", "long", "q", "2")]), "ambiguous Delta column X"),
         (struct_of([mapped_field("a.b", "long", "q", "2")]), "ambiguous Delta column a.b"),
         (struct_of([mapped_field("x", "short", "q", "2")]), "Delta type short on x"),

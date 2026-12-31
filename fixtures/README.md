@@ -116,3 +116,11 @@ python3 fixtures/check_streaming.py /path/to/iceblood --remote
 ```
 
 The test writes 50,000 unrelated tombstones into a copy of the orders checkpoint. It checks the checkpoint version, the JSON tail, and which failure wins when a duplicate path and a second protocol appear in different row groups.
+
+### Spark interoperability
+
+With Spark 4.1.1, Java 17 and Delta Spark 4.2.0, run the following from the repository root. The test creates temporary local tables and checks four versions against Spark, with and without Iceblood count and pruning shortcuts. It verifies that Spark actually wrote deletion vectors and V2 sidecars.
+
+```sh
+spark-submit --packages io.delta:delta-spark_4.1_2.13:4.2.0 fixtures/check_spark.py ../iceblood-scratch/iceblood
+```
