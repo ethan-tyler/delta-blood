@@ -131,3 +131,32 @@ priv fn finish_checkpoint(move image: Image) -> Image fails { Error } {
     note_columns(mut image)?
     move image
 }
+
+/// Incremental projection of one classic checkpoint. Batches must follow physical
+/// row order. A failed batch poisons the builder, even if its caller keeps feeding.
+pub struct CheckpointReplay {
+    priv entry: LogEntry,
+    priv image: Image,
+    priv seen: Set<str>,
+    priv error: Option<Error> = .None,
+}
+
+/// The estimate is only a reservation hint. It never limits the number of rows.
+pub fn begin_checkpoint(entry: LogEntry, estimate: u64) -> CheckpointReplay {
+    let n = checkpoint_capacity(estimate)
+    CheckpointReplay { entry: entry, image: Image { live: Map.with_capacity(n) }, seen: Set.with_capacity(n) }
+}
+
+pub fn CheckpointReplay.feed(mut s: CheckpointReplay, rows: Vec<Result<CheckpointRow, Error>>) {
+    if s.error is .Some(_) { return }
+    if (try append_checkpoint(mut s.image, mut s.seen, rows)) is .Err(e) { s.error = .Some(e.clone()) }
+}
+
+/// Publish a replay only after the selected checkpoint and every action passed.
+pub fn CheckpointReplay.finish(move s: CheckpointReplay, move segment: Segment) -> Replay fails { Error } {
+    if segment.checkpoint != .Some(s.entry) { fail .Corrupt { what: "unexpected Delta checkpoint" } }
+    if s.error is .Some(e) { fail e.clone() }
+    s.seen = Set.new()
+    let image = finish_checkpoint(move s.image)?
+    Replay { segment: move segment, image: move image }
+}

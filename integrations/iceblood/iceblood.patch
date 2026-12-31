@@ -660,3 +660,103 @@ index 2d97679..8027c0e 100644
          "pkg/engine",
          "pkg/exec",
          "pkg/flight",
+diff --git a/pkg/scan/rows.blood b/pkg/scan/rows.blood
+index e5fd2e1..30acfe7 100644
+--- a/pkg/scan/rows.blood
++++ b/pkg/scan/rows.blood
+@@ -34,17 +34,5 @@ pub fn read_rows_with_keys(files: Vec<(str, u64, Vec<u8>)>, fields: Vec<tabular.
+     let out: Vec<Vec<Vec<Cell>>> = [[] for _ in files]
+     if files.len() == 0 { return out }
+-    // Made-up ids, so that none is taken for one of the files' own.
+-    let next: i32 = tabular.PLAIN_ID
+-    let own: Vec<tabular.Field> = fields.clone()
+-    for f in mut own {
+-        f.id = next
+-        next -= 1
+-        for p in mut f.nested { p.id = next; next -= 1 }
+-    }
+-    let tops: Vec<tabular.Field> = [f.clone() for f in own if !f.inside]
+-    for f in tops { if f.typ == .Other && f.nested.len() == 0 { fail .Column { name: f.name.clone(), why: "its type can't be read" } } }
+-    let spec = ScanSpec { columns: [Column { field_id: f.id, name: f.name.clone(), inside: .Some(false), kind: if f.nested.len() > 0 { .Str } else { kind_of(f.typ) }, wide: is_long(f.typ), scale: if f.typ is .Decimal { scale, .. } { scale } else { 0 }, unit: unit_of(f.typ), nested: f.nested.clone(), loose: true } for f in tops], ranges: [], place: .Some(tops.len()) }
+-    spec.columns.push(Column { field_id: -1, name: "", kind: .Int })
+-    let t: tabular.Table = source_table(files[0].0, own, [], [])
++    let (t, tops, spec) = row_projection(files[0].0, fields)?
+     let which: Map<str, Vec<u64>> = Map.new()
+     let entries: Vec<tabular.Entry> = []
+@@ -163,2 +151,40 @@ priv fn count_in(b: [u8], mut at: u64) -> u64 {
+     std.bytes.load_u32_le(b, at - 4).to_u64()
+ }
++
++priv fn row_projection(url: str, fields: Vec<tabular.Field>) -> (tabular.Table, Vec<tabular.Field>, ScanSpec) fails { ScanError } {
++    // Made-up ids, so that none is taken for one of the files' own.
++    let next: i32 = tabular.PLAIN_ID
++    let own: Vec<tabular.Field> = fields.clone()
++    for f in mut own {
++        f.id = next
++        next -= 1
++        for p in mut f.nested { p.id = next; next -= 1 }
++    }
++    let tops: Vec<tabular.Field> = [f.clone() for f in own if !f.inside]
++    for f in tops { if f.typ == .Other && f.nested.len() == 0 { fail .Column { name: f.name.clone(), why: "its type can't be read" } } }
++    let spec = ScanSpec { columns: [Column { field_id: f.id, name: f.name.clone(), inside: .Some(false), kind: if f.nested.len() > 0 { .Str } else { kind_of(f.typ) }, wide: is_long(f.typ), scale: if f.typ is .Decimal { scale, .. } { scale } else { 0 }, unit: unit_of(f.typ), nested: f.nested.clone(), loose: true } for f in tops], ranges: [], place: .Some(tops.len()) }
++    spec.columns.push(Column { field_id: -1, name: "", kind: .Int })
++    let t: tabular.Table = source_table(url, own, [], [])
++    (move t, move tops, move spec)
++}
++
++/// Stream one metadata file to a single sink. Physical row positions follow the projected columns.
++pub fn stream_rows<S: Sink<Vec<tabular.Field>> + std.Portable + std.Shareable>(
++    url: str, size: u64, fields: Vec<tabular.Field>, pool: objstore.Pool, sink: S
++) -> S needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { ScanError } {
++    let (t, tops, spec) = row_projection(url, fields)?
++    spec.emit_ordered = true
++    let file = source_file(url, size, .None, [])
++    let r = run<Vec<tabular.Field>, S>(.Listed { table: t, files: [move file], seen: 1 }, spec, pool,
++        ScanOptions { workers: 1, serial_rows: true }, tops, sink)?
++    move r.sink
++}
++
++/// Decode only this batch. The position column is for ordering, not a projected field.
++pub fn row_cells(fields: Vec<tabular.Field>, b: Batch, names: [parquet.StrTable]) -> Vec<(i64, Vec<Cell>)> {
++    let out: Vec<(i64, Vec<Cell>)> = []
++    for i in live_rows(b) {
++        out.push((b.ints[fields.len()][i], [top_cell(fields[c], b, names, c, i) for c in 0..fields.len()]))
++    }
++    out
++}
+diff --git a/pkg/scan/sched.blood b/pkg/scan/sched.blood
+index 07ed6cf..f997d0d 100644
+--- a/pkg/scan/sched.blood
++++ b/pkg/scan/sched.blood
+@@ -629,5 +629,5 @@ pub fn run_plans_mapped<C: std.Shareable, S: Sink<C> + std.Portable + std.Sharea
+     pool.tend_all()
+     pool.crew.drain()
+-    let nw: u64 = useful_workers(plans, pool)
++    let nw: u64 = if plans.len() == 1 && plans[0].opt.serial_rows { 1 } else { useful_workers(plans, pool) }
+     let held_count: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new<std.sync.Atomic<u64>>(std.sync.Atomic.new(0u64))
+     let scan_metas: std.sync.Shared<std.sync.Mutex<Vec<ScanMeta>>> = new_scan_metas()
+@@ -1118,5 +1118,5 @@ priv fn next_job(mut s: State, plan: Plan, memory: u64, share: bool, bar: Option
+     // Only callers can request. While one decodes, a unit that could be on its way would wait, and nobody else takes it. How much lands
+     // before it is decoded is up to the memory budget.
+-    let ask: bool = !helper && !s.warm && plan.spec.order is .None && start == std.u64.MAX && share && s.memory < memory && s.ready.len() > 0
++    let ask: bool = !plan.opt.serial_rows && !helper && !s.warm && plan.spec.order is .None && start == std.u64.MAX && share && s.memory < memory && s.ready.len() > 0
+     if !ask && plan.spec.emit_ordered { landed_last(mut s, turn) }
+     if !ask { if take_landed(mut s.landed, leave) is .Some(p) {
+@@ -1159,5 +1159,5 @@ priv fn next_job(mut s: State, plan: Plan, memory: u64, share: bool, bar: Option
+     // How finely [[cuts_of_few]] cuts depends on how many row groups the filters leave, so local files are opened until each worker has one.
+     let counting: bool = cuts_local(plan) && s.begun + s.ready.len() + s.ranges.len() < plan.opt.workers && s.next_file < plan.files.len() && plan.src[s.next_file].local
+-    let max_going: u64 = if plan.all_local && plan.spec.order is .Some(_) && bar is .Some(_) { std.u64.MAX } else if wide { std.num.max(most, WIDE_UNITS) } else { most }
++    let max_going: u64 = if plan.opt.serial_rows { 1 } else if plan.all_local && plan.spec.order is .Some(_) && bar is .Some(_) { std.u64.MAX } else if wide { std.num.max(most, WIDE_UNITS) } else { most }
+     if !((sooner || counting) && opens) && share && s.memory < memory && s.ready.len() > 0 && going < max_going {
+         if !slow || wide || s.ready[top].places.0 <= edge {
+diff --git a/pkg/scan/spec.blood b/pkg/scan/spec.blood
+index 2b68f65..496391b 100644
+--- a/pkg/scan/spec.blood
++++ b/pkg/scan/spec.blood
+@@ -842,4 +842,6 @@ priv const TAIL: u64 = 262_144
+ @derive(Copy, Eq)
+ pub struct ScanOptions {
++    /// Single-file metadata replay needs one sink and one unit in flight, even on a shared pool.
++    pub serial_rows: bool = false,
+     pub workers: u64 = 4,
+     /// Bytes of fetched data that may wait in memory.

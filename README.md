@@ -38,6 +38,12 @@ Deletion vectors, `id` mapping, nested schemas, timestamp travel, and V2 or mult
 
 Counts and pruning bounds from the Delta log are off by default. Set `trust_log_stats => true` only when you trust the publisher’s counts and bounds. Inaccurate statistics can change query results.
 
+## Checkpoint replay
+
+The Iceblood adapter reads a classic checkpoint in physical row order through one scan worker, even when the query uses a larger pool. It validates each batch against a single replay state, including tombstones and duplicate file identities. The footer supplies a bounded reservation hint. The adapter checks the delivered row positions and count before applying later JSON commits. A failed scan publishes no snapshot.
+
+Memory still grows with the live files and the distinct checkpoint paths. The adapter releases each projected batch after replay and releases duplicate tracking before building the snapshot. The standalone API also accepts a complete projection through `start_replay`. Incremental callers use `begin_checkpoint`, feed batches in order, and call `CheckpointReplay.finish` with the matching log segment.
+
 ## OneLake (experimental)
 
 Use the canonical OneLake host and a table-scoped [Iceblood Azure secret](https://github.com/nicosuave/iceblood/blob/4b1544880848bb68b7911297c96ac2af1582b87e/docs/storage.md). For example, with a Microsoft Entra token for Azure Storage in `ONELAKE_TOKEN`:

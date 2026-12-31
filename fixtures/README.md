@@ -105,3 +105,14 @@ SELECT sum(amount) FROM delta_scan('orders_checkpoint') WHERE state = 'IN';
 ```json
 {"protocol":{"minReaderVersion":3,"minWriterVersion":7,"readerFeatures":["futureReaderFeature"],"writerFeatures":["futureReaderFeature"]}}
 ```
+
+### Streaming checkpoints
+
+With PyArrow installed, run the additional multi-group regression locally or against the loopback S3 fixture.
+
+```sh
+python3 fixtures/check_streaming.py /path/to/iceblood
+python3 fixtures/check_streaming.py /path/to/iceblood --remote
+```
+
+The test writes 50,000 unrelated tombstones into a copy of the orders checkpoint. It checks the checkpoint version, the JSON tail, and which failure wins when a duplicate path and a second protocol appear in different row groups.

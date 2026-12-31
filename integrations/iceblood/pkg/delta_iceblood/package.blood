@@ -2,6 +2,7 @@
 Package {
     name: "delta_iceblood"
     deps: [
+        Dep { name: "parquet", source: .Path { path: "../parquet" } }
         Dep { name: "delta", source: .Path { path: "../delta" } }
         Dep { name: "tabular", source: .Path { path: "../tabular" } }
         Dep { name: "objstore", source: .Path { path: "../objstore" } }
