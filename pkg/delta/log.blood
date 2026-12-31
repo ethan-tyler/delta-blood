@@ -12,6 +12,7 @@ pub struct LogEntry {
 pub struct Segment {
     priv version: i64,
     priv checkpoint: Option<LogEntry>,
+    priv uuid: bool = false,
     priv commits: Vec<LogEntry>,
 }
 
@@ -19,13 +20,25 @@ pub fn Segment.version(s: Segment) -> i64 { s.version }
 pub fn Segment.checkpoint(s: Segment) -> Option<LogEntry> { s.checkpoint }
 pub fn Segment.commits(s: Segment) -> Vec<LogEntry> { s.commits.clone() }
 
+priv fn uuid_checkpoint(tail: str) -> bool {
+    if !tail.starts_with(".checkpoint.") || !(tail.len() == 53 && tail.ends_with(".json") || tail.len() == 56 && tail.ends_with(".parquet")) { return false }
+    for i in 0..36u64 {
+        let c = tail.byte(12 + i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if c != '-' { return false }
+        } else if hex_digit(c) is .None { return false }
+    }
+    true
+}
+
 pub fn plan_log(names: Vec<str>, requested: Option<i64>) -> Segment fails { Error } {
     if requested is .Some(v) && v < 0 { fail .NoVersion { version: v } }
     let json: Map<i64, u64> = Map.new()
     let latest: i64 = -1
     let at: i64 = -1
     let other: i64 = -1
-    let checkpoints: Set<i64> = Set.new()
+    let checkpoints: Set<str> = Set.new()
+    let uuid: bool = false
     let base: Option<LogEntry> = .None
     for n in 0..names.len() {
         let name: view str = names[n]
@@ -40,9 +53,16 @@ pub fn plan_log(names: Vec<str>, requested: Option<i64>) -> Segment fails { Erro
         if tail == ".json" {
             if json.contains(v) { fail .Corrupt { what: "duplicate Delta commit $v" } }
             json.insert(v, n)
-        } else if tail == ".checkpoint.parquet" {
-            if !checkpoints.insert(v) { fail .Corrupt { what: "duplicate Delta checkpoint $v" } }
-            if v <= (requested ?? std.i64.MAX) && v > at { base = .Some(LogEntry { version: v, index: n }); at = v }
+        } else if tail == ".checkpoint.parquet" || uuid_checkpoint(tail) {
+            if !checkpoints.insert(names[n].clone()) { fail .Corrupt { what: "duplicate Delta checkpoint $v" } }
+            // A version can have several complete checkpoints. Prefer the classic
+            // name, then the lexicographically first UUID, regardless of listing order.
+            let prefer = uuid && (tail == ".checkpoint.parquet" || base is .Some(old) && names[n] < names[old.index])
+            if v <= (requested ?? std.i64.MAX) && (v > at || v == at && prefer) {
+                uuid = tail != ".checkpoint.parquet"
+                base = .Some(LogEntry { version: v, index: n })
+                at = v
+            }
         } else {
             // A later unfamiliar checkpoint must never make us return a stale head.
             if (tail.ends_with(".json") || tail.ends_with(".parquet")) && v <= (requested ?? std.i64.MAX) { other = std.num.max(other, v) }
@@ -50,7 +70,7 @@ pub fn plan_log(names: Vec<str>, requested: Option<i64>) -> Segment fails { Erro
         }
         latest = std.num.max(latest, v)
     }
-    if other > latest { fail .Unsupported { what: "a Delta checkpoint with a UUID or multiple parts" } }
+    if other > latest { fail .Unsupported { what: "an unrecognized or multipart Delta checkpoint" } }
     if latest < 0 { fail .NoTable }
     let target: i64 = requested ?? latest
     if target > latest { fail .NoVersion { version: target } }
@@ -60,9 +80,9 @@ pub fn plan_log(names: Vec<str>, requested: Option<i64>) -> Segment fails { Erro
     while v < target {
         v += 1
         if json.lookup(v) is .Some(n) { commits.push(LogEntry { version: v, index: n }); continue }
-        if other >= v { fail .Unsupported { what: "a Delta checkpoint with a UUID or multiple parts" } }
+        if other >= v { fail .Unsupported { what: "an unrecognized or multipart Delta checkpoint" } }
         if v == 0 && requested is .Some(_) { fail .NoVersion { version: target } }
         fail .Corrupt { what: "Delta history is missing commit $v for version $target" }
     }
-    Segment { version: target, checkpoint: base, commits: move commits }
+    Segment { version: target, checkpoint: base, uuid: uuid, commits: move commits }
 }

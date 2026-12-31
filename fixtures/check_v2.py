@@ -1,0 +1,62 @@
+"""Exercise UUID JSON, UUID Parquet and classic-name V2 checkpoints."""
+import json
+import sys
+from pathlib import Path
+from shutil import copytree
+from tempfile import TemporaryDirectory
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+from check_iceblood import ROOT, query, source
+
+
+def run(binary, parent, suffix):
+    table = copytree(ROOT / "orders_checkpoint", parent / "table")
+    log = table / "_delta_log"
+    original = next(log.glob("*.checkpoint.parquet"))
+    data = pq.read_table(original)
+    rows = data.to_pylist()
+    protocol = dict(minReaderVersion=3, minWriterVersion=7,
+                    readerFeatures=["v2Checkpoint"], writerFeatures=["v2Checkpoint"])
+    meta = next(r["metaData"] for r in rows if r.get("metaData"))
+    meta["configuration"] = dict(meta["configuration"])
+    meta["format"]["options"] = dict(meta["format"]["options"] or [])
+    files = [r for r in rows if r.get("add") or r.get("remove")]
+    original.unlink()
+    target = log / ("00000000000000000001.checkpoint." + suffix)
+    folder = log / "_sidecars"
+    folder.mkdir()
+    top = [{"checkpointMetadata": {"version":1}}, {"protocol":protocol}, {"metaData":meta}]
+    for i, row in enumerate(files):
+        file = folder / f"part-{i}.parquet"
+        pq.write_table(pa.Table.from_pylist([row], schema=data.schema).select(["add","remove"]), file)
+        top.append({"sidecar":dict(path=file.name,sizeInBytes=file.stat().st_size,modificationTime=1)})
+    schema = pa.schema([pa.field("checkpointMetadata",pa.struct([("version",pa.int64())])),
+        pa.field("protocol",pa.struct([("minReaderVersion",pa.int32()),("minWriterVersion",pa.int32()),
+        ("readerFeatures",pa.list_(pa.string())),("writerFeatures",pa.list_(pa.string()))])),
+        data.schema.field("metaData"),pa.field("sidecar",pa.struct([("path",pa.string()),("sizeInBytes",pa.int64()),("modificationTime",pa.int64())]))])
+    def write(actions):
+        if suffix.endswith("json"):
+            target.write_text("".join(json.dumps(r)+"\n" for r in actions))
+        else:
+            pq.write_table(pa.Table.from_pylist(actions,schema=schema),target,row_group_size=2)
+    write(top)
+    sql = f"select sum(amount) as total from {source(table)}"
+    query(binary,sql,[{"total":330}])
+    query(binary,f"select sum(amount) as total from {source(table,1)}",[{"total":350}])
+    for broken in [top[1:],top+[top[-1]],top+[top[0]],[{"checkpointMetadata":{"version":0}}]+top[1:],
+                   top[:-1]+[{"sidecar":dict(top[-1]["sidecar"],path="%2e%2e%2fx.parquet")}],
+                   top[:-1]+[{"sidecar":dict(top[-1]["sidecar"],sizeInBytes=10)}]]:
+        write(broken)
+        query(binary,sql)
+    write(top)
+    file.unlink()
+    query(binary,sql)
+    print("PASS",suffix)
+
+
+if __name__ == "__main__":
+    for suffix in ["parquet"] + ["80a083e8-7026-4e79-81be-64bd76c43a11."+ext for ext in ["json","parquet"]]:
+        with TemporaryDirectory() as temp:
+            run(sys.argv[1],Path(temp),suffix)
