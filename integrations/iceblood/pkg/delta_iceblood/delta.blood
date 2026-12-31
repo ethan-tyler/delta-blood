@@ -57,12 +57,11 @@ pub fn open(move calls: Vec<(scan.SourceCall, Option<scan.OpenTable<Delta>>)>, p
         let names: Vec<str> = [entry_name(f.url) for f in found]
         let segment: delta.Segment = delta.plan_log(names, asked.version) catch { e => fail translated(root, e) }
         if remote { probe_log(mut found, segment, pool)? }
-        let checkpoint: Option<(delta.LogEntry, Vec<Result<delta.CheckpointRow, delta.Error>>)> = match segment.checkpoint() {
-            .Some(base) => .Some((base, read_checkpoint(root, found[base.index], pool)?)),
-            .None => .None,
-        }
         let commits: Vec<delta.LogEntry> = segment.commits()
-        let replay: delta.Replay = delta.start_replay(move segment, checkpoint) catch { e => fail translated(root, e) }
+        let replay: delta.Replay = match segment.checkpoint() {
+            .Some(base) => checkpoint_replay(root, move segment, base, found[base.index], pool)?,
+            .None => delta.start_replay(move segment, .None) catch { e => fail translated(root, e) },
+        }
         if commits.len() > 0 {
             let urls: Vec<str> = [found[entry.index].url.clone() for entry in commits]
             let docs: Vec<Vec<u8>> = if remote { read_commits([found[entry.index].clone() for entry in commits], pool)? } else { pool.read_all(urls) catch { e => fail .Store { error: e.clone() } } }

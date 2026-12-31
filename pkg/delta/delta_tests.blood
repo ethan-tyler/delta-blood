@@ -787,3 +787,41 @@ test "snapshot pairs canonical keys and values after a swap removal and replacem
         else { assert f.path == "p 4" && f.size == 4 && f.partition == [.Int(4)] }
     }
 }
+
+test "streamed checkpoint requires its planned identity, metadata and complete tail" {
+    let names: Vec<str> = ["00000000000000000000.checkpoint.parquet", "00000000000000000001.json"]
+    let plan = plan_log(names, .None)?
+    let .Some(base) = plan.checkpoint() else { assert false; return }
+    let s = begin_checkpoint(base, 0)
+    s.feed([])
+    assert (try CheckpointReplay.finish(move s, plan_log(names, .None)?)) is .Err(.Corrupt { what: "checkpoint lacks protocol or metaData" })
+    let s = begin_checkpoint(base, 0)
+    s.feed(base_rows())
+    assert (try CheckpointReplay.finish(move s, plan_log(["00000000000000000000.json"], .None)?)) is .Err(.Corrupt { what: "unexpected Delta checkpoint" })
+    let s = begin_checkpoint(base, 1)
+    s.feed(base_rows())
+    let replay = CheckpointReplay.finish(move s, plan_log(names, .None)?)?
+    assert (try Replay.finish(move replay)) is .Err(.Corrupt { what: "missing planned Delta commit 1" })
+    let s = begin_checkpoint(base, 0)
+    s.feed(base_rows())
+    let tail = plan.commits()
+    let replay = CheckpointReplay.finish(move s, move plan)?
+    let replay = Replay.apply(move replay, tail[0], contract_add("new"))?
+    assert Replay.finish(move replay)?.files()[0].path == "new"
+}
+
+test "checkpoint batch boundaries preserve first failure and canonical duplicates" {
+    let names: Vec<str> = ["00000000000000000000.checkpoint.parquet"]
+    let plan = plan_log(names, .None)?
+    let .Some(base) = plan.checkpoint() else { assert false; return }
+    let s = begin_checkpoint(base, 1)
+    s.feed(base_rows())
+    s.feed([.Ok(CheckpointRow { remove: .Some("a%20b") })])
+    s.feed([.Ok(CheckpointRow { add: .Some(CheckpointAdd { path: "a b", size: 1, partition_values: [] }) })])
+    s.feed([.Err(.Corrupt { what: "later" })])
+    assert (try CheckpointReplay.finish(move s, plan_log(names, .None)?)) is .Err(.Corrupt { what: "more than one checkpoint action for the file a b" })
+    let s = begin_checkpoint(base, 0)
+    s.feed([.Err(.Corrupt { what: "first" }), .Ok(CheckpointRow { sidecar_present: true })])
+    s.feed(base_rows())
+    assert (try CheckpointReplay.finish(move s, move plan)) is .Err(.Corrupt { what: "first" })
+}

@@ -115,13 +115,53 @@ priv fn checkpoint_row(r: Vec<scan.Cell>) -> delta.CheckpointRow fails { delta.E
     }
 }
 
-priv fn read_checkpoint(root: str, found: objstore.Found, pool: objstore.Pool) -> Vec<Result<delta.CheckpointRow, delta.Error>>
-    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { scan.ScanError } {
-    let fields: Vec<tabular.Field> = checkpoint_fields(root)?
-    let groups: Vec<Vec<Vec<scan.Cell>>> = scan.read_rows([(found.version_url(), found.size)], fields, pool)?
-    let out: Vec<Result<delta.CheckpointRow, delta.Error>> = []
-    for rows in groups {
-        for r in rows { out.push(try checkpoint_row(r)) }
+/// The scan forks empty sinks even with one worker. Reserve only in the sink that receives rows.
+priv struct CheckpointSink {
+    priv base: delta.LogEntry,
+    priv estimate: u64,
+    priv state: delta.CheckpointReplay,
+    priv count: u64 = 0,
+    priv unordered: bool = false,
+}
+
+priv fn checkpoint_sink(base: delta.LogEntry, estimate: u64) -> CheckpointSink {
+    CheckpointSink { base: base, estimate: estimate, state: delta.begin_checkpoint(base, 0) }
+}
+
+impl scan.Sink<Vec<tabular.Field>> for CheckpointSink {
+    fn batch(mut s: Self, fields: Vec<tabular.Field>, b: scan.Batch, names: [parquet.StrTable]) {
+        if s.unordered { return }
+        let rows: Vec<Result<delta.CheckpointRow, delta.Error>> = []
+        for (place, cells) in move scan.row_cells(fields, b, names) {
+            let (file, row) = scan.split_place(place)
+            if file != 0 || row != s.count { s.unordered = true; return }
+            if s.count == 0 { s.state = delta.begin_checkpoint(s.base, s.estimate) }
+            rows.push(try checkpoint_row(cells))
+            s.count += 1
+        }
+        s.state.feed(rows)
     }
-    out
+
+    fn fork(s: Self) -> Self { checkpoint_sink(s.base, s.estimate) }
+
+    fn merge(mut s: Self, move other: Self, mut _names: Vec<parquet.StrTable>, move _theirs: Vec<parquet.StrTable>) {
+        if other.unordered { s.unordered = true }
+        if other.count == 0 || s.unordered { return }
+        if s.count > 0 { s.unordered = true; return }
+        s = move other
+    }
+}
+
+/// Keep the pinned URL for both reads. No state escapes a failed or incomplete scan.
+priv fn checkpoint_replay(root: str, move segment: delta.Segment, base: delta.LogEntry, found: objstore.Found, pool: objstore.Pool) -> delta.Replay
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { scan.ScanError } {
+    let fields = checkpoint_fields(root)?
+    let url = found.version_url()
+    let files: Vec<scan.PlainFile> = [scan.PlainFile { name: "", url: url.clone(), size: found.size, end: [] }]
+    let metadata = scan.read_footers(files, pool)?
+    if metadata.len() != 1 || metadata[0].num_rows < 0 { fail corrupt(root, "invalid checkpoint row count") }
+    let total = metadata[0].num_rows.to_u64()
+    let sink = scan.stream_rows<CheckpointSink>(url, found.size, fields, pool, checkpoint_sink(base, total))?
+    if sink.unordered || sink.count != total { fail corrupt(root, "incomplete or unordered checkpoint scan") }
+    delta.CheckpointReplay.finish(move sink.state, move segment) catch { e => fail translated(root, e) }
 }
