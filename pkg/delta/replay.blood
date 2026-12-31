@@ -17,12 +17,13 @@ priv struct RawFile {
     priv partition: Vec<(str, Option<str>)>,
 }
 
-/// The in-progress projection of log state needed by a read. DVs are refused, so the identity of a data file is that
-/// of a logical file, and `live` has at most one file for each.
+/// One live logical file per physical path. Only vector-bearing files need an extra entry.
 priv struct Image {
     priv protocol: CheckpointProtocol = CheckpointProtocol { reader: 0, writer: 0 },
     priv meta: Option<Metadata> = .None,
     priv live: Map<str, RawFile>,
+    priv checkpoint_vector: bool = false,
+    priv vectors: Map<str, Vector> = Map.new(),
     priv stats_budget: u64 = 1_048_576,
     priv owners: Owners = Owners {},
 }
@@ -35,11 +36,13 @@ priv struct CommitState {
     priv changed: Option<bool> = .None,
     /// The identities of the files that the commit has touched.
     priv paths: Set<str> = Set.new(),
+    priv removed: Map<str, str> = Map.new(),
+    priv replaced: Map<str, str> = Map.new(),
+    priv has_vector: bool = false,
 }
 
 /// The caller publishes the image only on success and discards it on any error.
-/// File actions commute here: a commit that touches one file twice, under whatever spellings, is refused, and so are
-/// deletion vectors. In a later commit an add of an active file replaces it, and a remove of any other file does nothing.
+/// Defer removes so a new vector and the old tombstone commute.
 priv fn replay(mut image: Image, doc: [u8]) fails { Error } {
     if doc.len() == 0 { fail .Corrupt { what: "an empty Delta commit" } }
     let seen = CommitState {}
@@ -59,6 +62,18 @@ priv fn replay(mut image: Image, doc: [u8]) fails { Error } {
         line += 1
     }
     if image.protocol.reader == 0 || image.meta is .None { fail .Corrupt { what: "missing initial Delta protocol or metadata" } }
+    if seen.has_vector && !declared(image.protocol, "deletionVectors") { fail .Corrupt { what: "undeclared deletion vectors" } }
+    for (path, old) in seen.replaced.entries() {
+        if !(seen.removed.lookup(path) is .Some(key) && key == old) { fail .Corrupt { what: "missing remove for replaced vector on $path" } }
+    }
+    for (path, key) in seen.removed.entries() {
+        let active = if image.vectors.get_view(path) is .Some(d) { d.key.clone() } else { "" }
+        if key != active { continue }
+        if seen.paths.contains(path) { fail .Corrupt { what: "more than one action for the file $path" } }
+        let _ = image.live.remove(path)
+        let _ = image.vectors.remove(path)
+    }
+    if image.vectors.len() > 0 && !declared(image.protocol, "deletionVectors") { fail .Corrupt { what: "undeclared deletion vectors" } }
     // The actions of a commit have no order, so only what they say together counts.
     check_mode(image)?
     if mapped && !(image.meta is .Some(m) && m.mode == "name") { fail .Unsupported { what: "a Delta table that no longer maps its columns" } }
@@ -128,7 +143,7 @@ priv fn readable(p: CheckpointProtocol) fails { Error } {
     let readers: Set<str> = Set.new()
     for name in reads {
         if !readers.insert(name.clone()) { fail .Corrupt { what: "repeated reader feature $name" } }
-        if name != "timestampNtz" && name != "columnMapping" { fail .Unsupported { what: "Delta reader feature $name" } }
+        if name != "timestampNtz" && name != "columnMapping" && name != "deletionVectors" { fail .Unsupported { what: "Delta reader feature $name" } }
         if !writes.contains(name) { fail .Corrupt { what: "missing writer feature $name" } }
     }
     let writers: Set<str> = Set.new()
@@ -217,9 +232,16 @@ priv fn read_metadata(v: std.json.Cursor) -> Metadata fails { std.json.Bad, Erro
 
 priv fn apply_file(mut image: Image, mut seen: CommitState, v: std.json.Cursor, add: bool) fails { std.json.Bad, Error } {
     unique_keys(v, add)?
-    if v.opt_field("deletionVector")? is .Some(_) { fail Error.Unsupported { what: "deletion vectors" } }
+    let vector = read_vector(v)?
+    if vector is .Some(_) { seen.has_vector = true }
+    let key = if vector is .Some(d) { d.key.clone() } else { "" }
     let path: str = file_identity(v.field("path")?.as_str()?)?
-    if !seen.paths.insert(path.clone()) { fail Error.Corrupt { what: "more than one action for the file $path" } }
+    if add && seen.removed.lookup(path) is .Some(old) && old == key { fail Error.Corrupt { what: "more than one action for the file $path" } }
+    if !add && seen.paths.contains(path) {
+        let current = if image.vectors.get_view(path) is .Some(d) { d.key.clone() } else { "" }
+        if current == key { fail Error.Corrupt { what: "more than one action for the file $path" } }
+    }
+    if add && !seen.paths.insert(path.clone()) { fail Error.Corrupt { what: "more than one action for the file $path" } }
     // Physical rewrites still change the snapshot when dataChange is false.
     let changed: bool = v.field("dataChange")?.as_bool()?
     if seen.changed is .Some(prev) {
@@ -227,9 +249,16 @@ priv fn apply_file(mut image: Image, mut seen: CommitState, v: std.json.Cursor, 
     }
     seen.changed = .Some(changed)
     if !add {
-        let _ = image.live.remove(path)
+        if seen.removed.contains(path) { fail Error.Corrupt { what: "more than one action for the file $path" } }
+        seen.removed.insert(move path, move key)
         return
     }
+    if image.live.contains(path) {
+        let old = if image.vectors.get_view(path) is .Some(d) { d.key.clone() } else { "" }
+        if old != key { seen.replaced.insert(path.clone(), move old) }
+    }
+    if move vector is .Some(d) { image.vectors.insert(path.clone(), move d) }
+    else { let _ = image.vectors.remove(path) }
     let size: i64 = v.field("size")?.as_i64()?
     if size < 0 { fail Error.Corrupt { what: "negative file size" } }
     let _ = v.field("modificationTime")?.as_i64()?

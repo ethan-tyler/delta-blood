@@ -187,8 +187,8 @@ test "a Delta checkpoint that is broken, incomplete or beyond this reader is ref
             ("$protocol, ${meta.replace("['k'], ['v']", "['delta.columnMapping.mode'], ['name']")}", "unsupported: Delta column mapping"),
             ("$protocol, $meta, case when i = 2 then {'path': 'x.parquet'} end as sidecar", "unsupported: Delta V2 checkpoint"),
             ("$protocol, $meta, case when i = 2 then {'version': 0} end as \"checkpointMetadata\"", "unsupported: Delta V2 checkpoint"),
-            ("$protocol, $meta, case when i = 2 then {'path': 'city=Zürich/a.parquet', 'size': 1, 'partitionValues': map(['city'], ['Zürich']), 'deletionVector': {'storageType': 'u'}} end as add", "unsupported: Delta deletion vectors"),
-            ("$protocol, $meta, case when i = 2 then {'path': 'old.parquet', 'deletionVector': {'storageType': 'u'}} end as remove", "unsupported: Delta deletion vectors"),
+            ("$protocol, $meta, case when i = 2 then {'path': 'city=Zürich/a.parquet', 'size': 1, 'partitionValues': map(['city'], ['Zürich']), 'deletionVector': {'storageType': 'u'}} end as add", "corrupt: missing vector size"),
+            ("$protocol, $meta, case when i = 2 then {'path': 'old.parquet', 'deletionVector': {'storageType': 'u'}} end as remove", "corrupt: missing vector size"),
             ("${protocol.replace("'minReaderVersion': 1", "'minReaderVersion': 3")}, $meta, case when i = 2 then {'path': 'old.parquet', 'deletionVector': {'storageType': 'u'}} end as remove", "unsupported: minReaderVersion 3 with minWriterVersion 2"),
             ("$protocol, ${meta.replace("i = 1", "i = 0")}", "corrupt: multiple actions in one checkpoint row"),
         ] {

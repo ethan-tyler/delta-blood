@@ -70,12 +70,14 @@ pub struct Snapshot {
     /// Indexes into fields, in metadata order.
     priv partition_fields: Vec<u64>,
     priv files: Vec<File>,
+    priv vectors: Map<str, Vector> = Map.new(),
 }
 
 pub fn Snapshot.table_id(s: Snapshot) -> str { s.table_id.clone() }
 pub fn Snapshot.version(s: Snapshot) -> i64 { s.version }
 pub fn Snapshot.fields(s: Snapshot) -> Vec<Field> { s.fields.clone() }
 pub fn Snapshot.partition_fields(s: Snapshot) -> Vec<u64> { s.partition_fields.clone() }
+pub fn Snapshot.vector(s: Snapshot, path: str) -> Option<Vector> { s.vectors.lookup(path) }
 pub fn Snapshot.files(s: Snapshot) -> Vec<File> { s.files.clone() }
 
 /// The fields of `schema`, one element each.
@@ -295,5 +297,5 @@ priv fn snapshot_of(version: i64, image: Image) -> Snapshot fails { Error } {
         let f: view RawFile = values[i]
         files.push(File { path: paths[i].clone(), size: f.size, num_records: f.num_records, pruning_stats: f.pruning_stats.clone(), partition: partition_of(paths[i], f, fields, cols)? })
     }
-    Snapshot { table_id: meta.id.clone(), version: version, fields: move fields, partition_fields: move cols, files: move files }
+    Snapshot { table_id: meta.id.clone(), version: version, fields: move fields, partition_fields: move cols, files: move files, vectors: image.vectors.clone() }
 }

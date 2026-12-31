@@ -825,3 +825,28 @@ test "checkpoint batch boundaries preserve first failure and canonical duplicate
     s.feed(base_rows())
     assert (try CheckpointReplay.finish(move s, move plan)) is .Err(.Corrupt { what: "first" })
 }
+
+test "Delta vector UUID, framing and storage scope" {
+    let d = vector_descriptor("u", "ab^-aqEH.-t@S}K{vb[*k^", .Some(4), 40, 6)?
+    assert d.path == "ab/deletion_vector_d2c639aa-8816-431a-aaf6-d3fe2512ff61.bin"
+    assert d.offset == 4 && d.size == 40 && d.count == 6
+    assert (try vector_descriptor("p", "file:///a", .None, 8, 1)) is .Err(_)
+    assert (try vector_descriptor("u", "../^-aqEH.-t@S}K{vb[*k^", .None, 8, 1)) is .Err(_)
+    assert (try vector_descriptor("i", "#####", .None, 4, 1)) is .Err(_)
+    assert (try vector_descriptor("i", "00000", .Some(0), 4, 1)) is .Err(_)
+}
+
+test "same path vector replacement commutes and old tombstones do not remove new rows" {
+    let protocol = "{\"protocol\":{\"minReaderVersion\":3,\"minWriterVersion\":7,\"readerFeatures\":[\"deletionVectors\"],\"writerFeatures\":[\"deletionVectors\"]}}"
+    let add = "{\"add\":{\"path\":\"a\",\"partitionValues\":{},\"size\":4,\"modificationTime\":1,\"dataChange\":true"
+    let remove = "{\"remove\":{\"path\":\"a\",\"dataChange\":true}}"
+    let dv = ",\"deletionVector\":{\"storageType\":\"u\",\"pathOrInlineDv\":\"ab^-aqEH.-t@S}K{vb[*k^\",\"offset\":4,\"sizeInBytes\":40,\"cardinality\":6}"
+    for lines in ["$add$dv}}\n$remove", "$remove\n$add$dv}}"] {
+        let s = seeded()
+        replay(mut s, "$protocol\n$add}}")?
+        replay(mut s, lines)?
+        replay(mut s, remove)?
+        assert s.live.len() == 1 && s.vectors.len() == 1
+        assert (try replay(mut s, "$add}}")) is .Err(_)
+    }
+}
