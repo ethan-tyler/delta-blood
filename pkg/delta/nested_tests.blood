@@ -14,3 +14,13 @@ test "nested array of structs retains nullability and validates duplicate childr
     image.meta = .Some(Metadata { id: "test", schema: doc.replace("long", "timestamp_ntz"), by: [] })
     assert (try check_schema_features(image)) is .Err(.Unsupported { what: "timestamp_ntz without timestampNtz" })
 }
+
+test "a retired nested type does not constrain a later projection" {
+    let old = struct_of(["{\"name\":\"old\",\"type\":{\"type\":\"struct\",\"fields\":[{\"name\":\"x\",\"type\":\"byte\",\"nullable\":true}]},\"nullable\":true}"])
+    let current = struct_of(["{\"name\":\"id\",\"type\":\"long\",\"nullable\":true}"])
+    let image = seeded()
+    replay(mut image, mode_meta("none", old))?
+    assert (try snapshot_of(0, image)) is .Err(.Unsupported { .. })
+    replay(mut image, mode_meta("none", current))?
+    assert snapshot_of(1, image)?.fields()[0].name == "id"
+}

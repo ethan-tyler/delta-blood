@@ -173,15 +173,26 @@ priv fn check_schema_features(image: Image) fails { Error } {
 
 priv fn check_no_ntz(schema: str) fails { std.json.Bad, Error } {
     let it = fields_in(schema)?
-    while it.next_elem()? is .Some(f) {
-        let kind = f.field("type")?
-        if kind.kind()? != .Str {
-            let parts: Vec<Part> = []
-            parse_part(mut parts, kind, f.field("name")?.as_str()?, true, 0)?
-            if parts.any(|p: Part| -> bool { p.typ == .TimestampNtz }) { fail Error.Unsupported { what: "timestamp_ntz without timestampNtz" } }
-        } else if kind.as_str()? == "timestamp_ntz" {
-            fail Error.Unsupported { what: "timestamp_ntz without timestampNtz" }
-        }
+    while it.next_elem()? is .Some(f) { check_nested_ntz(f.field("type")?, 0)? }
+}
+
+/// Only enforce protocol requirements during replay. A later schema can drop
+/// fields whose storage type the reader cannot project.
+priv fn check_nested_ntz(node: std.json.Cursor, depth: u64) fails { std.json.Bad, Error } {
+    if depth > 32 { fail Error.Unsupported { what: "oversized nested Delta type" } }
+    if node.kind()? == .Str {
+        if node.as_str()? == "timestamp_ntz" { fail Error.Unsupported { what: "timestamp_ntz without timestampNtz" } }
+        return
+    }
+    let tag = node.field("type")?.as_str()?
+    if tag == "struct" {
+        let it = node.field("fields")?
+        while it.next_elem()? is .Some(f) { check_nested_ntz(f.field("type")?, depth + 1)? }
+    } else if tag == "array" {
+        check_nested_ntz(node.field("elementType")?, depth + 1)?
+    } else if tag == "map" {
+        check_nested_ntz(node.field("keyType")?, depth + 1)?
+        check_nested_ntz(node.field("valueType")?, depth + 1)?
     }
 }
 
