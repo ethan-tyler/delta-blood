@@ -47,6 +47,8 @@ Memory still grows with the live files and the distinct checkpoint paths. The ad
 
 V2 accepts UUID JSON and Parquet manifests and classic-name Parquet checkpoints with V2 metadata. JSON manifests are limited to 64 MiB. Supply either inline file actions or references to Parquet files under `_delta_log/_sidecars/` by basename or a URI matching that exact table directory. The adapter checks declared sizes and pins remote sidecars by strong ETag. It scans one sidecar at a time and checks duplicate identities across the entire checkpoint. Remote manifests and sidecars share a 512 MiB limit. Standalone callers can pass the trusted root to `json_checkpoint_at` or `begin_checkpoint_at` for URI references. For basenames use `json_checkpoint` or incremental projection, then supply all declared sidecars in order to `CheckpointReplay.include` before finishing.
 
+A checkpoint that the reader refuses as unsupported is passed over where the log is complete without it: the adapter replays an older checkpoint or the JSON commits instead. Where the commits it covers are gone, the first refusal is the error. A corrupt checkpoint always fails. Standalone callers get the same listing from `pass_over` and plan again.
+
 ## OneLake (experimental)
 
 Use the canonical OneLake host and a table-scoped [Iceblood Azure secret](https://github.com/nicosuave/iceblood/blob/4b1544880848bb68b7911297c96ac2af1582b87e/docs/storage.md). For example, with a Microsoft Entra token for Azure Storage in `ONELAKE_TOKEN`:

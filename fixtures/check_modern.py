@@ -46,6 +46,19 @@ def check(binary, table):
     (folder/"copy.parquet").write_bytes(f.read_bytes())
     write(top+[dict(sidecar=dict(top[-1]["sidecar"],path="copy.parquet"))])
     query(binary,sql,error="more than one checkpoint action")
+    # With the whole history in commits, a checkpoint beyond the reader is passed over. A corrupt one is not.
+    live = dict(add, dataChange=True)
+    commits = [[dict(protocol=protocol),dict(metaData=meta),dict(add=live)],
+               [dict(add=dict(live,deletionVector=vector([0]))),dict(remove=dict(path=data.name,dataChange=True))],
+               [dict(add=dict(live,deletionVector=vector([0,3,8]))),dict(remove=dict(path=data.name,deletionVector=vector([0]),dataChange=True))]]
+    for i, actions in enumerate(commits):
+        (log/f"{i:020}.json").write_text("".join(json.dumps(a)+"\n" for a in actions))
+    query(binary,sql,error="more than one checkpoint action")
+    write(top+file_actions)
+    query(binary,sql,[{"n":7,"s":34}])
+    query(binary,f"select count(*) as n from {source(table,1)}",[{"n":9}])
+    (log/f"{1:020}.json").unlink()
+    query(binary,sql,error="mixed inline")
     print("PASS vector sidecars and inline checkpoint")
 
 

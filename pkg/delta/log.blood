@@ -31,6 +31,17 @@ priv fn uuid_checkpoint(tail: str) -> bool {
     true
 }
 
+/// The listing without the checkpoint `entry`, for a reader that can't use it. Indexes keep their meaning.
+/// [[plan_log]] then selects an older checkpoint or the JSON history, and still refuses a version that is not
+/// complete without the one passed over.
+pub fn pass_over(names: Vec<str>, entry: LogEntry) -> Vec<str> {
+    let out: Vec<str> = names.clone()
+    if entry.index < out.len() && out[entry.index].len() >= 20 {
+        out[entry.index] = "${out[entry.index][0..20]}.checkpoint.passed.parquet"
+    }
+    out
+}
+
 pub fn plan_log(names: Vec<str>, requested: Option<i64>) -> Segment fails { Error } {
     if requested is .Some(v) && v < 0 { fail .NoVersion { version: v } }
     let json: Map<i64, u64> = Map.new()

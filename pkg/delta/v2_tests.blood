@@ -27,5 +27,26 @@ test "sidecar aliases, traversal and mixed file actions are refused" {
     }
     let s = begin_checkpoint(base, 0)
     s.feed([.Ok(CheckpointRow { remove: .Some("x") }), .Ok(CheckpointRow { sidecar: .Some(Sidecar { path: "a.parquet", size: 2, modified: 1 }) })])
-    assert (try s.sidecars()) is .Err(.Corrupt { what: "mixed inline and sidecar actions" })
+    assert (try s.sidecars()) is .Err(.Unsupported { what: "mixed inline and sidecar actions" })
+}
+
+test "a checkpoint that is passed over leaves the version to an older base, or fails where the log needs it" {
+    let uuid = "00000000000000000002.checkpoint.80a083e8-7026-4e79-81be-64bd76c43a11.json"
+    let names: Vec<str> = ["00000000000000000000.json", "00000000000000000001.checkpoint.parquet", "00000000000000000001.json", "00000000000000000002.json", uuid.clone()]
+    let plan = plan_log(names, .None)?
+    let .Some(newest) = plan.checkpoint() else { assert false; return }
+    assert newest.version == 2 && plan.commits().len() == 0
+    let rest = pass_over(names, newest)
+    let plan = plan_log(rest, .None)?
+    let .Some(older) = plan.checkpoint() else { assert false; return }
+    assert older.version == 1 && plan.version() == 2 && plan.commits().len() == 1
+    let plan = plan_log(pass_over(rest, older), .None)?
+    assert plan.checkpoint() is .None && plan.version() == 2 && plan.commits().len() == 3
+    // Without the commits that it covers, the head must not go stale and the history must not have a gap.
+    let alone = plan_log([uuid.clone()], .None)?
+    let .Some(only) = alone.checkpoint() else { assert false; return }
+    assert (try plan_log(pass_over([uuid.clone()], only), .None)) is .Err(.Unsupported { .. })
+    let cleaned: Vec<str> = ["00000000000000000002.json", uuid.clone()]
+    let .Some(base) = plan_log(cleaned, .None)?.checkpoint() else { assert false; return }
+    assert (try plan_log(pass_over(cleaned, base), .None)) is .Err(.Unsupported { .. })
 }
