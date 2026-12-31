@@ -33,7 +33,7 @@ Iceblood also accepts `read_delta` with the same options. Use `delta_scan` for S
 - Nonpartition `timestamp` (UTC instant) and `timestamp_ntz` (wall time) require Parquet INT64 with a logical TIMESTAMP MICROS annotation and the corresponding UTC adjustment flag. Only `timestamp_ntz` requires the `timestampNtz` feature. INT96 and legacy-only annotations are unsupported.
 - Nonpartition `binary`, `float` and `double` require unannotated BYTE_ARRAY, FLOAT and DOUBLE respectively. The reader ignores Delta log bounds for these types and both timestamp types.
 - Experimental S3, R2 and Microsoft Fabric OneLake reads require `immutable => true` and credentials scoped to the table root. Keep referenced objects under immutable keys and use a new root when rebuilding a table. The bundled tests exercise all three on loopback.
-- Experimental portable deletion vectors, inline (`i`) or stored under the table root by UUID (`u`). Absolute paths and legacy bitmap formats are unsupported. The adapter validates vector counts and positions and disables trusted statistics for snapshots with active vectors. Standalone callers must apply `Snapshot.vector(file.path)` to physical rows before filtering or counting.
+- Experimental portable deletion vectors, inline (`i`) or stored under the table root by UUID (`u`). Absolute paths and legacy bitmap formats are unsupported. The adapter validates vector counts and positions and disables trusted statistics for snapshots with active vectors. Standalone callers must apply each `File.vector` to that file's physical rows before filtering or counting.
 
 `id` mapping, nested schemas, timestamp travel, and V2 or multipart checkpoints are outside the supported scope.
 

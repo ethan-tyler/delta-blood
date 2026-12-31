@@ -91,7 +91,7 @@ pub fn Delta.list(d: Delta, t: tabular.Table, want: scan.Demand, _pool: objstore
         e.unwanted = !want.allows(t, e)
         // Spark's empty inline descriptor has an identity but no bitmap to decode.
         // A nonempty payload claiming zero rows still requires validation.
-        if d.snapshot.vector(f.path) is .Some(v) && !(v.path.len() == 0 && v.size == 0 && v.count == 0) {
+        if f.vector is .Some(v) && !(v.path.len() == 0 && v.size == 0 && v.count == 0) {
             let deletion = if v.path.len() == 0 {
                 scan.inline_vector(e, std.enc.base64_str(tabular.framed_vector(v.inline), .Standard), v.count, true)
             } else {
@@ -187,7 +187,7 @@ priv fn scan_snapshot(root: str, move snapshot: delta.Snapshot, trust_requested:
     let urls: Vec<str> = []
     let trust_log_stats = trust_requested
     for f in active {
-        if snapshot.vector(f.path) is .Some(v) {
+        if f.vector is .Some(v) {
             if v.path.len() > 0 && stored.insert(v.path.clone()) { urls.push("${root}/${v.path}") }
             trust_log_stats = false
             bytes += 192 + v.key.len() + v.path.len() + v.inline.len()
