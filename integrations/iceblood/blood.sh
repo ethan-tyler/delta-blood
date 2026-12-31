@@ -1,14 +1,14 @@
 #!/bin/sh
-# Put the official Blood 0.0.19 for this machine into a new directory: blood.sh DIR [ARCHIVE]
-# The digests are those of the immutable release v0.0.19 of anomalyco/blood, made from commit
-# 2d107f137191b2c89b36998034017627a48fbf34. A replaced or damaged archive fails before anything is unpacked.
+# Put the official Blood 0.0.24 for this machine into a new directory: blood.sh DIR [ARCHIVE]
+# The digests are those of the immutable release v0.0.24 of anomalyco/blood, made from commit
+# 41b020de0f8213cccfbd1d538d937ca0eb4b9c1a. A replaced or damaged archive fails before anything is unpacked.
 set -eu
 
-version=0.0.19
+version=0.0.24
 [ $# -ge 1 ] && [ $# -le 2 ] && [ -n "$1" ] || { echo "usage: $0 DIR [ARCHIVE]" >&2; exit 2; }
 case $(uname -sm) in
-    "Darwin arm64") host=macos-arm64 sha256=7cbb55dae59d7224e2d1fb1c6a204a4d360105c258f7a8a0e463637ced922128 ;;
-    "Linux x86_64") host=linux-x86_64 sha256=1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8 ;;
+    "Darwin arm64") host=macos-arm64 sha256=092cfc0b1a1b47b59e237d0ccf419a0c39ccc57e2f88b348fea947490574fac7 ;;
+    "Linux x86_64") host=linux-x86_64 sha256=e17a873659d8efbc8b772a50fdfda5d4caa34918f03d69b7bbc519028aceda94 ;;
     *) echo "no Blood is pinned for $(uname -sm)" >&2; exit 1 ;;
 esac
 dir=$1

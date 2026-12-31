@@ -1,4 +1,4 @@
-/// Forward replay for filesystem-managed Delta tables with Reader Version 1, or 2 with columns mapped by name. It knows no storage, SQL or engine type.
+/// Forward replay for filesystem-managed Delta tables. It knows no storage, SQL or engine type.
 namespace delta
 
 priv struct Metadata {
@@ -21,10 +21,7 @@ priv struct RawFile {
 /// The in-progress projection of log state needed by a read. DVs are refused, so the identity of a data file is that
 /// of a logical file, and `live` has at most one file for each.
 priv struct Image {
-    priv reader: i64 = 0,
-    priv writer: i64 = 0,
-    /// None if the protocol has no such list, which isn't the same as an empty one.
-    priv writer_features: Option<Vec<str>> = .None,
+    priv protocol: CheckpointProtocol = CheckpointProtocol { reader: 0, writer: 0 },
     priv meta: Option<Metadata> = .None,
     priv live: Map<str, RawFile>,
     priv stats_budget: u64 = 1_048_576,
@@ -62,29 +59,36 @@ priv fn replay(mut image: Image, doc: [u8]) fails { Error } {
         start = end + 1
         line += 1
     }
-    if image.reader == 0 || image.meta is .None { fail .Corrupt { what: "missing initial Delta protocol or metadata" } }
+    if image.protocol.reader == 0 || image.meta is .None { fail .Corrupt { what: "missing initial Delta protocol or metadata" } }
     // The actions of a commit have no order, so only what they say together counts.
     check_mode(image)?
     if mapped && !(image.meta is .Some(m) && m.mode == "name") { fail .Unsupported { what: "a Delta table that no longer maps its columns" } }
+    if seen.protocol || seen.metadata { check_schema_features(image)? }
     if seen.metadata { note_columns(mut image)? }
 }
 
 /// Whether this reader can read a table with the protocol and the column mapping mode of `image`, which are of one version.
 priv fn check_mode(image: Image) fails { Error } {
     let .Some(meta) = image.meta else { fail .Corrupt { what: "missing Delta metadata" } }
-    if image.reader == 1 {
+    if image.protocol.reader == 3 {
+        if meta.mode == "none" { return }
+        if meta.mode != "name" { fail .Unsupported { what: "Delta column mapping mode ${meta.mode}" } }
+        if !declared(image.protocol, "columnMapping") { fail .Unsupported { what: "Delta column mapping without columnMapping" } }
+        return
+    }
+    if image.protocol.reader == 1 {
         if meta.mode != "none" { fail .Unsupported { what: "Delta column mapping" } }
         return
     }
     // Reader version 2 is for column mapping alone. Without it, the version says that more is to come or that something is wrong.
-    if image.reader != 2 || meta.mode == "none" { fail .Unsupported { what: "minReaderVersion ${image.reader}" } }
+    if image.protocol.reader != 2 || meta.mode == "none" { fail .Unsupported { what: "minReaderVersion ${image.protocol.reader}" } }
     if meta.mode != "name" { fail .Unsupported { what: "Delta column mapping mode ${meta.mode}" } }
-    if image.writer == 5 || image.writer == 6 {
-        if image.writer_features is .Some(_) { fail .Corrupt { what: "writerFeatures with minWriterVersion ${image.writer}" } }
+    if image.protocol.writer == 5 || image.protocol.writer == 6 {
+        if image.protocol.writer_features is .Some(_) { fail .Corrupt { what: "writerFeatures with minWriterVersion ${image.protocol.writer}" } }
         return
     }
-    if image.writer != 7 { fail .Unsupported { what: "Delta column mapping with minWriterVersion ${image.writer}" } }
-    let .Some(names) = image.writer_features else { fail .Corrupt { what: "no writerFeatures with minWriterVersion 7" } }
+    if image.protocol.writer != 7 { fail .Unsupported { what: "Delta column mapping with minWriterVersion ${image.protocol.writer}" } }
+    let .Some(names) = image.protocol.writer_features else { fail .Corrupt { what: "no writerFeatures with minWriterVersion 7" } }
     let seen: Set<str> = Set.new()
     for name in names {
         if !seen.insert(name.clone()) { fail .Corrupt { what: "repeated writer feature $name" } }
@@ -102,18 +106,47 @@ priv fn is_for_readers(feature: str) -> bool {
     }
 }
 
-/// The reader version of a protocol that this reader may support, whether a commit or a checkpoint has it. Whether it does also
-/// depends on the metadata: see [[check_mode]].
-priv fn readable(reader: i64, writer: i64, reader_features: bool, writer_features: Vec<str>) -> i64 fails { Error } {
-    if reader < 1 || writer < 1 { fail .Corrupt { what: "invalid protocol version" } }
-    // Only its catalog knows the commits of such a table, so a listing of the log may lack some. The feature needs reader
-    // version 3, but a table that has it with another one is no safer to read. The second name is that of the preview.
-    for name in writer_features {
-        if name == "catalogManaged" || name == "catalogOwned-preview" { fail .Unsupported { what: "a catalog-managed Delta table" } }
+priv fn declared(p: CheckpointProtocol, name: str) -> bool {
+    p.reader_features is .Some(names) && names.contains(name)
+}
+
+/// Validate a protocol before installing it. Metadata may arrive later in the same commit.
+priv fn readable(p: CheckpointProtocol) fails { Error } {
+    if p.reader < 1 || p.writer < 1 { fail .Corrupt { what: "invalid protocol version" } }
+    // Only the catalog knows which commits have been published.
+    if p.writer_features is .Some(names) {
+        for name in names {
+            if name == "catalogManaged" || name == "catalogOwned-preview" { fail .Unsupported { what: "a catalog-managed Delta table" } }
+        }
     }
-    if reader > 2 { fail .Unsupported { what: "minReaderVersion $reader" } }
-    if reader_features { fail .Unsupported { what: "readerFeatures" } }
-    reader
+    if p.reader < 3 {
+        if p.reader_features is .Some(_) { fail .Unsupported { what: "readerFeatures" } }
+        return
+    }
+    if p.reader != 3 || p.writer != 7 { fail .Unsupported { what: "minReaderVersion ${p.reader} with minWriterVersion ${p.writer}" } }
+    let .Some(reads) = p.reader_features else { fail .Corrupt { what: "missing readerFeatures" } }
+    let .Some(writes) = p.writer_features else { fail .Corrupt { what: "missing writerFeatures" } }
+    let readers: Set<str> = Set.new()
+    for name in reads {
+        if !readers.insert(name.clone()) { fail .Corrupt { what: "repeated reader feature $name" } }
+        if name != "timestampNtz" && name != "columnMapping" { fail .Unsupported { what: "Delta reader feature $name" } }
+        if !writes.contains(name) { fail .Corrupt { what: "missing writer feature $name" } }
+    }
+    let writers: Set<str> = Set.new()
+    for name in writes {
+        if !writers.insert(name.clone()) { fail .Corrupt { what: "repeated writer feature $name" } }
+        if (is_for_readers(name) || name == "columnMapping") && !readers.contains(name) {
+            fail .Unsupported { what: "missing reader feature $name" }
+        }
+    }
+}
+
+priv fn feature_list(v: std.json.Cursor, key: str) -> Option<Vec<str>> fails { std.json.Bad } {
+    let .Some(names) = v.get_field(key)? else { return .None }
+    if key == "writerFeatures" && names.kind()? == .Null { return .None }
+    let out: Vec<str> = []
+    while names.next_elem()? is .Some(name) { out.push(name.as_str()?) }
+    .Some(move out)
 }
 
 /// Cursor.field chooses the first occurrence. Reject ambiguous action payloads.
@@ -135,15 +168,12 @@ priv fn apply_action(mut image: Image, mut seen: CommitState, line: [u8]) fails 
         if seen.protocol { fail Error.Corrupt { what: "repeated protocol" } }
         seen.protocol = true
         unique_keys(v)?
-        let writes: Vec<str> = []
-        let listed: bool = false
-        if v.opt_field("writerFeatures")? is .Some(names) {
-            listed = true
-            while names.next_elem()? is .Some(name) { writes.push(name.as_str()?) }
+        let p = CheckpointProtocol {
+            reader: v.field("minReaderVersion")?.as_i64()?, writer: v.field("minWriterVersion")?.as_i64()?,
+            reader_features: feature_list(v, "readerFeatures")?, writer_features: feature_list(v, "writerFeatures")?,
         }
-        image.writer = v.field("minWriterVersion")?.as_i64()?
-        image.reader = readable(v.field("minReaderVersion")?.as_i64()?, image.writer, v.get_field("readerFeatures")? is .Some(_), writes)?
-        image.writer_features = if listed { .Some(move writes) } else { .None }
+        readable(p)?
+        image.protocol = move p
     } else if action.key_eq("metaData") {
         if seen.metadata { fail Error.Corrupt { what: "repeated metaData" } }
         seen.metadata = true
@@ -162,8 +192,9 @@ priv fn read_metadata(v: std.json.Cursor) -> Metadata fails { std.json.Bad, Erro
     let format: std.json.Cursor = v.field("format")?
     unique_keys(format)?
     if !std.text.eq_ignore_ascii_case(format.field("provider")?.as_str()?, "parquet") { fail Error.Unsupported { what: "non-Parquet data" } }
-    if format.get_field("options")? is .Some(opts) && opts.next_field()? is .Some(_) {
-        fail Error.Unsupported { what: "nonempty format options" }
+    if format.get_field("options")? is .Some(options) {
+        let opts: std.json.Cursor = options
+        if opts.next_field()? is .Some(_) { fail Error.Unsupported { what: "nonempty format options" } }
     }
     let config: std.json.Cursor = v.field("configuration")?
     unique_keys(config)?

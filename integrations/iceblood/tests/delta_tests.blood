@@ -178,6 +178,8 @@ test "a Delta checkpoint that is broken, incomplete or beyond this reader is ref
         let meta: str = "case when i = 1 then {'id': 't', 'schemaString': '$DELTA_SCHEMA', 'partitionColumns': ['city'], 'configuration': map(['k'], ['v']), 'format': {'provider': 'parquet'}} end as \"metaData\""
         for (columns, why) in [
             ("$protocol, $meta", "nothing: 0"),
+            ("case when i = 2 then {'minReaderVersion': 3, 'minWriterVersion': 7, 'readerFeatures': []::varchar[], 'writerFeatures': ['appendOnly']} end as protocol, $meta", "nothing: 0"),
+            ("case when i = 2 then {'minReaderVersion': 3, 'minWriterVersion': 7, 'readerFeatures': ['timestampNtz','future'], 'writerFeatures': ['timestampNtz','future']} end as protocol, $meta", "unsupported: Delta reader feature future"),
             (protocol.clone(), "corrupt: checkpoint lacks protocol or metaData"),
             (meta.clone(), "corrupt: checkpoint lacks protocol or metaData"),
             ("${protocol.replace("i = 0", "i < 2")}, ${meta.replace("i = 1", "i = 2")}", "corrupt: duplicate checkpoint protocol"),
@@ -187,7 +189,7 @@ test "a Delta checkpoint that is broken, incomplete or beyond this reader is ref
             ("$protocol, $meta, case when i = 2 then {'version': 0} end as \"checkpointMetadata\"", "unsupported: Delta V2 checkpoint"),
             ("$protocol, $meta, case when i = 2 then {'path': 'city=Zürich/a.parquet', 'size': 1, 'partitionValues': map(['city'], ['Zürich']), 'deletionVector': {'storageType': 'u'}} end as add", "unsupported: Delta deletion vectors"),
             ("$protocol, $meta, case when i = 2 then {'path': 'old.parquet', 'deletionVector': {'storageType': 'u'}} end as remove", "unsupported: Delta deletion vectors"),
-            ("${protocol.replace("'minReaderVersion': 1", "'minReaderVersion': 3")}, $meta, case when i = 2 then {'path': 'old.parquet', 'deletionVector': {'storageType': 'u'}} end as remove", "unsupported: minReaderVersion 3"),
+            ("${protocol.replace("'minReaderVersion': 1", "'minReaderVersion': 3")}, $meta, case when i = 2 then {'path': 'old.parquet', 'deletionVector': {'storageType': 'u'}} end as remove", "unsupported: minReaderVersion 3 with minWriterVersion 2"),
             ("$protocol, ${meta.replace("i = 1", "i = 0")}", "corrupt: multiple actions in one checkpoint row"),
         ] {
             let _ = told_in(d, "copy (select $columns from range(3) t(i)) to '$at'")?
@@ -284,7 +286,7 @@ priv fn writer_snapshot_state(d: str, version: u64) -> str
                 .Null => "null",
                 .Int(n) => "i:$n",
                 .Text(b) => "s:${std.bytes.to_str(b) catch { _ => fail said("the partition value is not UTF-8") }}",
-                .Raw(_) => "unexpected",
+                .Raw(_) | .Unsaid => "unexpected",
             })
         }
         let path: view str = e.url[d.len() + 1..e.url.len()]

@@ -1,0 +1,34 @@
+/// Exercise the physical Parquet types, the feature gate and the SQL values together.
+namespace engine
+
+test "Delta reader 3 preserves mapped instants, wall times, bytes and real numbers" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d = files_dir()
+        let fields: Vec<str> = [map_field("instant", "timestamp", "a", 1), map_field("wall", "timestamp_ntz", "b", 2),
+            map_field("payload", "binary", "c", 3), map_field("f", "float", "x", 4), map_field("g", "double", "y", 5)]
+        let instant: str = "timestamptz '1969-12-31 23:59:59.999999+00'"
+        let wall: str = "timestamp '2021-11-07 01:30:00.123456'"
+        let blob: str = "uuid '00ff2233-4455-6677-8899-aabbccddeeff'::blob"
+        mapped_file(d, "data", "select case when i=0 then $instant end as a, case when i=0 then $wall end as b, case i when 0 then $blob when 1 then ''::blob end as c, case when i=0 then 1.25::float end as x, case when i=0 then -2.5::double end as y from range(3) t(i)")?
+        let protocol: str = "{'protocol':{'minReaderVersion':3,'minWriterVersion':7,'readerFeatures':['columnMapping','timestampNtz'],'writerFeatures':['timestampNtz','columnMapping']}}"
+        commit_in(d, 0, [mapped_meta(fields), protocol.clone(), mapped_add(d, "data")?])?
+        for off in [0u64, std.u64.MAX] {
+            let t: str = "read_delta('$d')"
+            assert told_in(d, "select count(*) from $t where instant = $instant and wall = $wall and payload = $blob and f = 1.25 and g = -2.5", off)? == ["1"]
+            assert told_in(d, "select count(*) from $t where payload = ''::blob and wall is null", off)? == ["1"]
+            assert told_in(d, "select count(*) from $t where payload is null and instant is null and f is null and g is null", off)? == ["1"]
+        }
+        for (typ, physical) in [("timestamp", "b"), ("timestamp_ntz", "a"), ("float", "y"), ("double", "x"), ("binary", "x")] {
+            commit_in(d, 0, [protocol.clone(), mapped_meta([map_field("v", typ, physical, 1)]), mapped_add(d, "data")?])?
+            assert column_refusal(d, "select v from read_delta('$d')", 0)?.starts_with("v is of another type")
+            let field = map_field(physical, typ, physical, 1)
+            commit_in(d, 0, [protocol.clone(), mapped_meta([field], "", "none"), mapped_add(d, "data")?])?
+            for off in [0u64, std.u64.MAX] {
+                for sql in ["select $physical from read_delta('$d')", "select count($physical) from read_delta('$d')"] {
+                    assert column_refusal(d, sql, off)?.starts_with("$physical is of another type")
+                }
+            }
+        }
+        std.sys.Fs.remove_tree(d)?
+    }
+}

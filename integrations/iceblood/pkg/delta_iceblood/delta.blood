@@ -72,7 +72,7 @@ pub fn open(move calls: Vec<(scan.SourceCall, Option<scan.OpenTable<Delta>>)>, p
             }
         }
         let snapshot: delta.Snapshot = delta.Replay.finish(move replay) catch { e => fail translated(root, e) }
-        out.push(scan_snapshot(root, move snapshot, asked.trust_log_stats))
+        out.push(scan_snapshot(root, move snapshot, asked.trust_log_stats)?)
     }
     out
 }
@@ -99,6 +99,8 @@ pub fn Delta.list(d: Delta, t: tabular.Table, want: scan.Demand, _pool: objstore
 priv fn scan_type(typ: delta.FieldType) -> tabular.Type {
     match typ {
         .Int => .Int, .Long => .Long, .Text => .Text, .Bool => .Bool, .Date => .Date,
+        .Timestamp => .TimestampTz, .TimestampNtz => .Timestamp,
+        .Binary => .Binary, .Float => .Float, .Double => .Double,
         .Decimal { precision, scale } => .Decimal { precision: precision, scale: scale },
     }
 }
@@ -113,7 +115,35 @@ priv fn scan_value(v: delta.PartitionValue) -> tabular.Datum {
     }
 }
 
-priv fn scan_snapshot(root: str, move snapshot: delta.Snapshot, trust_log_stats: bool) -> scan.OpenTable<Delta> {
+/// Without type widening, a file must store the declared logical type.
+priv fn representations(typ: tabular.Type) -> Vec<tabular.ParquetType> {
+    match typ {
+        .Long => [tabular.ParquetType { physical: .Int64 }, tabular.ParquetType { physical: .Int64, logical: .Integer { bits: 64 } }],
+        .Int => [tabular.ParquetType { physical: .Int32 }, tabular.ParquetType { physical: .Int32, logical: .Integer { bits: 32 } }],
+        .Bool => [tabular.ParquetType { physical: .Boolean }],
+        .Date => [tabular.ParquetType { physical: .Int32, logical: .Date }],
+        .Text => [tabular.ParquetType { physical: .ByteArray, logical: .Text }],
+        .Timestamp | .TimestampTz => [tabular.ParquetType { physical: .Int64, logical: .Timestamp { utc: typ is .TimestampTz }, unit: .Micros }],
+        .Binary => [tabular.ParquetType { physical: .ByteArray }],
+        .Float => [tabular.ParquetType { physical: .Float }],
+        .Double => [tabular.ParquetType { physical: .Double }],
+        .Decimal { precision, scale } => {
+            let most: [u32; 16] = [2, 4, 6, 9, 11, 14, 16, 18, 21, 23, 26, 28, 31, 33, 35, 38]
+            let out: Vec<tabular.ParquetType> = []
+            for i in 0..16 {
+                if precision <= most[i] {
+                    out.push(tabular.ParquetType { physical: .FixedLenByteArray, logical: .Decimal, precision: precision.to_i32(), scale: scale.to_i32(), length: .Some(i.to_i32() + 1) })
+                }
+            }
+            if precision <= 9 { out.push(tabular.ParquetType { physical: .Int32, logical: .Decimal, precision: precision.to_i32(), scale: scale.to_i32() }) }
+            if precision <= 18 { out.push(tabular.ParquetType { physical: .Int64, logical: .Decimal, precision: precision.to_i32(), scale: scale.to_i32() }) }
+            move out
+        },
+        _ => [],
+    }
+}
+
+priv fn scan_snapshot(root: str, move snapshot: delta.Snapshot, trust_log_stats: bool) -> scan.OpenTable<Delta> fails { scan.ScanError } {
     let logical: Vec<delta.Field> = snapshot.fields()
     let fields: Vec<tabular.Field> = []
     for i in 0..logical.len() {
@@ -124,16 +154,23 @@ priv fn scan_snapshot(root: str, move snapshot: delta.Snapshot, trust_log_stats:
         })
     }
     let ids: Vec<i32> = [fields[i].id for i in snapshot.partition_fields()]
-    let t: tabular.Table = scan.source_table(root, fields, [], ids)
-    // A Delta table without type widening has one type for a column in all of its files.
-    t.strict_decimals = true
+    let names: Vec<(i32, str)> = []
     let bytes: u64 = 0
-    // Mapped columns are found by their physical names alone, never by those that SQL has for them.
     for i in 0..logical.len() {
         if logical[i].mapping is .Some(m) {
-            t.exact.push((fields[i].id, m.physical_name.clone()))
+            names.push((fields[i].id, m.physical_name.clone()))
             bytes += 32 + m.physical_name.len()
         }
+    }
+    let mapped: bool = names.len() > 0
+    if mapped { fields = scan.exact_names(move fields, names)? }
+    let t: tabular.Table = scan.source_table(root, fields, [], ids)
+    t.strict_roots = !mapped
+    for f in fields {
+        if !mapped && !(f.typ is .Decimal { .. } | .Timestamp | .TimestampTz | .Binary | .Float | .Double) { continue }
+        let allowed = representations(f.typ)
+        bytes += 32 + 64 * allowed.len()
+        t.parquet_types.push((f.id, move allowed))
     }
     let active: Vec<delta.File> = snapshot.files()
     let remaining: u64 = std.i64.MAX.to_u64()

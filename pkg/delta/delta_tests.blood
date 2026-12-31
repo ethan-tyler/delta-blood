@@ -47,7 +47,7 @@ test "a gap after a Delta checkpoint fails, and one before it doesn't matter" {
 }
 
 priv fn seeded() -> Image {
-    Image { reader: 1, meta: .Some(Metadata { id: "id", schema: "{}", by: [] }), live: Map.new() }
+    Image { protocol: CheckpointProtocol { reader: 1, writer: 2 }, meta: .Some(Metadata { id: "id", schema: CONTRACT_SCHEMA.clone(), by: [] }), live: Map.new() }
 }
 
 test "dataChange false replaces files regardless of action order" {
@@ -78,7 +78,7 @@ test "unsupported readers and ambiguous actions cannot produce a Delta snapshot"
 
 test "a malformed or incomplete Delta commit is refused as a whole" {
     let start: str = "{\"protocol\":{\"minReaderVersion\":1,\"minWriterVersion\":2}}"
-    let meta: str = "{\"metaData\":{\"id\":\"t\",\"format\":{\"provider\":\"parquet\"},\"schemaString\":\"{}\",\"partitionColumns\":[],\"configuration\":{}}}"
+    let meta: str = contract_meta()
     let whole = empty_image()
     replay(mut whole, "$start\n$meta")?
     for bad in [
@@ -433,7 +433,7 @@ test "a commit's protocol and mapping mode count together, in either order" {
     // What no metadata could make readable is refused where it stands.
     assert first_refusal("${protocol_line(TWO_FIVE, ",\"readerFeatures\":[]")}\n$meta") == "unsupported: Delta line 1: readerFeatures"
     assert first_refusal("${protocol_line(TWO_SEVEN, ",\"writerFeatures\":[\"columnMapping\",\"catalogManaged\"]")}\n$meta") == "unsupported: Delta line 1: a catalog-managed Delta table"
-    assert first_refusal("$meta\n{\"protocol\":{\"minReaderVersion\":3,\"minWriterVersion\":7,\"readerFeatures\":[\"columnMapping\"],\"writerFeatures\":[\"columnMapping\"]}}") == "unsupported: Delta line 2: minReaderVersion 3"
+    assert first_refusal("$meta\n{\"protocol\":{\"minReaderVersion\":3,\"minWriterVersion\":7,\"readerFeatures\":[\"columnMapping\"],\"writerFeatures\":[\"columnMapping\"]}}") == "nothing"
 }
 
 test "Delta mapping by id is refused with and without ids, and so are reader version 2 without a mapping and unknown modes" {
@@ -502,7 +502,7 @@ test "Delta physical names and ids have to be there, valid and distinct" {
         (struct_of([good.replace("\"long\"", "{\"type\":\"struct\",\"fields\":[]}")]), "nested Delta column x"),
         (struct_of([good.clone(), mapped_field("X", "long", "q", "2")]), "ambiguous Delta column X"),
         (struct_of([mapped_field("a.b", "long", "q", "2")]), "ambiguous Delta column a.b"),
-        (struct_of([mapped_field("x", "double", "q", "2")]), "Delta type double on x"),
+        (struct_of([mapped_field("x", "short", "q", "2")]), "Delta type short on x"),
     ] {
         assert publish_refusal(named(schema)) == "unsupported: $why"
     }
@@ -550,15 +550,15 @@ test "a checkpoint of a mapped Delta table gives the snapshot of its commits, an
     let json = published("${named(schema, "[\"part\"]")}\n$add")?
     for p in [
         CheckpointProtocol { reader: 2, writer: 5 }, CheckpointProtocol { reader: 2, writer: 6 },
-        CheckpointProtocol { reader: 2, writer: 7, writer_features: ["columnMapping", "appendOnly"], writer_features_present: true },
+        CheckpointProtocol { reader: 2, writer: 7, writer_features: .Some(["columnMapping", "appendOnly"]) },
     ] {
         let s = seeded_from(schema, p, .Some("name"))?
         assert s.fields() == json.fields() && s.files() == json.files() && s.partition_fields() == json.partition_fields()
     }
-    assert seed_refusal(schema, CheckpointProtocol { reader: 2, writer: 5, writer_features_present: true }, .Some("name")) == "corrupt: writerFeatures with minWriterVersion 5"
+    assert seed_refusal(schema, CheckpointProtocol { reader: 2, writer: 5, writer_features: .Some([]) }, .Some("name")) == "corrupt: writerFeatures with minWriterVersion 5"
     assert seed_refusal(schema, CheckpointProtocol { reader: 2, writer: 7 }, .Some("name")) == "corrupt: no writerFeatures with minWriterVersion 7"
-    assert seed_refusal(schema, CheckpointProtocol { reader: 2, writer: 7, writer_features_present: true }, .Some("name")) == "unsupported: Delta column mapping without its writer feature"
-    assert seed_refusal(schema, CheckpointProtocol { reader: 2, writer: 5, reader_features_present: true }, .Some("name")) == "unsupported: readerFeatures"
+    assert seed_refusal(schema, CheckpointProtocol { reader: 2, writer: 7, writer_features: .Some([]) }, .Some("name")) == "unsupported: Delta column mapping without its writer feature"
+    assert seed_refusal(schema, CheckpointProtocol { reader: 2, writer: 5, reader_features: .Some([]) }, .Some("name")) == "unsupported: readerFeatures"
     assert seed_refusal(schema, CheckpointProtocol { reader: 2, writer: 5 }, .Some("id")) == "unsupported: Delta column mapping mode id"
     assert seed_refusal(schema, CheckpointProtocol { reader: 2, writer: 5 }, .Some("none")) == "unsupported: minReaderVersion 2"
     assert seed_refusal(schema, CheckpointProtocol { reader: 1, writer: 2 }, .Some("name")) == "unsupported: Delta column mapping"
@@ -711,4 +711,45 @@ test "a Delta decimal gets no bounds from the log, and other columns keep theirs
     let add: str = "{\"add\":{\"path\":\"a\",\"partitionValues\":{},\"size\":4,\"modificationTime\":1,\"dataChange\":true,\"stats\":\"{\\\"numRecords\\\":2,\\\"minValues\\\":{\\\"id\\\":1,\\\"x\\\":-1.50},\\\"maxValues\\\":{\\\"id\\\":2,\\\"x\\\":3}}\"}}"
     let table = published("${unmapped(schema)}\n$add")?
     assert table.pruning_bounds(table.files()[0], [0, 1]) == [(0, 1, 2)]
+}
+
+priv fn three(reads: str, writes: str) -> str {
+    protocol_line(TWO_SEVEN.replace(":2", ":3"), ",\"readerFeatures\":[$reads],\"writerFeatures\":[$writes]")
+}
+
+test "Delta reader 3 requires both lists and matching reader capabilities" {
+    let meta = mode_meta("none", CONTRACT_SCHEMA)
+    assert first_refusal("${three("", "")}\n$meta") == "nothing"
+    assert first_refusal("$meta\n${three("", "\"appendOnly\"")}") == "nothing"
+    for (reads, writes, why) in [
+        ("\"timestampNtz\"", "", "corrupt: Delta line 1: missing writer feature timestampNtz"),
+        ("\"timestampNtz\",\"timestampNtz\"", "\"timestampNtz\"", "corrupt: Delta line 1: repeated reader feature timestampNtz"),
+        ("", "\"x\",\"x\"", "corrupt: Delta line 1: repeated writer feature x"),
+        ("", "\"columnMapping\"", "unsupported: Delta line 1: missing reader feature columnMapping"),
+        ("", "\"deletionVectors\"", "unsupported: Delta line 1: missing reader feature deletionVectors"),
+        ("\"timestampNtz\",\"future\"", "\"timestampNtz\",\"future\"", "unsupported: Delta line 1: Delta reader feature future"),
+    ] { assert first_refusal("${three(reads, writes)}\n$meta") == why }
+    for bad in ["\"readerFeatures\":[]", "\"writerFeatures\":[]", "\"readerFeatures\":null,\"writerFeatures\":[]"] {
+        assert first_refusal("{\"protocol\":{\"minReaderVersion\":3,\"minWriterVersion\":7,$bad}}\n$meta") != "nothing"
+    }
+}
+
+test "Delta NTZ requires a feature through upgrades and checkpoint tails" {
+    let schema = struct_of([mapped_field("x", "timestamp_ntz", "c1", "1"), mapped_field("part", "string", "c2", "9")])
+    let meta = mode_meta("name", schema, "[\"part\"]")
+    let names: str = "\"timestampNtz\",\"columnMapping\""
+    let p = three(names, names)
+    let old = three("\"columnMapping\"", "\"columnMapping\"")
+    let why: str = "unsupported: timestamp_ntz without timestampNtz"
+    let seed = CheckpointProtocol { reader: 3, writer: 7, reader_features: .Some(["timestampNtz", "columnMapping"]), writer_features: .Some(["columnMapping", "timestampNtz", "appendOnly"]) }
+    let expected = seeded_from(schema, seed, .Some("name"))?
+    assert expected.fields()[0].typ == .TimestampNtz
+    for doc in ["$meta\n$p", "$p\n$meta"] {
+        assert published(doc)?.fields() == expected.fields()
+        assert history_refusal([named(schema.replace("timestamp_ntz", "timestamp"), "[\"part\"]"), doc.clone()]) == "nothing"
+        assert history_refusal([doc.clone(), old.clone(), p.clone()]) == why
+    }
+    assert first_refusal("$old\n$meta") == why
+    assert seed_refusal(schema, CheckpointProtocol { reader: 3, writer: 7, reader_features: .Some(["columnMapping"]), writer_features: .Some(["columnMapping"]) }, .Some("name")) == why
+    assert tail_refusal(schema, seed, .Some("name"), [old.clone()]) == why
 }

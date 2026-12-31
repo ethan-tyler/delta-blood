@@ -1,0 +1,11 @@
+/// Compilation probe copied into a temporary workspace. The reader itself has no C ABI.
+namespace delta
+
+@export("delta_replay_probe")
+pub fn replay_probe(version: i64) -> i64 {
+    let segment = plan_log(["00000000000000000000.json"], .Some(version)) catch { _ => return -1 }
+    let replay = start_replay(move segment, .None) catch { _ => return -2 }
+    let applied = Replay.apply(move replay, LogEntry { version: 0, index: 0 }, std.bytes.of_str("{}")) catch { _ => return -3 }
+    let snapshot = Replay.finish(move applied) catch { _ => return -4 }
+    snapshot.version()
+}

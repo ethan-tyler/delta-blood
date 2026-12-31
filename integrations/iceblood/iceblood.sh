@@ -3,10 +3,13 @@
 # It creates checkouts and never changes the inputs of one that exists.
 set -eu
 
-revision=f957a57f699d321d243e10ee6c9c202257911a1b
-# What is in package.lock, as "hash:Git tree of its files": pkg/verify and, from the patch, pkg/xml of Blood 0.0.19.
-dependencies="bb86ae2aaf9c1f2d3bfd1e104877c48ea7acab8fa62a836935cc54aeada63147:8a8cd1ef41d54563e61b5dd858da4a4bfaa32afd
-b86796b6f9c655dae5ee65b8ef511ff425570598eddcc361360a1bfda1f9eab5:4af4baac6b732590c54a658fb16046475c74703a"
+revision=4b1544880848bb68b7911297c96ac2af1582b87e
+# Blood 0.0.24 package.lock hashes and corresponding dependency trees.
+dependencies="34e30df77accd39de278609f30181eeae12ff323e1950d86f8089570b24ef1a6:e2066c684e19a8de3b8521f63aa263cac5324645
+8a1f379c2dc5c104a848d3054e63718cef44a8c8c8ce68e5d31af107378d34e9:6b61760b92d1d1d523bc021b44bd8f7ae4e67ad5
+ec061b2fa95699e662451259f0102f0d1554c05b6800c08de4d7a5ea1469e0d4:04e0f7b8b9f310b49b7b64518adb5751707daee5
+aba798d9b2015ce8b0b00bd7c4b261c4eb4dce4e5ebe5681493b44d6226e4b0a:2cfbede54bb67bcbca56b6960ff38107e7554a9a
+d58d0c2b36e1df8e3498c151b0ec8464c39fba5f8e1ee25e1fbb2860a5a1f815:613f840091017975ff5fed3a7571cac535e98a2a"
 
 # Git's variables may name another repository, work tree or index, as they do inside a hook. `env -i` because Git
 # itself may fail under them.

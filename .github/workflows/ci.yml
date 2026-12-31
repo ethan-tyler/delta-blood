@@ -46,11 +46,15 @@ jobs:
         run: |
           blood check
           blood lint pkg/delta
-          blood build delta.Replay.finish --emit staticlib --dev -o "$RUNNER_TEMP/libdelta.a"
+          mkdir "$RUNNER_TEMP/probe"
+          cp -R pkg workspace.blood "$RUNNER_TEMP/probe/"
+          cp tests/staticlib.blood "$RUNNER_TEMP/probe/pkg/delta/"
+          awk '{ print } /name: "delta"/ { print "    ffi: Ffi { symbols: [\"delta_replay_probe\"] }" }' pkg/delta/package.blood > "$RUNNER_TEMP/probe/pkg/delta/package.blood"
+          (cd "$RUNNER_TEMP/probe" && blood build delta.replay_probe --emit staticlib --dev -o "$RUNNER_TEMP/libdelta.a")
           blood test
       - name: Materialize the pinned Iceblood with the reader
         run: integrations/iceblood/iceblood.sh materialize "$RUNNER_TEMP/iceblood"
       - name: Check, lint, test and build
         run: |
           time integrations/iceblood/iceblood.sh test "$RUNNER_TEMP/iceblood"
-          du -sh "$RUNNER_TEMP/iceblood/.blood"
+          du -sh "$RUNNER_TEMP/iceblood/iceblood"

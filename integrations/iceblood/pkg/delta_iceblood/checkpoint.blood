@@ -71,9 +71,18 @@ priv fn checkpoint_meta(c: scan.Cell) -> delta.CheckpointMetadata fails { delta.
 priv fn checkpoint_protocol(c: scan.Cell) -> delta.CheckpointProtocol fails { delta.Error } {
     let .Some(reader) = c.field(0).int() else { fail .Corrupt { what: "missing checkpoint minReaderVersion" } }
     let .Some(writer) = c.field(2).int() else { fail .Corrupt { what: "missing checkpoint minWriterVersion" } }
-    let writes: Vec<str> = []
-    if c.field(3) is .List(names) { for name in names { writes.push(checkpoint_text(name, "writer feature")?) } }
-    delta.CheckpointProtocol { reader: reader, writer: writer, reader_features_present: !c.field(1).is_null(), writer_features: move writes, writer_features_present: !c.field(3).is_null() }
+    delta.CheckpointProtocol {
+        reader: reader, writer: writer,
+        reader_features: checkpoint_features(c.field(1), "reader feature")?,
+        writer_features: checkpoint_features(c.field(3), "writer feature")?,
+    }
+}
+
+priv fn checkpoint_features(c: scan.Cell, label: str) -> Option<Vec<str>> fails { delta.Error } {
+    if c.is_null() { return .None }
+    let .List(names) = c else { fail .Corrupt { what: "invalid checkpoint $label list" } }
+    let out: Vec<str> = [checkpoint_text(name, label)? for name in names]
+    .Some(move out)
 }
 
 priv fn checkpoint_add(c: scan.Cell) -> delta.CheckpointAdd fails { delta.Error } {
