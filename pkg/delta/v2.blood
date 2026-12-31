@@ -8,6 +8,19 @@ pub struct Sidecar {
     pub modified: i64,
 }
 
+// Never fetch a manifest URL. Reduce a same-directory URI to the same
+// decoded leaf as a basename before deduplication and object lookup.
+priv fn sidecar_name(path: str, root: str) -> str fails { Error } {
+    let slash = path.rfind("/") catch { std.NotFound => return file_identity(path)? }
+    let dir = path[0..slash]
+    let expected = "$root/_delta_log/_sidecars"
+    let local = root.starts_with("/") && (dir == "file://$expected" || dir == "file:$expected")
+    if !local && !(root.contains("://") && dir == expected) {
+        fail .Unsupported { what: "non-local sidecar name" }
+    }
+    file_identity(path[slash+1..path.len()])?
+}
+
 priv fn project_v2(mut s: CheckpointReplay, r: CheckpointRow) fails { Error } {
     if r.sidecar is .None && r.checkpoint_version is .None {
         if s.references.len() > 0 && (r.add is .Some(_) || r.remove is .Some(_)) { fail .Corrupt { what: "mixed inline and sidecar actions" } }
@@ -24,7 +37,7 @@ priv fn project_v2(mut s: CheckpointReplay, r: CheckpointRow) fails { Error } {
     }
     if r.sidecar is .Some(d) {
         if s.seen.len() > 0 || s.consumed > 0 { fail .Corrupt { what: "mixed inline and sidecar actions" } }
-        let name = file_identity(d.path)?
+        let name = sidecar_name(d.path, s.root)?
         if name.contains("/") || !name.ends_with(".parquet") || name.contains("?") || name.contains("#") { fail .Unsupported { what: "non-local sidecar name" } }
         if d.size <= 0 || !s.names.insert(name.clone()) { fail .Corrupt { what: "invalid or repeated sidecar" } }
         s.references.push(Sidecar { path: move name, size: d.size, modified: d.modified })
@@ -104,7 +117,11 @@ priv fn json_checkpoint_action(mut s: CheckpointReplay, mut seen: CommitState, l
 }
 
 pub fn json_checkpoint(entry: LogEntry, doc: [u8]) -> CheckpointReplay fails { Error } {
-    let s = begin_checkpoint(entry, 0)
+    json_checkpoint_at(entry, doc, "")?
+}
+
+pub fn json_checkpoint_at(entry: LogEntry, doc: [u8], root: str) -> CheckpointReplay fails { Error } {
+    let s = begin_checkpoint_at(entry, 0, root)
     let seen = CommitState {}
     let start: u64 = 0
     while start < doc.len() {
