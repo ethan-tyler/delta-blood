@@ -55,13 +55,7 @@ pub fn open(move calls: Vec<(scan.SourceCall, Option<scan.OpenTable<Delta>>)>, p
         if !remote && !(std.sys.Fs.exists(objstore.local_path(log)) catch { _ => fail .Store { error: .Local { path: log.clone() } } }) { fail scan.no_table(call.url) }
         let found: Vec<objstore.Found> = if remote { list_log(log, pool)? } else { pool.list_files(log) catch { e => fail .Store { error: e.clone() } } }
         let names: Vec<str> = [entry_name(f.url) for f in found]
-        let segment: delta.Segment = delta.plan_log(names, asked.version) catch { e => fail translated(root, e) }
-        if remote { probe_log(mut found, segment, pool)? }
-        let commits: Vec<delta.LogEntry> = segment.commits()
-        let replay: delta.Replay = match segment.checkpoint() {
-            .Some(base) => checkpoint_replay(root, move segment, base, found[base.index], pool)?,
-            .None => delta.start_replay(move segment, .None) catch { e => fail translated(root, e) },
-        }
+        let (replay, commits): (delta.Replay, Vec<delta.LogEntry>) = begin_replay(root, move names, mut found, asked.version, remote, pool)?
         if commits.len() > 0 {
             let urls: Vec<str> = [found[entry.index].url.clone() for entry in commits]
             let docs: Vec<Vec<u8>> = if remote { read_commits([found[entry.index].clone() for entry in commits], pool)? } else { pool.read_all(urls) catch { e => fail .Store { error: e.clone() } } }
@@ -74,6 +68,38 @@ pub fn open(move calls: Vec<(scan.SourceCall, Option<scan.OpenTable<Delta>>)>, p
         out.push(scan_snapshot(root, move snapshot, asked.trust_log_stats, pool)?)
     }
     out
+}
+
+/// The replay of the newest checkpoint that this reader can use, or of the JSON history, and the commits to apply to it.
+/// A checkpoint beyond this reader is passed over where the log is complete without it, as the commits say the same.
+/// Where it isn't, the first refusal is the error. A corrupt checkpoint always is.
+priv fn begin_replay(root: str, move names: Vec<str>, mut found: Vec<objstore.Found>, version: Option<i64>, remote: bool, pool: objstore.Pool) -> (delta.Replay, Vec<delta.LogEntry>)
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { scan.ScanError } {
+    let refusal: Option<scan.ScanError> = .None
+    while true {
+        let segment: delta.Segment = match (try delta.plan_log(names, version)) {
+            .Ok(planned) => planned,
+            .Err(e) => {
+                if refusal is .Some(first) { fail first.clone() }
+                fail translated(root, e)
+            },
+        }
+        if remote { probe_log(mut found, segment, pool)? }
+        let commits: Vec<delta.LogEntry> = segment.commits()
+        let .Some(base) = segment.checkpoint() else {
+            let replay = delta.start_replay(move segment, .None) catch { e => fail translated(root, e) }
+            return (move replay, move commits)
+        }
+        match (try checkpoint_replay(root, move segment, base, found[base.index], pool)) {
+            .Ok(replay) => return (move replay, move commits),
+            .Err(.Table { url, error: .Unsupported { what } }) => {
+                if refusal is .None { refusal = .Some(scan.ScanError.Table { url: url.clone(), error: .Unsupported { what: what.clone() } }) }
+                names = delta.pass_over(names, base)
+            },
+            .Err(e) => fail e.clone(),
+        }
+    }
+    fail corrupt(root, "no Delta replay")
 }
 
 /// Keep every file so a second scan with a different predicate can still use it.
@@ -91,7 +117,7 @@ pub fn Delta.list(d: Delta, t: tabular.Table, want: scan.Demand, _pool: objstore
         e.unwanted = !want.allows(t, e)
         // Spark's empty inline descriptor has an identity but no bitmap to decode.
         // A nonempty payload claiming zero rows still requires validation.
-        if d.snapshot.vector(f.path) is .Some(v) && !(v.path.len() == 0 && v.size == 0 && v.count == 0) {
+        if f.vector is .Some(v) && !(v.path.len() == 0 && v.size == 0 && v.count == 0) {
             let deletion = if v.path.len() == 0 {
                 scan.inline_vector(e, std.enc.base64_str(tabular.framed_vector(v.inline), .Standard), v.count, true)
             } else {
@@ -212,7 +238,7 @@ priv fn scan_snapshot(root: str, move snapshot: delta.Snapshot, trust_requested:
     let urls: Vec<str> = []
     let trust_log_stats = trust_requested
     for f in active {
-        if snapshot.vector(f.path) is .Some(v) {
+        if f.vector is .Some(v) {
             if v.path.len() > 0 && stored.insert(v.path.clone()) { urls.push("${root}/${v.path}") }
             trust_log_stats = false
             bytes += 192 + v.key.len() + v.path.len() + v.inline.len()

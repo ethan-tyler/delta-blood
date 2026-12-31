@@ -62,6 +62,9 @@ pub struct File {
     priv pruning_stats: Option<str> = .None,
     /// Values in the order of the snapshot's partition field indexes.
     pub partition: Vec<PartitionValue>,
+    /// The rows of this file that the snapshot has deleted, by physical position. A reader that ignores it returns
+    /// deleted rows. An empty inline vector deletes nothing.
+    pub vector: Option<Vector> = .None,
 }
 
 /// The validated state at a numeric log version. Accessors return values owned by the caller.
@@ -72,14 +75,12 @@ pub struct Snapshot {
     /// Indexes into fields, in metadata order.
     priv partition_fields: Vec<u64>,
     priv files: Vec<File>,
-    priv vectors: Map<str, Vector> = Map.new(),
 }
 
 pub fn Snapshot.table_id(s: Snapshot) -> str { s.table_id.clone() }
 pub fn Snapshot.version(s: Snapshot) -> i64 { s.version }
 pub fn Snapshot.fields(s: Snapshot) -> Vec<Field> { s.fields.clone() }
 pub fn Snapshot.partition_fields(s: Snapshot) -> Vec<u64> { s.partition_fields.clone() }
-pub fn Snapshot.vector(s: Snapshot, path: str) -> Option<Vector> { s.vectors.lookup(path) }
 pub fn Snapshot.files(s: Snapshot) -> Vec<File> { s.files.clone() }
 
 /// The fields of `schema`, one element each.
@@ -310,7 +311,7 @@ priv fn snapshot_of(version: i64, image: Image) -> Snapshot fails { Error } {
     let values = image.live.values_view()
     for i in 0..paths.len() {
         let f: view RawFile = values[i]
-        files.push(File { path: paths[i].clone(), size: f.size, num_records: f.num_records, pruning_stats: f.pruning_stats.clone(), partition: partition_of(paths[i], f, fields, cols)? })
+        files.push(File { path: paths[i].clone(), size: f.size, num_records: f.num_records, pruning_stats: f.pruning_stats.clone(), partition: partition_of(paths[i], f, fields, cols)?, vector: image.vectors.lookup(paths[i]) })
     }
-    Snapshot { table_id: meta.id.clone(), version: version, fields: move fields, partition_fields: move cols, files: move files, vectors: image.vectors.clone() }
+    Snapshot { table_id: meta.id.clone(), version: version, fields: move fields, partition_fields: move cols, files: move files }
 }

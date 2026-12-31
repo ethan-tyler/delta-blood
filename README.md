@@ -33,8 +33,8 @@ Iceblood also accepts `read_delta` with the same options. Use `delta_scan` for S
 - Nonpartition `timestamp` (UTC instant) and `timestamp_ntz` (wall time) require Parquet INT64 with a logical TIMESTAMP MICROS annotation and the corresponding UTC adjustment flag. Only `timestamp_ntz` requires the `timestampNtz` feature. INT96 and legacy-only annotations are unsupported.
 - Nonpartition `binary`, `float` and `double` require unannotated BYTE_ARRAY, FLOAT and DOUBLE respectively. The reader ignores Delta log bounds for these types and both timestamp types.
 - Experimental S3, R2 and Microsoft Fabric OneLake reads require `immutable => true` and credentials scoped to the table root. Keep referenced objects under immutable keys and use a new root when rebuilding a table. The bundled tests exercise all three on loopback.
-- Experimental unmapped structs, arrays and maps with scalar leaves. Nested partition columns, name mapping on nested tables and nested type widening are refused. Containers are limited to 32 levels and 65,536 parts per column.
-- Experimental portable deletion vectors, inline (`i`) or stored under the table root by UUID (`u`). Absolute paths and legacy bitmap formats are unsupported. The adapter validates vector counts and positions and disables trusted statistics for snapshots with active vectors. Standalone callers must apply `Snapshot.vector(file.path)` to physical rows before filtering or counting.
+- Experimental unmapped structs, arrays and maps with scalar leaves. Nested partition columns, name mapping on nested tables and nested type widening are refused. Containers are limited to 32 levels and 65,536 parts per column. As on flat tables, a name in a data file may differ from the schema's in case, and the exact name wins.
+- Experimental portable deletion vectors, inline (`i`) or stored under the table root by UUID (`u`). Absolute paths and legacy bitmap formats are unsupported. The adapter validates vector counts and positions and disables trusted statistics for snapshots with active vectors. Standalone callers must apply each `File.vector` to that file's physical rows before filtering or counting.
 
 ID mapping, timestamp travel and multipart V1 checkpoints remain unsupported.
 
@@ -48,7 +48,9 @@ Memory still grows with the live files and the distinct checkpoint paths. The ad
 
 V2 accepts UUID JSON and Parquet manifests and classic-name Parquet checkpoints with V2 metadata. JSON manifests are limited to 64 MiB. Supply either inline file actions or references to Parquet files under `_delta_log/_sidecars/` by basename or a URI matching that exact table directory. The adapter checks declared sizes and pins remote sidecars by strong ETag. It scans one sidecar at a time and checks duplicate identities across the entire checkpoint. Remote manifests and sidecars share a 512 MiB limit. Standalone callers can pass the trusted root to `json_checkpoint_at` or `begin_checkpoint_at` for URI references. For basenames use `json_checkpoint` or incremental projection, then supply all declared sidecars in order to `CheckpointReplay.include` before finishing.
 
-The additional local regression fixtures need Python and PyArrow. Pass the integrated CLI path as the argument to each script.
+A checkpoint that the reader refuses as unsupported is passed over where the log is complete without it: the adapter replays an older checkpoint or the JSON commits instead. Where the commits it covers are gone, the first refusal is the error. A corrupt checkpoint always fails. Standalone callers get the same listing from `pass_over` and plan again.
+
+The additional local regression fixtures need Python and PyArrow, pinned in `fixtures/requirements.txt`. Pass the integrated CLI path as the argument to each script.
 
 ```sh
 for test in vectors v2 nested modern; do

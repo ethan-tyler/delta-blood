@@ -63,7 +63,7 @@ jobs:
         run: |
           python3 -m venv "$RUNNER_TEMP/fixture-env"
           python="$RUNNER_TEMP/fixture-env/bin/python"
-          "$python" -m pip install --only-binary=:all: pyarrow==25.0.1
+          "$python" -m pip install --require-hashes --only-binary=:all: -r fixtures/requirements.txt
           for suite in vectors v2 modern nested; do
             "$python" "fixtures/check_${suite}.py" "$RUNNER_TEMP/iceblood/iceblood"
           done
