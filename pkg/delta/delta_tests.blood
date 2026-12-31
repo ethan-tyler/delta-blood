@@ -270,9 +270,9 @@ priv fn checkpoint_refusal(extra: CheckpointRow) -> Replay fails { Error } {
 test "projected Delta rows retain mixed actions, duplicate keys and refusal markers" {
     let mixed = CheckpointRow { add: .Some(CheckpointAdd { path: "x", size: 0, partition_values: [] }), remove: .Some("y") }
     assert (try checkpoint_refusal(mixed)) is .Err(.Corrupt { what: "multiple actions in one checkpoint row" })
-    assert (try checkpoint_refusal(CheckpointRow { deletion_vector_present: true })) is .Err(.Unsupported { what: "Delta deletion vectors" })
-    assert (try checkpoint_refusal(CheckpointRow { sidecar_present: true })) is .Err(.Unsupported { what: "Delta V2 checkpoint" })
-    assert (try checkpoint_refusal(CheckpointRow { checkpoint_metadata_present: true })) is .Err(.Unsupported { what: "Delta V2 checkpoint" })
+    let sidecar = CheckpointRow { sidecar: .Some(Sidecar { path: "a.parquet", size: 1, modified: 1 }) }
+    assert (try checkpoint_refusal(sidecar)) is .Err(.Unsupported { what: "use incremental replay for a V2 checkpoint" })
+    assert (try checkpoint_refusal(CheckpointRow { checkpoint_version: .Some(0) })) is .Err(.Unsupported { what: "use incremental replay for a V2 checkpoint" })
     let dup = CheckpointRow { add: .Some(CheckpointAdd { path: "p", size: 1, partition_values: [("n", .Some("5")), ("n", .None)] }) }
     assert (try checkpoint_refusal(dup)) is .Err(.Corrupt { what: "duplicate key in checkpoint partitionValues" })
 }
@@ -821,7 +821,7 @@ test "checkpoint batch boundaries preserve first failure and canonical duplicate
     s.feed([.Err(.Corrupt { what: "later" })])
     assert (try CheckpointReplay.finish(move s, plan_log(names, .None)?)) is .Err(.Corrupt { what: "more than one checkpoint action for the file a b" })
     let s = begin_checkpoint(base, 0)
-    s.feed([.Err(.Corrupt { what: "first" }), .Ok(CheckpointRow { sidecar_present: true })])
+    s.feed([.Err(.Corrupt { what: "first" }), .Ok(CheckpointRow { checkpoint_version: .Some(9) })])
     s.feed(base_rows())
     assert (try CheckpointReplay.finish(move s, move plan)) is .Err(.Corrupt { what: "first" })
 }

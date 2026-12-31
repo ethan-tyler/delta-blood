@@ -23,12 +23,12 @@ priv fn sidecar_name(path: str, root: str) -> str fails { Error } {
 
 priv fn project_v2(mut s: CheckpointReplay, r: CheckpointRow) fails { Error } {
     if r.sidecar is .None && r.checkpoint_version is .None {
-        if s.references.len() > 0 && (r.add is .Some(_) || r.remove is .Some(_)) { fail .Corrupt { what: "mixed inline and sidecar actions" } }
+        if s.references.len() > 0 && (r.add is .Some(_) || r.remove is .Some(_)) { fail .Unsupported { what: "mixed inline and sidecar actions" } }
         append_checkpoint(mut s.image, mut s.seen, [.Ok(r.clone())])?
         return
     }
     if r.add is .Some(_) || r.remove is .Some(_) || r.protocol is .Some(_) || r.metadata is .Some(_) ||
-        r.vector is .Some(_) || r.deletion_vector_present || r.sidecar_present || r.checkpoint_metadata_present || (r.sidecar is .Some(_) && r.checkpoint_version is .Some(_)) {
+        r.vector is .Some(_) || (r.sidecar is .Some(_) && r.checkpoint_version is .Some(_)) {
         fail .Corrupt { what: "mixed V2 action" }
     }
     if r.checkpoint_version is .Some(v) {
@@ -36,7 +36,7 @@ priv fn project_v2(mut s: CheckpointReplay, r: CheckpointRow) fails { Error } {
         s.metadata_seen = true
     }
     if r.sidecar is .Some(d) {
-        if s.seen.len() > 0 || s.consumed > 0 { fail .Corrupt { what: "mixed inline and sidecar actions" } }
+        if s.seen.len() > 0 || s.consumed > 0 { fail .Unsupported { what: "mixed inline and sidecar actions" } }
         let name = sidecar_name(d.path, s.root)?
         if name.contains("/") || !name.ends_with(".parquet") || name.contains("?") || name.contains("#") { fail .Unsupported { what: "non-local sidecar name" } }
         if d.size <= 0 || !s.names.insert(name.clone()) { fail .Corrupt { what: "invalid or repeated sidecar" } }

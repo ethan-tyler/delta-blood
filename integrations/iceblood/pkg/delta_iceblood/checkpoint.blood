@@ -185,7 +185,7 @@ priv fn checkpoint_rows(root: str, found: objstore.Found, pool: objstore.Pool, s
         let schema: view Vec<parquet.SchemaElement> = metadata[0].schema
         for i in 1..schema.len() {
             if pending == 0 {
-                if schema[i].name != "add" && schema[i].name != "remove" { fail corrupt(root, "non-file action in sidecar") }
+                if schema[i].name != "add" && schema[i].name != "remove" { fail unsupported(root, "non-file action column in sidecar") }
             } else { pending -= 1 }
             let children = (schema[i].num_children ?? 0).to_i64()
             if children < 0 { fail corrupt(root, "invalid sidecar schema") }

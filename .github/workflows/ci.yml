@@ -64,6 +64,6 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/fixture-env"
           python="$RUNNER_TEMP/fixture-env/bin/python"
           "$python" -m pip install --require-hashes --only-binary=:all: -r fixtures/requirements.txt
-          for suite in vectors; do
+          for suite in vectors v2 modern; do
             "$python" "fixtures/check_${suite}.py" "$RUNNER_TEMP/iceblood/iceblood"
           done

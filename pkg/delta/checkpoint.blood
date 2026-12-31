@@ -32,19 +32,9 @@ pub struct CheckpointRow {
     pub metadata: Option<CheckpointMetadata> = .None,
     pub add: Option<CheckpointAdd> = .None,
     pub remove: Option<str> = .None,
-    pub deletion_vector_present: bool = false,
     pub vector: Option<Vector> = .None,
     pub sidecar: Option<Sidecar> = .None,
     pub checkpoint_version: Option<i64> = .None,
-    pub sidecar_present: bool = false,
-    pub checkpoint_metadata_present: bool = false,
-}
-
-/// The projection may omit unneeded actions. Unsupported markers and conflicting actions must still be visible.
-priv fn validate_checkpoint_row(actions: u64, deletion_vector: bool, v2: bool) fails { Error } {
-    if v2 { fail .Unsupported { what: "Delta V2 checkpoint" } }
-    if deletion_vector { fail .Unsupported { what: "Delta deletion vectors" } }
-    if actions > 1 { fail .Corrupt { what: "multiple actions in one checkpoint row" } }
 }
 
 priv fn unique_pairs(pairs: Vec<(str, Option<str>)>, name: str) fails { Error } {
@@ -100,8 +90,10 @@ priv fn append_checkpoint(mut image: Image, mut seen: Set<str>, rows: Vec<Result
             (if r.metadata is .Some(_) { 1u64 } else { 0 }) +
             (if r.add is .Some(_) { 1u64 } else { 0 }) +
             (if r.remove is .Some(_) { 1u64 } else { 0 })
-        if r.sidecar is .Some(_) || r.checkpoint_version is .Some(_) { fail .Corrupt { what: "unexpected V2 action" } }
-        validate_checkpoint_row(actions, r.deletion_vector_present, r.sidecar_present || r.checkpoint_metadata_present)?
+        // Only [[CheckpointReplay.feed]] projects V2 actions. A complete projection has no place for sidecars.
+        if r.sidecar is .Some(_) || r.checkpoint_version is .Some(_) { fail .Unsupported { what: "use incremental replay for a V2 checkpoint" } }
+        // The projection may omit unneeded actions. Conflicting actions must still be visible.
+        if actions > 1 { fail .Corrupt { what: "multiple actions in one checkpoint row" } }
         if r.vector is .Some(_) { image.checkpoint_vector = true }
         if r.vector is .Some(_) && r.add is .None && r.remove is .None { fail .Corrupt { what: "orphan checkpoint vector" } }
         if r.protocol is .Some(p) {
