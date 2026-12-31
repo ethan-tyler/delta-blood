@@ -9,9 +9,8 @@ priv struct Metadata {
     priv mode: str = "none",
 }
 
-/// An active file. `path` is its [[file_identity]], not what the log has.
+/// The live map key already owns the canonical [[file_identity]].
 priv struct RawFile {
-    priv path: str,
     priv size: u64,
     priv num_records: Option<u64>,
     priv pruning_stats: Option<str> = .None,
@@ -244,7 +243,7 @@ priv fn apply_file(mut image: Image, mut seen: CommitState, v: std.json.Cursor, 
     }
     let stats: Option<str> = optional_stats(v)
     let file = RawFile {
-        path: path.clone(), size: size.to_u64(), partition: move partition,
+        size: size.to_u64(), partition: move partition,
         num_records: if stats is .Some(s) { physical_count(s) } else { .None },
         pruning_stats: retain_pruning_stats(mut image, move stats, v),
     }

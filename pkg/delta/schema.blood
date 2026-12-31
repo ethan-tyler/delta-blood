@@ -226,8 +226,8 @@ priv fn Owners.note_mapped(mut o: Owners, schema: str) fails { std.json.Bad, Err
     }
 }
 
-priv fn partition_of(f: RawFile, fields: Vec<Field>, cols: Vec<u64>) -> Vec<PartitionValue> fails { Error } {
-    if f.partition.len() != cols.len() { fail .Corrupt { what: "wrong number of partition values for ${f.path}" } }
+priv fn partition_of(path: str, f: RawFile, fields: Vec<Field>, cols: Vec<u64>) -> Vec<PartitionValue> fails { Error } {
+    if f.partition.len() != cols.len() { fail .Corrupt { what: "wrong number of partition values for $path" } }
     let out: Vec<PartitionValue> = []
     for i in cols {
         let col: view Field = fields[i]
@@ -287,10 +287,13 @@ priv fn snapshot_of(version: i64, image: Image) -> Snapshot fails { Error } {
         }
     }
     if cols.len() != meta.by.len() { fail .Corrupt { what: "a partition column absent from the schema" } }
-    let files: Vec<File> = []
-    for k in image.live.keys_view() {
-        let .Some(f) = image.live.get_view(k) else { fail .Corrupt { what: "lost Delta file" } }
-        files.push(File { path: f.path.clone(), size: f.size, num_records: f.num_records, pruning_stats: f.pruning_stats.clone(), partition: partition_of(f, fields, cols)? })
+    let files: Vec<File> = Vec.with_capacity(image.live.len())
+    // Both views use the same dense entry order, including after swap-removals.
+    let paths = image.live.keys_view()
+    let values = image.live.values_view()
+    for i in 0..paths.len() {
+        let f: view RawFile = values[i]
+        files.push(File { path: paths[i].clone(), size: f.size, num_records: f.num_records, pruning_stats: f.pruning_stats.clone(), partition: partition_of(paths[i], f, fields, cols)? })
     }
     Snapshot { table_id: meta.id.clone(), version: version, fields: move fields, partition_fields: move cols, files: move files }
 }
