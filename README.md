@@ -4,10 +4,11 @@ Delta Blood is a read-only Delta Lake reader written in Blood. It resolves a com
 
 ## Quickstart
 
-Use Apple Silicon macOS or x86-64 Linux with Git, Python 3, and the [Iceblood build prerequisites](https://github.com/nicosuave/iceblood/blob/f957a57f699d321d243e10ee6c9c202257911a1b/docs/getting-started.md). From the repository root, run the commands below. If Blood 0.0.19 is already on `PATH`, start at `materialize`.
+Use Apple Silicon macOS or x86-64 Linux with Git, Python 3, and the [Iceblood build prerequisites](https://github.com/nicosuave/iceblood/blob/4b1544880848bb68b7911297c96ac2af1582b87e/docs/getting-started.md). From the repository root, run the commands below. If Blood 0.0.24 is already on `PATH`, start at `materialize`.
 
 ```sh
-integrations/iceblood/blood.sh ../blood-0.0.19 && export PATH="$(cd ../blood-0.0.19 && pwd):$PATH"
+integrations/iceblood/blood.sh ../blood-0.0.24 && export PATH="$(cd ../blood-0.0.24 && pwd):$PATH"
+export ICEBLOOD_REMOTE="$PWD/../ice.git"
 integrations/iceblood/iceblood.sh materialize ../iceblood-scratch
 integrations/iceblood/iceblood.sh test ../iceblood-scratch
 integrations/iceblood/iceblood.sh sql ../iceblood-scratch \
@@ -27,8 +28,10 @@ Iceblood also accepts `read_delta` with the same options. Use `delta_scan` for S
 ## Supported tables
 
 - Local tables with immutable files, JSON commits, and classic single-file Parquet checkpoints.
-- Delta reader protocol 1 and a subset of protocol 2 with flat `name` column mapping.
+- Delta reader 1, reader 2 with flat `name` mapping, and reader 3 with writer 7. Reader 3 requires both feature arrays. The supported reader features are `columnMapping` and `timestampNtz`, individually or together. Both arrays may be empty. Each reader feature must also appear in the writer list.
 - Flat `long`, `integer`, `string`, `boolean`, `date`, and `decimal(p,s)` columns. Decimal data requires matching Parquet precision and scale, up to 38 digits. Iceblood returns `DOUBLE` for `AVG` and division.
+- Nonpartition `timestamp` (UTC instant) and `timestamp_ntz` (wall time) require Parquet INT64 with a logical TIMESTAMP MICROS annotation and the corresponding UTC adjustment flag. Only `timestamp_ntz` requires the `timestampNtz` feature. INT96 and legacy-only annotations are unsupported.
+- Nonpartition `binary`, `float` and `double` require unannotated BYTE_ARRAY, FLOAT and DOUBLE respectively. The reader ignores Delta log bounds for these types and both timestamp types.
 - Experimental S3, R2 and Microsoft Fabric OneLake reads require `immutable => true` and credentials scoped to the table root. Keep referenced objects under immutable keys and use a new root when rebuilding a table. The bundled tests exercise all three on loopback.
 
 Deletion vectors, `id` mapping, nested schemas, timestamp travel, and V2 or multipart checkpoints are outside the supported scope.
@@ -37,7 +40,7 @@ Counts and pruning bounds from the Delta log are off by default. Set `trust_log_
 
 ## OneLake (experimental)
 
-Use the canonical OneLake host and a table-scoped [Iceblood Azure secret](https://github.com/nicosuave/iceblood/blob/f957a57f699d321d243e10ee6c9c202257911a1b/docs/storage.md). For example, with a Microsoft Entra token for Azure Storage in `ONELAKE_TOKEN`:
+Use the canonical OneLake host and a table-scoped [Iceblood Azure secret](https://github.com/nicosuave/iceblood/blob/4b1544880848bb68b7911297c96ac2af1582b87e/docs/storage.md). For example, with a Microsoft Entra token for Azure Storage in `ONELAKE_TOKEN`:
 
 ```sql
 CREATE SECRET fabric (

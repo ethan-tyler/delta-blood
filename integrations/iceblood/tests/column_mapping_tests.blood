@@ -190,7 +190,7 @@ test "a Delta file that has a mapped name twice, repeated or with another column
         let bytes: Vec<u8> = std.sys.Fs.read("$d/whole.parquet")?
         let (p, q): (Vec<u64>, Vec<u64>) = (strings_at(bytes, "pppp"), strings_at(bytes, "qqqq"))
         assert p.len() == 2 && q.len() == 2
-        for (how, why) in [("whole", "nothing: 1"), ("twice", "v is there more than once in "), ("repeated", "v is repeated in "), ("swapped", "v has another column's data in its place in ")] {
+        for (how, why) in [("whole", "nothing: 1"), ("twice", "v is there more than once in "), ("repeated", "v is repeated in "), ("swapped", "pppp has a mismatched Parquet column chunk in ")] {
             let changed: Vec<u8> = bytes.clone()
             match how {
                 "twice" => { put_name(mut changed, q[0], "pppp"); put_name(mut changed, q[1], "pppp") }
@@ -206,7 +206,9 @@ test "a Delta file that has a mapped name twice, repeated or with another column
             commit_in(d, 0, [TWO_FIVE.clone(), mapped_meta([map_field("v", "long", "pppp", 1), map_field("w", "long", "rrrr", 2)]), mapped_add(d, how)?])?
             for off in [0u64, std.u64.MAX] {
                 assert column_refusal(d, "select v from read_delta('$d')", off)?.starts_with(why)
-                assert told_in(d, "select w from read_delta('$d')", off)? == ["3"]
+                // A swapped chunk invalidates the file's entire path-to-ordinal mapping.
+                if how == "swapped" { assert column_refusal(d, "select w from read_delta('$d')", off)?.starts_with(why) }
+                else { assert told_in(d, "select w from read_delta('$d')", off)? == ["3"] }
             }
             // Reading the file by itself first leaves a footer without the names of chunks. Only a file with sound names is read so.
             let alone: Vec<str> = if how is "whole" | "swapped" { ["select rrrr from read_parquet('$d/$how.parquet')"] } else { [] }
@@ -214,7 +216,7 @@ test "a Delta file that has a mapped name twice, repeated or with another column
             let queries: Vec<str> = alone.clone()
             queries.append_cloned(mapped_only)
             let v: str = if how == "whole" { "1" } else { "refused: v" }
-            let once: Vec<str> = if queries.len() == 3 { ["3", "3", v] } else { ["3", v] }
+            let once: Vec<str> = if how == "swapped" { ["3", "refused: pppp", "refused: pppp"] } else if queries.len() == 3 { ["3", "3", v] } else { ["3", v] }
             let twice: Vec<str> = once.clone()
             twice.append_cloned(once)
             assert in_one_session(d, queries)? == twice

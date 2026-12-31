@@ -8,6 +8,11 @@ pub enum FieldType {
     Text
     Bool
     Date
+    Timestamp
+    TimestampNtz
+    Binary
+    Float
+    Double
     /// A fixed-point number of up to `precision` digits, of which `scale` are after the point: `0 <= scale <= precision` and
     /// `1 <= precision <= 38`. The log's values of such columns aren't read.
     Decimal { precision: u32, scale: u32 }
@@ -101,10 +106,12 @@ priv fn schema_fields(schema: str, mapped: bool = false) -> Vec<Field> fails { s
         let label: str = kind.as_str()?
         let typ: FieldType = match label {
             "long" => .Long, "integer" => .Int, "string" => .Text, "boolean" => .Bool, "date" => .Date,
+            "timestamp" => .Timestamp, "timestamp_ntz" => .TimestampNtz,
+            "binary" => .Binary, "float" => .Float, "double" => .Double,
             _ => decimal_type(label) ?? fail Error.Unsupported { what: "Delta type $label on $name" },
         }
         if fields.len() >= 65536 { fail Error.Unsupported { what: "over 65536 Delta fields" } }
-        if mapped && f.get_field("metadata")? is .Some(meta) && meta.get_field("delta.typeChanges")? is .Some(_) {
+        if f.get_field("metadata")? is .Some(meta) && meta.get_field("delta.typeChanges")? is .Some(_) {
             fail Error.Unsupported { what: "Delta type widening on $name" }
         }
         let mapping: Option<Mapping> = if mapped { .Some(mapping_of(f, name)?) } else { .None }
@@ -150,6 +157,26 @@ priv struct Owners {
     priv unmapped: Vec<str> = [],
     /// Names from those schemas that no mapped column has kept.
     priv lost: Set<str> = Set.new(),
+}
+
+/// Recheck inherited metadata on a protocol-only change, even if a later version drops the column.
+priv fn check_schema_features(image: Image) fails { Error } {
+    let .Some(meta) = image.meta else { return }
+    if declared(image.protocol, "timestampNtz") { return }
+    check_no_ntz(meta.schema) catch {
+        std.json.Bad { at, .. } => fail Error.Corrupt { what: "invalid Delta schema near byte $at" }
+        e => fail e
+    }
+}
+
+priv fn check_no_ntz(schema: str) fails { std.json.Bad, Error } {
+    let it = fields_in(schema)?
+    while it.next_elem()? is .Some(f) {
+        let kind = f.field("type")?
+        if kind.kind()? == .Str && kind.as_str()? == "timestamp_ntz" {
+            fail Error.Unsupported { what: "timestamp_ntz without timestampNtz" }
+        }
+    }
 }
 
 /// Checks the columns of a schema that a commit or a checkpoint has brought against those before it, and keeps them.
@@ -235,7 +262,7 @@ priv fn parse_partition(s: str, typ: FieldType) -> Option<PartitionValue> {
         .Long => .Some(.Long((try std.text.parse_i64(s)).ok()?)),
         .Date => .Some(.Date(std.time.days_from_civil((try std.time.parse_date(s)).ok()?))),
         // [[snapshot_of]] refuses such a partition column.
-        .Decimal { .. } => .None,
+        .Decimal { .. } | .Timestamp | .TimestampNtz | .Binary | .Float | .Double => .None,
     }
 }
 
@@ -253,6 +280,9 @@ priv fn snapshot_of(version: i64, image: Image) -> Snapshot fails { Error } {
             if cols.contains(i) { fail .Corrupt { what: "repeated Delta partition column $name" } }
             // Its values are text in the log, and nothing here has proved an exact reading of them.
             if fields[i].typ is .Decimal { .. } { fail .Unsupported { what: "the Delta partition column $name of a decimal type" } }
+            if fields[i].typ is .Timestamp | .TimestampNtz | .Binary | .Float | .Double {
+                fail .Unsupported { what: "the Delta partition column $name of type ${fields[i].typ}" }
+            }
             cols.push(i)
         }
     }

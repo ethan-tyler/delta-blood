@@ -4,10 +4,9 @@ namespace delta
 pub struct CheckpointProtocol {
     pub reader: i64,
     pub writer: i64,
-    pub reader_features_present: bool = false,
-    pub writer_features: Vec<str> = [],
-    /// Whether the list is there, as an empty one is not the same as none.
-    pub writer_features_present: bool = false,
+    /// Missing lists and present empty lists have distinct protocol semantics.
+    pub reader_features: Option<Vec<str>> = .None,
+    pub writer_features: Option<Vec<str>> = .None,
 }
 
 pub struct CheckpointMetadata {
@@ -78,10 +77,9 @@ priv fn seed_checkpoint(rows: Vec<Result<CheckpointRow, Error>>) -> Image fails 
             (if r.remove is .Some(_) { 1u64 } else { 0 })
         validate_checkpoint_row(actions, r.deletion_vector_present, r.sidecar_present || r.checkpoint_metadata_present)?
         if r.protocol is .Some(p) {
-            if image.reader != 0 { fail .Corrupt { what: "duplicate checkpoint protocol" } }
-            image.reader = readable(p.reader, p.writer, p.reader_features_present, p.writer_features)?
-            image.writer = p.writer
-            image.writer_features = if p.writer_features_present || p.writer_features.len() > 0 { .Some(p.writer_features.clone()) } else { .None }
+            if image.protocol.reader != 0 { fail .Corrupt { what: "duplicate checkpoint protocol" } }
+            readable(p)?
+            image.protocol = p.clone()
         }
         if r.metadata is .Some(m) {
             if image.meta is .Some(_) { fail .Corrupt { what: "duplicate checkpoint metaData" } }
@@ -102,8 +100,9 @@ priv fn seed_checkpoint(rows: Vec<Result<CheckpointRow, Error>>) -> Image fails 
             if !seen.insert(path.clone()) { fail .Corrupt { what: "more than one checkpoint action for the file $path" } }
         }
     }
-    if image.reader == 0 || image.meta is .None { fail .Corrupt { what: "checkpoint lacks protocol or metaData" } }
+    if image.protocol.reader == 0 || image.meta is .None { fail .Corrupt { what: "checkpoint lacks protocol or metaData" } }
     check_mode(image)?
+    check_schema_features(image)?
     note_columns(mut image)?
     image
 }
