@@ -34,6 +34,8 @@ priv fn parse_part(mut parts: Vec<Part>, node: std.json.Cursor, name: str, nulla
         parts.push(Part { name: name.clone(), nullable: nullable, form: .Value, typ: scalar_type(node.as_str()?, name)? })
         return
     }
+    // A container at depth 32 would be the 33rd level.
+    if depth >= 32 { fail Error.Unsupported { what: "oversized nested Delta type" } }
     unique_keys(node)?
     let tag = node.field("type")?.as_str()?
     let form: Form = match tag {

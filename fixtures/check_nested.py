@@ -53,6 +53,32 @@ def check(binary, table):
     print("PASS nested")
 
 
+def check_case(binary, table):
+    """Delta names differ from a file's only in case, at the root and inside a struct, as on a flat table."""
+    log = table / "_delta_log"
+    log.mkdir()
+    data = table / "data.parquet"
+    schema = dict(type="struct", fields=[field("Id", "long"), field("Info", dict(type="struct", fields=[field("X","long")]))])
+    meta = dict(id="case", format=dict(provider="parquet", options={}), partitionColumns=[], configuration={}, schemaString=json.dumps(schema))
+    def write(columns):
+        pq.write_table(pa.table(columns), data)
+        add = dict(path=data.name, size=data.stat().st_size, modificationTime=1, partitionValues={}, dataChange=True)
+        actions = [dict(protocol=dict(minReaderVersion=1,minWriterVersion=2)),dict(metaData=meta),dict(add=add)]
+        (log/"00000000000000000000.json").write_text("".join(json.dumps(a)+"\n" for a in actions))
+    info = pa.array([{"x":4},None,{"x":None}],type=pa.struct([("x",pa.int64())]))
+    write({"id": [1,2,3], "info": info})
+    sql = f'select "Id" as id, "Info"."X" as x from {source(table)} order by 1'
+    query(binary, sql, [dict(id=1,x=4),dict(id=2,x=None),dict(id=3,x=None)])
+    # The exact name wins over one that differs in case. Two that only differ from it are ambiguous.
+    write({"id": [7,8,9], "Id": [1,2,3], "info": info})
+    query(binary, sql, [dict(id=1,x=4),dict(id=2,x=None),dict(id=3,x=None)])
+    write({"id": [1,2,3], "ID": [7,8,9], "info": info})
+    query(binary, sql, error="more than once")
+    print("PASS nested names in another case")
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as temp:
         check(sys.argv[1],Path(temp))
+    with tempfile.TemporaryDirectory() as temp:
+        check_case(sys.argv[1],Path(temp))

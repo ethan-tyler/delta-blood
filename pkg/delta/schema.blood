@@ -178,9 +178,10 @@ priv fn check_no_ntz(schema: str) fails { std.json.Bad, Error } {
 }
 
 /// Only enforce protocol requirements during replay. A later schema can drop
-/// fields whose storage type the reader cannot project.
+/// fields whose storage type the reader cannot project. That includes a type that is
+/// nested too deeply: [[parse_part]] refuses it in the schema of the snapshot that is read.
 priv fn check_nested_ntz(node: std.json.Cursor, depth: u64) fails { std.json.Bad, Error } {
-    if depth > 32 { fail Error.Unsupported { what: "oversized nested Delta type" } }
+    if depth > 32 { return }
     if node.kind()? == .Str {
         if node.as_str()? == "timestamp_ntz" { fail Error.Unsupported { what: "timestamp_ntz without timestampNtz" } }
         return

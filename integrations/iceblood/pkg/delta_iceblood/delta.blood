@@ -218,6 +218,8 @@ priv fn scan_snapshot(root: str, move snapshot: delta.Snapshot, trust_requested:
     if mapped { fields = scan.exact_names(move fields, names)? }
     let t: tabular.Table = scan.source_table(root, fields, [], ids)
     t.strict_roots = !mapped
+    // Unmapped names are logical ones, which Delta resolves without regard to case, as [[tabular.Table.strict_roots]] does.
+    t.fold_names = nested
     for f in fields {
         if !mapped && !(f.typ is .Decimal { .. } | .Timestamp | .TimestampTz | .Binary | .Float | .Double) { continue }
         if f.nested.len() > 0 {

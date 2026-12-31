@@ -24,3 +24,19 @@ test "a retired nested type does not constrain a later projection" {
     replay(mut image, mode_meta("none", current))?
     assert snapshot_of(1, image)?.fields()[0].name == "id"
 }
+
+test "containers nest to 32 levels and a deeper retired type does not block a later snapshot" {
+    let typ: str = "\"long\""
+    for _ in 0..32 { typ = "{\"type\":\"array\",\"containsNull\":true,\"elementType\":$typ}" }
+    let fields = schema_fields(struct_of(["{\"name\":\"a\",\"type\":$typ,\"nullable\":true}"]))?
+    assert fields[0].parts.len() == 33
+    let deeper = "{\"type\":\"array\",\"containsNull\":true,\"elementType\":$typ}"
+    let over = struct_of(["{\"name\":\"a\",\"type\":$deeper,\"nullable\":true}"])
+    let refused: Option<Vec<Field>> = try schema_fields(over)
+    assert refused is .None
+    let image = seeded()
+    replay(mut image, mode_meta("none", over))?
+    assert (try snapshot_of(0, image)) is .Err(.Unsupported { what: "oversized nested Delta type" })
+    replay(mut image, mode_meta("none", struct_of(["{\"name\":\"id\",\"type\":\"long\",\"nullable\":true}"])))?
+    assert snapshot_of(1, image)?.fields()[0].name == "id"
+}

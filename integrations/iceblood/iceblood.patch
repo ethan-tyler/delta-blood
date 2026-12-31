@@ -518,10 +518,48 @@ index 8133926..0460a58 100644
      /// for requests that change nothing.
      pub first_wait_ms: u64 = 0,
 diff --git a/pkg/scan/exact.blood b/pkg/scan/exact.blood
-index ff150ab..68675e6 100644
+index ff150ab..96b1a36 100644
 --- a/pkg/scan/exact.blood
 +++ b/pkg/scan/exact.blood
-@@ -101,13 +101,15 @@ priv fn exact_leaves(meta: parquet.FileMetaData, spec: ScanSpec, df: DataFile, e
+@@ -39,8 +39,9 @@ priv fn physical_name(names: Map<i32, str>, id: i32, field: str) -> str fails {
+     name
+ }
+ 
+-/// Raw names, before plain files disambiguate duplicates or fold case.
+-priv fn exact_index(schema: Vec<parquet.SchemaElement>, es: Vec<Element>) -> Map<str, Option<u64>> {
++/// Raw names, before plain files disambiguate duplicates or fold case. With `fold`, also the names in lower case
++/// under keys that start with `~`, which no raw key does.
++priv fn exact_index(schema: Vec<parquet.SchemaElement>, es: Vec<Element>, fold: bool = false) -> Map<str, Option<u64>> {
+     let index: Map<str, Option<u64>> = Map.new()
+     for parent in 0..es.len() {
+         let k: u64 = parent + 1
+@@ -48,6 +49,11 @@ priv fn exact_index(schema: Vec<parquet.SchemaElement>, es: Vec<Element>) -> Map
+             let key: str = "$parent:${schema[k].name}"
+             let hit: Option<u64> = if index.contains(key) { .None } else { .Some(k) }
+             index.insert(move key, hit)
++            if fold {
++                let low: str = "~$parent:${std.text.lower(schema[k].name)}"
++                let other: Option<u64> = if index.contains(low) { .None } else { .Some(k) }
++                index.insert(move low, other)
++            }
+             k += es[k].size
+         }
+     }
+@@ -56,7 +62,12 @@ priv fn exact_index(schema: Vec<parquet.SchemaElement>, es: Vec<Element>) -> Map
+ 
+ priv fn exact_child(index: Map<str, Option<u64>>, parent: u64, name: str) -> Result<Option<u64>, str> {
+     match index.lookup("$parent:$name") {
+-        .None => .Ok(.None),
++        // The exact name wins. Only an index that folds has these keys.
++        .None => match index.lookup("~$parent:${std.text.lower(name)}") {
++            .None => .Ok(.None),
++            .Some(.None) => .Err("has more than one field named $name"),
++            .Some(hit) => .Ok(hit),
++        },
+         .Some(.None) => .Err("has more than one field named $name"),
+         .Some(hit) => .Ok(hit),
+     }
+@@ -101,13 +112,15 @@ priv fn exact_leaves(meta: parquet.FileMetaData, spec: ScanSpec, df: DataFile, e
          let col: view Column = spec.columns[c]
          if col.physical.len() == 0 || col.nested.len() > 0 || c < df.same.len() && df.same[c] { continue }
          match exact_element(meta.schema, es, index, col.physical) {
@@ -750,13 +788,62 @@ index 07ed6cf..f997d0d 100644
      if !((sooner || counting) && opens) && share && s.memory < memory && s.ready.len() > 0 && going < max_going {
          if !slow || wide || s.ready[top].places.0 <= edge {
 diff --git a/pkg/scan/spec.blood b/pkg/scan/spec.blood
-index 2b68f65..496391b 100644
+index 7c55a88..8ff4848 100644
 --- a/pkg/scan/spec.blood
 +++ b/pkg/scan/spec.blood
-@@ -842,4 +842,6 @@ priv const TAIL: u64 = 262_144
+@@ -240,6 +240,8 @@ pub struct ScanSpec {
+     pub parquet_types: Vec<(u64, Vec<tabular.ParquetType>)> = [],
+     /// Restricted fields must be unique primitive roots, matched by name.
+     pub strict_roots: bool = false,
++    /// See [[tabular.Table.fold_names]].
++    pub fold_names: bool = false,
+     pub columns: Vec<Column>,
+     pub ranges: Vec<IntRange>,
+     pub members: Vec<Members> = [],
+@@ -843,6 +845,8 @@ priv const TAIL: u64 = 262_144
+ 
  @derive(Copy, Eq)
  pub struct ScanOptions {
 +    /// Single-file metadata replay needs one sink and one unit in flight, even on a shared pool.
 +    pub serial_rows: bool = false,
      pub workers: u64 = 4,
      /// Bytes of fetched data that may wait in memory.
+     pub memory: u64 = 536_870_912,
+diff --git a/pkg/scan/table.blood b/pkg/scan/table.blood
+index 15745a4..76a0e99 100644
+--- a/pkg/scan/table.blood
++++ b/pkg/scan/table.blood
+@@ -442,6 +442,7 @@ priv fn bind(move given: ScanSpec, t: tabular.Table) -> ScanSpec fails { ScanErr
+     }
+     add_parts(mut out)
+     out.strict_roots = t.strict_roots
++    out.fold_names = t.fold_names
+     out.parquet_types = []
+     if t.parquet_types.len() > 0 {
+         let rules: Map<i32, u64> = Map.new()
+diff --git a/pkg/scan/unit.blood b/pkg/scan/unit.blood
+index bb09b69..7f4ebb3 100644
+--- a/pkg/scan/unit.blood
++++ b/pkg/scan/unit.blood
+@@ -388,7 +388,7 @@ priv fn resolve_checked(meta: parquet.FileMetaData, df: DataFile, spec: ScanSpec
+         leaf += 1
+     }
+     let es: Vec<Element> = if needs_paths(spec) { elements_of(meta.schema) } else { [] }
+-    let index: Map<str, Option<u64>> = exact_index(meta.schema, es)
++    let index: Map<str, Option<u64>> = exact_index(meta.schema, es, spec.fold_names)
+     let error: Option<(u64, str)> = exact_leaves(meta, spec, df, es, index, mut out)
+     match_loosely(meta, spec, mut out)
+     if error is .None && spec.strict_roots && spec.parquet_types.len() > 0 && df.format == .Parquet { error = resolve_roots(meta, df, spec, mut out) }
+diff --git a/pkg/tabular/table.blood b/pkg/tabular/table.blood
+index 7bb8c2b..ebd001d 100644
+--- a/pkg/tabular/table.blood
++++ b/pkg/tabular/table.blood
+@@ -162,6 +162,8 @@ pub struct Table {
+     pub parquet_types: Vec<(i32, Vec<ParquetType>)> = [],
+     /// Restricted fields must be unique primitive roots, matched by name.
+     pub strict_roots: bool = false,
++    /// A physical name that no field of its parent has exactly finds the one field that differs from it only in case.
++    pub fold_names: bool = false,
+     /// What iceblood holds its own writes to: keys and conditions.
+     pub rules: Vec<Rule> = [],
+     /// Indexes for lookups by value, in the order of their names.
