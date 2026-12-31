@@ -65,6 +65,7 @@ if __name__ == "__main__":
                .config("spark.sql.shuffle.partitions", "2")
                .config("spark.databricks.delta.snapshotPartitions", "2")
                .config("spark.ui.enabled", "false").getOrCreate())
+    session.sparkContext.setLogLevel("WARN")
     try:
         with TemporaryDirectory() as tmp:
             for fmt, cases in [("json", ["dv", "nested", "v2", "both"]), ("parquet", ["v2", "both"])]:
@@ -72,6 +73,6 @@ if __name__ == "__main__":
                 if fmt == "parquet":
                     session.conf.set("spark.databricks.delta.checkpoint.partSize", "1")
                 for case in cases:
-                    exercise(session, args.binary.resolve(), Path(tmp).resolve() / f"{case}-{fmt}", case, fmt)
+                    exercise(session, str(args.binary.resolve()), Path(tmp).resolve() / f"{case}-{fmt}", case, fmt)
     finally:
         session.stop()
