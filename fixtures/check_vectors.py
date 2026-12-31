@@ -51,12 +51,21 @@ def check(binary, table):
             query(binary, f"select id from {scan} where id>=3 order by id limit 2", [{"id":i} for i in expected if i>=3][:2], without=without)
     trusted = source(table).replace(")", ", trust_log_stats => true)")
     query(binary, f"select count(*) as n from {trusted}", [{"n":6}])
+    path.write_bytes(b"\x02"+blob[1:])
+    query(binary, f"select count(*) from {source(table)}", error="deletion vector file version")
     path.write_bytes(blob[:-1]+bytes([blob[-1]^1]))
     query(binary, f"select count(*) from {source(table)}", error="checksum")
     path.write_bytes(blob)
     for dv in [dict(inline,cardinality=2),dict(inline,pathOrInlineDv=z85(bitmap([0,1,10])))]:
         commit(3, dict(remove=dict(path=data.name, deletionVector=stored, dataChange=True)), dict(add=dict(add, deletionVector=dv)))
         query(binary, f"select count(*) from {source(table)}")
+    # A canonical empty inline descriptor still identifies a different logical file.
+    empty = dict(storageType="i", pathOrInlineDv="", sizeInBytes=0, cardinality=0)
+    commit(3, dict(remove=dict(path=data.name, deletionVector=stored, dataChange=True)),
+           dict(add=dict(add, deletionVector=empty)))
+    query(binary, f"select count(*) as n, sum(id) as s from {source(table)}", [{"n":10,"s":45}])
+    commit(4, dict(remove=dict(path=data.name, deletionVector=empty, dataChange=True)))
+    query(binary, f"select count(*) as n from {source(table)}", [{"n":0}])
     print("PASS Delta vectors")
 
 
