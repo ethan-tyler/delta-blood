@@ -130,6 +130,7 @@ priv fn checkpoint_row(r: Vec<scan.Cell>) -> delta.CheckpointRow fails { delta.E
 
 /// The scan forks empty sinks even with one worker. Reserve only in the sink that receives rows.
 priv struct CheckpointSink {
+    priv root: str,
     priv base: delta.LogEntry,
     priv estimate: u64,
     priv state: delta.CheckpointReplay,
@@ -137,8 +138,8 @@ priv struct CheckpointSink {
     priv unordered: bool = false,
 }
 
-priv fn checkpoint_sink(base: delta.LogEntry, estimate: u64) -> CheckpointSink {
-    CheckpointSink { base: base, estimate: estimate, state: delta.begin_checkpoint(base, 0) }
+priv fn checkpoint_sink(base: delta.LogEntry, estimate: u64, root: str) -> CheckpointSink {
+    CheckpointSink { root: root.clone(), base: base, estimate: estimate, state: delta.begin_checkpoint(base, 0) }
 }
 
 impl scan.Sink<Vec<tabular.Field>> for CheckpointSink {
@@ -148,7 +149,7 @@ impl scan.Sink<Vec<tabular.Field>> for CheckpointSink {
         for (place, cells) in move scan.row_cells(fields, b, names) {
             let (file, row) = scan.split_place(place)
             if file != 0 || row != s.count { s.unordered = true; return }
-            if s.count == 0 { s.state = delta.begin_checkpoint(s.base, s.estimate) }
+            if s.count == 0 { s.state = delta.begin_checkpoint_at(s.base, s.estimate, s.root) }
             rows.push(try checkpoint_row(cells))
             s.count += 1
             // A projected row can carry a whole vector descriptor. Bound the
@@ -161,7 +162,7 @@ impl scan.Sink<Vec<tabular.Field>> for CheckpointSink {
         if rows.len() > 0 { s.state.feed(rows) }
     }
 
-    fn fork(s: Self) -> Self { checkpoint_sink(s.base, s.estimate) }
+    fn fork(s: Self) -> Self { checkpoint_sink(s.base, s.estimate, s.root) }
 
     fn merge(mut s: Self, move other: Self, mut _names: Vec<parquet.StrTable>, move _theirs: Vec<parquet.StrTable>) {
         if other.unordered { s.unordered = true }
@@ -172,12 +173,26 @@ impl scan.Sink<Vec<tabular.Field>> for CheckpointSink {
 }
 
 /// Keep the pinned URL for both reads. No state escapes a failed or incomplete scan.
-priv fn checkpoint_rows(root: str, found: objstore.Found, pool: objstore.Pool) -> u64
+priv fn checkpoint_rows(root: str, found: objstore.Found, pool: objstore.Pool, sidecar: bool) -> u64
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { scan.ScanError } {
     let url = found.version_url()
     let files: Vec<scan.PlainFile> = [scan.PlainFile { name: "", url: url.clone(), size: found.size, end: [] }]
     let metadata = scan.read_footers(files, pool)?
     if metadata.len() != 1 || metadata[0].num_rows < 0 { fail corrupt(root, "invalid checkpoint row count") }
+    if sidecar {
+        // Parquet schema elements are in preorder. Skip descendants of each action.
+        let pending: i64 = 0
+        let schema: view Vec<parquet.SchemaElement> = metadata[0].schema
+        for i in 1..schema.len() {
+            if pending == 0 {
+                if schema[i].name != "add" && schema[i].name != "remove" { fail corrupt(root, "non-file action in sidecar") }
+            } else { pending -= 1 }
+            let children = (schema[i].num_children ?? 0).to_i64()
+            if children < 0 { fail corrupt(root, "invalid sidecar schema") }
+            pending += children
+        }
+        if pending != 0 { fail corrupt(root, "incomplete sidecar schema") }
+    }
     metadata[0].num_rows.to_u64()
 }
 
@@ -185,7 +200,7 @@ priv fn parquet_state(root: str, base: delta.LogEntry, found: objstore.Found, po
     sidecar: bool, total: u64, estimate: u64) -> delta.CheckpointReplay
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { scan.ScanError } {
     let fields = checkpoint_fields(root)?
-    let sink = scan.stream_rows<CheckpointSink>(found.version_url(), found.size, fields, pool, checkpoint_sink(base, estimate))?
+    let sink = scan.stream_rows<CheckpointSink>(found.version_url(), found.size, fields, pool, checkpoint_sink(base, estimate, root))?
     if sink.unordered || sink.count != total { fail corrupt(root, "incomplete or unordered checkpoint scan") }
     if sidecar && sink.state.file_actions() != total { fail corrupt(root, "non-file action in sidecar") }
     move sink.state
@@ -199,9 +214,9 @@ priv fn checkpoint_replay(root: str, move segment: delta.Segment, base: delta.Lo
             pool.read_all([found.url.clone()]) catch { e => fail .Store { error: e.clone() } }
         } else { read_commits([found.clone()], pool)? }
         if docs.len() != 1 || docs[0].len() != found.size { fail corrupt(root, "incomplete JSON checkpoint") }
-        delta.json_checkpoint(base, docs[0]) catch { e => fail translated(root, e) }
+        delta.json_checkpoint_at(base, docs[0], root) catch { e => fail translated(root, e) }
     } else {
-        let count = checkpoint_rows(root, found, pool)?
+        let count = checkpoint_rows(root, found, pool, false)?
         parquet_state(root, base, found, pool, false, count, count)?
     }
     let refs = state.sidecars() catch { e => fail translated(root, e) }
@@ -220,7 +235,7 @@ priv fn checkpoint_replay(root: str, move segment: delta.Segment, base: delta.Lo
         if end.size != d.size.to_u64() { fail corrupt(root, "incorrect sidecar size") }
         if !objstore.is_local(root) && end.tag.len() == 0 { fail unsupported(root, "sidecar without strong ETag") }
         let file = objstore.Found { url: url.clone(), size: end.size, changed: .None, tag: end.tag.clone() }
-        let count = checkpoint_rows(root, file, pool)?
+        let count = checkpoint_rows(root, file, pool, true)?
         estimate = std.num.min(1_048_576, estimate + count)
         inputs.push((move file, count))
     }

@@ -45,11 +45,20 @@ def run(binary, parent, suffix):
     sql = f"select sum(amount) as total from {source(table)}"
     query(binary,sql,[{"total":330}])
     query(binary,f"select sum(amount) as total from {source(table,1)}",[{"total":350}])
-    for broken in [top[1:],top+[top[-1]],top+[top[0]],[{"checkpointMetadata":{"version":0}}]+top[1:],
+    qualified = {"sidecar":dict(top[-1]["sidecar"],path=file.as_uri())}
+    write(top[:-1]+[qualified])
+    query(binary,sql,[{"total":330}])
+    foreign = {"sidecar":dict(top[-1]["sidecar"],path=(parent/file.name).as_uri())}
+    for broken in [top+[qualified],top[:-1]+[foreign],top[1:],top+[top[-1]],top+[top[0]],[{"checkpointMetadata":{"version":0}}]+top[1:],
                    top[:-1]+[{"sidecar":dict(top[-1]["sidecar"],path="%2e%2e%2fx.parquet")}],
                    top[:-1]+[{"sidecar":dict(top[-1]["sidecar"],sizeInBytes=10)}]]:
         write(broken)
         query(binary,sql)
+    write(top)
+    mixed = pq.read_table(file).append_column("txn", [{"appId":"test","version":1}])
+    pq.write_table(mixed, file)
+    write(top[:-1]+[{"sidecar":dict(top[-1]["sidecar"],sizeInBytes=file.stat().st_size)}])
+    query(binary,sql,error="non-file action")
     write(top)
     file.unlink()
     query(binary,sql)

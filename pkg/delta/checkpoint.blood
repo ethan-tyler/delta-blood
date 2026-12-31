@@ -146,6 +146,7 @@ priv fn finish_checkpoint(move image: Image) -> Image fails { Error } {
 /// Incremental projection of a checkpoint or one of its sidecars. Batches must follow physical
 /// row order. A failed batch poisons the builder, even if its caller keeps feeding.
 pub struct CheckpointReplay {
+    priv root: str,
     priv entry: LogEntry,
     priv metadata_seen: bool = false,
     priv references: Vec<Sidecar> = [],
@@ -158,8 +159,12 @@ pub struct CheckpointReplay {
 
 /// The estimate is only a reservation hint. It never limits the number of rows.
 pub fn begin_checkpoint(entry: LogEntry, estimate: u64) -> CheckpointReplay {
+    begin_checkpoint_at(entry, estimate, "")
+}
+
+pub fn begin_checkpoint_at(entry: LogEntry, estimate: u64, root: str) -> CheckpointReplay {
     let n = checkpoint_capacity(estimate)
-    CheckpointReplay { entry: entry, image: Image { live: Map.with_capacity(n) }, seen: Set.with_capacity(n) }
+    CheckpointReplay { root: root.clone(), entry: entry, image: Image { live: Map.with_capacity(n) }, seen: Set.with_capacity(n) }
 }
 
 pub fn CheckpointReplay.feed(mut s: CheckpointReplay, rows: Vec<Result<CheckpointRow, Error>>) {
