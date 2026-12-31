@@ -33,6 +33,7 @@ pub struct CheckpointRow {
     pub add: Option<CheckpointAdd> = .None,
     pub remove: Option<str> = .None,
     pub deletion_vector_present: bool = false,
+    pub vector: Option<Vector> = .None,
     pub sidecar_present: bool = false,
     pub checkpoint_metadata_present: bool = false,
 }
@@ -98,6 +99,8 @@ priv fn append_checkpoint(mut image: Image, mut seen: Set<str>, rows: Vec<Result
             (if r.add is .Some(_) { 1u64 } else { 0 }) +
             (if r.remove is .Some(_) { 1u64 } else { 0 })
         validate_checkpoint_row(actions, r.deletion_vector_present, r.sidecar_present || r.checkpoint_metadata_present)?
+        if r.vector is .Some(_) { image.checkpoint_vector = true }
+        if r.vector is .Some(_) && r.add is .None && r.remove is .None { fail .Corrupt { what: "orphan checkpoint vector" } }
         if r.protocol is .Some(p) {
             if image.protocol.reader != 0 { fail .Corrupt { what: "duplicate checkpoint protocol" } }
             readable(p)?
@@ -111,7 +114,10 @@ priv fn append_checkpoint(mut image: Image, mut seen: Set<str>, rows: Vec<Result
             let path: str = file_identity(a.path)?
             if a.size < 0 { fail .Corrupt { what: "negative checkpoint file size" } }
             unique_pairs(a.partition_values, "partitionValues")?
-            if !seen.insert(path.clone()) { fail .Corrupt { what: "more than one checkpoint action for the file $path" } }
+            let identity = if r.vector is .Some(d) { "$path\0${d.key}" } else { path.clone() }
+            if !seen.insert(move identity) { fail .Corrupt { what: "more than one checkpoint action for the file $path" } }
+            if image.live.contains(path) { fail .Corrupt { what: "multiple active vectors on $path" } }
+            if r.vector is .Some(d) { image.vectors.insert(path.clone(), d.clone()) }
             image.live.insert(move path, RawFile {
                 size: a.size.to_u64(), partition: a.partition_values.clone(),
                 num_records: if a.stats is .Some(s) { physical_count(s) } else { .None },
@@ -119,13 +125,15 @@ priv fn append_checkpoint(mut image: Image, mut seen: Set<str>, rows: Vec<Result
         }
         if r.remove is .Some(raw) {
             let path: str = file_identity(raw)?
-            if !seen.insert(path.clone()) { fail .Corrupt { what: "more than one checkpoint action for the file $path" } }
+            let identity = if r.vector is .Some(d) { "$path\0${d.key}" } else { path.clone() }
+            if !seen.insert(move identity) { fail .Corrupt { what: "more than one checkpoint action for the file $path" } }
         }
     }
 }
 
 priv fn finish_checkpoint(move image: Image) -> Image fails { Error } {
     if image.protocol.reader == 0 || image.meta is .None { fail .Corrupt { what: "checkpoint lacks protocol or metaData" } }
+    if image.checkpoint_vector && !declared(image.protocol, "deletionVectors") { fail .Corrupt { what: "undeclared checkpoint vector" } }
     check_mode(image)?
     check_schema_features(image)?
     note_columns(mut image)?

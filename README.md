@@ -28,13 +28,14 @@ Iceblood also accepts `read_delta` with the same options. Use `delta_scan` for S
 ## Supported tables
 
 - Local tables with immutable files, JSON commits, and classic single-file Parquet checkpoints.
-- Delta reader 1, reader 2 with flat `name` mapping, and reader 3 with writer 7. Reader 3 requires both feature arrays. The supported reader features are `columnMapping` and `timestampNtz`, individually or together. Both arrays may be empty. Each reader feature must also appear in the writer list.
+- Delta reader 1, reader 2 with flat `name` mapping, and reader 3 with writer 7. Reader 3 requires both feature arrays. The supported reader features are `columnMapping`, `timestampNtz` and `deletionVectors`. Both arrays may be empty. Each reader feature must also appear in the writer list.
 - Flat `long`, `integer`, `string`, `boolean`, `date`, and `decimal(p,s)` columns. Decimal data requires matching Parquet precision and scale, up to 38 digits. Iceblood returns `DOUBLE` for `AVG` and division.
 - Nonpartition `timestamp` (UTC instant) and `timestamp_ntz` (wall time) require Parquet INT64 with a logical TIMESTAMP MICROS annotation and the corresponding UTC adjustment flag. Only `timestamp_ntz` requires the `timestampNtz` feature. INT96 and legacy-only annotations are unsupported.
 - Nonpartition `binary`, `float` and `double` require unannotated BYTE_ARRAY, FLOAT and DOUBLE respectively. The reader ignores Delta log bounds for these types and both timestamp types.
 - Experimental S3, R2 and Microsoft Fabric OneLake reads require `immutable => true` and credentials scoped to the table root. Keep referenced objects under immutable keys and use a new root when rebuilding a table. The bundled tests exercise all three on loopback.
+- Experimental portable deletion vectors, inline (`i`) or stored under the table root by UUID (`u`). Absolute paths and legacy bitmap formats are unsupported. The adapter validates vector counts and positions and disables trusted statistics for snapshots with active vectors. Standalone callers must apply `Snapshot.vector(file.path)` to physical rows before filtering or counting.
 
-Deletion vectors, `id` mapping, nested schemas, timestamp travel, and V2 or multipart checkpoints are outside the supported scope.
+`id` mapping, nested schemas, timestamp travel, and V2 or multipart checkpoints are outside the supported scope.
 
 Counts and pruning bounds from the Delta log are off by default. Set `trust_log_stats => true` only when you trust the publisher’s counts and bounds. Inaccurate statistics can change query results.
 

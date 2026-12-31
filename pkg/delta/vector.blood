@@ -1,0 +1,68 @@
+/// Delta deletion vector descriptors. Keep the bitmap in its portable wire format.
+namespace delta
+
+@derive(Eq, Show)
+pub struct Vector {
+    pub key: str,
+    pub path: str,
+    pub offset: u64,
+    pub size: u64,
+    pub count: u64,
+    pub inline: Vec<u8>,
+}
+
+priv const Z85: str = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.-:+=^!/*?&<>()[]{}@%$#"
+
+priv fn unbase85(s: str, size: u64) -> Vec<u8> fails { Error } {
+    if s.len() != (size + 3) / 4 * 5 { fail .Corrupt { what: "Delta vector encoding length" } }
+    let out: Vec<u8> = []
+    let n: u64 = 0
+    for i in 0..s.len() {
+        let digit: u64 = for k in 0..85u64 {
+            if Z85.byte(k) == s.byte(i) { break k }
+        } else { fail .Corrupt { what: "Delta vector encoding" } }
+        n = n * 85 + digit
+        if i % 5 != 4 { continue }
+        if n > 4294967295 { fail .Corrupt { what: "Delta vector encoding overflow" } }
+        for shift in [24u64, 16, 8, 0] {
+            let b = ((n >> shift) & 255).to_u8()
+            if out.len() < size { out.push(b) }
+            else if b != 0 { fail .Corrupt { what: "Delta vector padding" } }
+        }
+        n = 0
+    }
+    out
+}
+
+/// Only the table-relative UUID and inline forms stay within the table's storage scope.
+pub fn vector_descriptor(kind: str, value: str, offset: Option<i64>, size: i64, count: i64) -> Vector fails { Error } {
+    let at = offset ?? 0
+    if size < 0 || size > 2147483647 || count < 0 || at < 0 || at > 2147483647 { fail .Corrupt { what: "Delta vector dimensions" } }
+    let key = if offset is .Some(_) { "$kind$value@$at" } else { "$kind$value" }
+    let path: str = ""
+    let bytes: Vec<u8> = []
+    if kind == "u" {
+        if value.len() < 20 { fail .Corrupt { what: "short Delta vector UUID" } }
+        let cut = value.len() - 20
+        for b in std.bytes.of_str(value) { if b >= 128 { fail .Unsupported { what: "non-ASCII vector prefix" } } }
+        if cut > 0 {
+            let prefix = file_identity(value[0..cut])?
+            if prefix.contains("/") || prefix.contains("?") || prefix.contains("#") { fail .Unsupported { what: "Delta vector prefix" } }
+            path = "$prefix/"
+        }
+        let hex = std.enc.hex_str(unbase85(value[cut..value.len()], 16)?)
+        path.push("deletion_vector_${hex[0..8]}-${hex[8..12]}-${hex[12..16]}-${hex[16..20]}-${hex[20..32]}.bin")
+    } else if kind == "i" {
+        if offset is .Some(_) { fail .Corrupt { what: "inline vector offset" } }
+        bytes = unbase85(value, size.to_u64())?
+    } else { fail .Unsupported { what: "Delta vector storage $kind" } }
+    Vector { key: move key, path: move path, offset: at.to_u64(), size: size.to_u64(), count: count.to_u64(), inline: move bytes }
+}
+
+priv fn read_vector(v: std.json.Cursor) -> Option<Vector> fails { std.json.Bad, Error } {
+    let .Some(d) = v.opt_field("deletionVector")? else { return .None }
+    unique_keys(d)?
+    let offset: Option<i64> = if d.opt_field("offset")? is .Some(o) { .Some(o.as_i64()?) } else { .None }
+    .Some(vector_descriptor(d.field("storageType")?.as_str()?, d.field("pathOrInlineDv")?.as_str()?, offset,
+        d.field("sizeInBytes")?.as_i64()?, d.field("cardinality")?.as_i64()?)?)
+}

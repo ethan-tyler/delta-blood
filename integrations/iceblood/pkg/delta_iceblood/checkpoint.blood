@@ -20,11 +20,11 @@ priv fn checkpoint_fields(root: str) -> Vec<tabular.Field> fails { scan.ScanErro
         "{\"id\":17,\"name\":\"path\",\"type\":\"string\"}",
         ",{\"id\":18,\"name\":\"size\",\"type\":\"long\"}",
         ",{\"id\":19,\"name\":\"partitionValues\",\"type\":{\"type\":\"map\",\"key-id\":20,\"key\":\"string\",\"value-id\":21,\"value\":\"string\",\"value-required\":false}}",
-        ",{\"id\":22,\"name\":\"deletionVector\",\"type\":{\"type\":\"struct\",\"fields\":[{\"id\":23,\"name\":\"storageType\",\"type\":\"string\"}]}},",
+        ",{\"id\":22,\"name\":\"deletionVector\",\"type\":{\"type\":\"struct\",\"fields\":[{\"id\":23,\"name\":\"storageType\",\"type\":\"string\"},{\"id\":40,\"name\":\"pathOrInlineDv\",\"type\":\"string\"},{\"id\":41,\"name\":\"offset\",\"type\":\"int\"},{\"id\":42,\"name\":\"sizeInBytes\",\"type\":\"int\"},{\"id\":43,\"name\":\"cardinality\",\"type\":\"long\"}]}},",
         "{\"id\":37,\"name\":\"stats\",\"type\":\"string\"}]}}",
         ",{\"id\":24,\"name\":\"remove\",\"type\":{\"type\":\"struct\",\"fields\":[",
         "{\"id\":25,\"name\":\"path\",\"type\":\"string\"}",
-        ",{\"id\":26,\"name\":\"deletionVector\",\"type\":{\"type\":\"struct\",\"fields\":[{\"id\":27,\"name\":\"storageType\",\"type\":\"string\"}]}}]}}",
+        ",{\"id\":26,\"name\":\"deletionVector\",\"type\":{\"type\":\"struct\",\"fields\":[{\"id\":27,\"name\":\"storageType\",\"type\":\"string\"},{\"id\":44,\"name\":\"pathOrInlineDv\",\"type\":\"string\"},{\"id\":45,\"name\":\"offset\",\"type\":\"int\"},{\"id\":46,\"name\":\"sizeInBytes\",\"type\":\"int\"},{\"id\":47,\"name\":\"cardinality\",\"type\":\"long\"}]}}]}}",
         ",{\"id\":28,\"name\":\"sidecar\",\"type\":{\"type\":\"struct\",\"fields\":[",
         "{\"id\":29,\"name\":\"path\",\"type\":\"string\"}]}}",
         ",{\"id\":30,\"name\":\"checkpointMetadata\",\"type\":{\"type\":\"struct\",\"fields\":[",
@@ -95,12 +95,20 @@ priv fn checkpoint_add(c: scan.Cell) -> delta.CheckpointAdd fails { delta.Error 
     delta.CheckpointAdd { path: move path, size: size, partition_values: move partition, stats: move stats }
 }
 
+priv fn checkpoint_vector(c: scan.Cell) -> Option<delta.Vector> fails { delta.Error } {
+    if c.is_null() { return .None }
+    let .Some(size) = c.field(3).int() else { fail .Corrupt { what: "missing vector size" } }
+    let .Some(count) = c.field(4).int() else { fail .Corrupt { what: "missing vector cardinality" } }
+    if !c.field(2).is_null() && c.field(2).int() is .None { fail .Corrupt { what: "invalid vector offset" } }
+    .Some(delta.vector_descriptor(checkpoint_text(c.field(0), "storageType")?, checkpoint_text(c.field(1), "pathOrInlineDv")?, c.field(2).int(), size, count)?)
+}
+
 priv fn checkpoint_row(r: Vec<scan.Cell>) -> delta.CheckpointRow fails { delta.Error } {
     if r.len() != 6 { fail .Corrupt { what: "invalid checkpoint row" } }
     let sidecar: bool = !r[4].is_null()
     let metadata: bool = !r[5].is_null()
     let dv: bool = !r[2].field(3).is_null() || !r[3].field(1).is_null()
-    if sidecar || metadata || dv {
+    if sidecar || metadata {
         // These markers take precedence within the row even if their payloads cannot be decoded.
         return delta.CheckpointRow { deletion_vector_present: dv, sidecar_present: sidecar, checkpoint_metadata_present: metadata }
     }
@@ -108,6 +116,7 @@ priv fn checkpoint_row(r: Vec<scan.Cell>) -> delta.CheckpointRow fails { delta.E
     for c in r { if !c.is_null() { actions += 1 } }
     if actions > 1 { fail .Corrupt { what: "multiple actions in one checkpoint row" } }
     delta.CheckpointRow {
+        vector: if r[2].is_null() { checkpoint_vector(r[3].field(1))? } else { checkpoint_vector(r[2].field(3))? },
         protocol: if r[0].is_null() { .None } else { .Some(checkpoint_protocol(r[0])?) },
         metadata: if r[1].is_null() { .None } else { .Some(checkpoint_meta(r[1])?) },
         add: if r[2].is_null() { .None } else { .Some(checkpoint_add(r[2])?) },
@@ -138,8 +147,14 @@ impl scan.Sink<Vec<tabular.Field>> for CheckpointSink {
             if s.count == 0 { s.state = delta.begin_checkpoint(s.base, s.estimate) }
             rows.push(try checkpoint_row(cells))
             s.count += 1
+            // A projected row can carry a whole vector descriptor. Bound the
+            // temporary projection independently of the scan batch size.
+            if rows.len() == 256 {
+                s.state.feed(rows)
+                rows.clear()
+            }
         }
-        s.state.feed(rows)
+        if rows.len() > 0 { s.state.feed(rows) }
     }
 
     fn fork(s: Self) -> Self { checkpoint_sink(s.base, s.estimate) }

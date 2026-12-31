@@ -89,7 +89,15 @@ pub fn Delta.list(d: Delta, t: tabular.Table, want: scan.Demand, _pool: objstore
             e.pruning_bounds = [(t.fields[i].id, lo, hi) for (i, lo, hi) in d.snapshot.pruning_bounds(f, columns)]
         }
         e.unwanted = !want.allows(t, e)
-        out.push(move e)
+        if d.snapshot.vector(f.path) is .Some(v) {
+            let deletion = if v.path.len() == 0 {
+                scan.inline_vector(e, std.enc.base64_str(tabular.framed_vector(v.inline), .Standard), v.count, true)
+            } else {
+                scan.stored_vector(e, "${d.root}/${v.path}", v.offset, v.size + 8, v.count, true)
+            }
+            out.push(move e)
+            out.push(move deletion)
+        } else { out.push(move e) }
     }
     out
 }
@@ -142,7 +150,7 @@ priv fn representations(typ: tabular.Type) -> Vec<tabular.ParquetType> {
     }
 }
 
-priv fn scan_snapshot(root: str, move snapshot: delta.Snapshot, trust_log_stats: bool) -> scan.OpenTable<Delta> fails { scan.ScanError } {
+priv fn scan_snapshot(root: str, move snapshot: delta.Snapshot, trust_requested: bool) -> scan.OpenTable<Delta> fails { scan.ScanError } {
     let logical: Vec<delta.Field> = snapshot.fields()
     let fields: Vec<tabular.Field> = []
     for i in 0..logical.len() {
@@ -172,6 +180,13 @@ priv fn scan_snapshot(root: str, move snapshot: delta.Snapshot, trust_log_stats:
         t.parquet_types.push((f.id, move allowed))
     }
     let active: Vec<delta.File> = snapshot.files()
+    let trust_log_stats = trust_requested
+    for f in active {
+        if snapshot.vector(f.path) is .Some(v) {
+            trust_log_stats = false
+            bytes += 192 + v.key.len() + v.path.len() + v.inline.len()
+        }
+    }
     let remaining: u64 = std.i64.MAX.to_u64()
     let counts_fit: bool = if trust_log_stats {
         for f in active {
