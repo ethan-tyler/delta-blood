@@ -56,7 +56,8 @@ def check(binary, table):
     path.write_bytes(blob[:-1]+bytes([blob[-1]^1]))
     query(binary, f"select count(*) from {source(table)}", error="checksum")
     path.write_bytes(blob)
-    for dv in [dict(inline,cardinality=2),dict(inline,pathOrInlineDv=z85(bitmap([0,1,10])))]:
+    # A cardinality on either side of the bitmap's own count is refused.
+    for dv in [dict(inline,cardinality=2),dict(inline,cardinality=4),dict(inline,pathOrInlineDv=z85(bitmap([0,1,10])))]:
         commit(3, dict(remove=dict(path=data.name, deletionVector=stored, dataChange=True)), dict(add=dict(add, deletionVector=dv)))
         query(binary, f"select count(*) from {source(table)}")
     # A canonical empty inline descriptor still identifies a different logical file.

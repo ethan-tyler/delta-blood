@@ -58,3 +58,12 @@ jobs:
         run: |
           time integrations/iceblood/iceblood.sh test "$RUNNER_TEMP/iceblood"
           du -sh "$RUNNER_TEMP/iceblood/iceblood"
+      - name: Exercise modern Delta tables through SQL
+        if: runner.os == 'Linux'
+        run: |
+          python3 -m venv "$RUNNER_TEMP/fixture-env"
+          python="$RUNNER_TEMP/fixture-env/bin/python"
+          "$python" -m pip install --require-hashes --only-binary=:all: -r fixtures/requirements.txt
+          for suite in vectors; do
+            "$python" "fixtures/check_${suite}.py" "$RUNNER_TEMP/iceblood/iceblood"
+          done

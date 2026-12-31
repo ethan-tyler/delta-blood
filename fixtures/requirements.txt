@@ -1,0 +1,7 @@
+# The SQL fixture suites that CI runs. Install with: pip install --require-hashes --only-binary=:all: -r fixtures/requirements.txt
+# The digests are those of the wheels on PyPI for CPython 3.12 and 3.13 on Linux x86_64 and macOS ARM64.
+pyarrow==25.0.1 \
+    --hash=sha256:5389cdf79447ed1515c9e31620e6e1e2302249564d603f2ad727d4f6d313e4c3 \
+    --hash=sha256:0befcf816e45a1af33ac775a9970b749e4868a230c7372f0ae5e932bee27039f \
+    --hash=sha256:df961f2e7ae9cf496459259d798652c70625f6c080650d6952f8c04053c58ee9 \
+    --hash=sha256:c7c534ec03c358a76ea3e505e74c1b6aef290af90c444dfd092dbfe23e755b85
