@@ -71,7 +71,7 @@ pub fn open(move calls: Vec<(scan.SourceCall, Option<scan.OpenTable<Delta>>)>, p
             }
         }
         let snapshot: delta.Snapshot = delta.Replay.finish(move replay) catch { e => fail translated(root, e) }
-        out.push(scan_snapshot(root, move snapshot, asked.trust_log_stats)?)
+        out.push(scan_snapshot(root, move snapshot, asked.trust_log_stats, pool)?)
     }
     out
 }
@@ -89,7 +89,9 @@ pub fn Delta.list(d: Delta, t: tabular.Table, want: scan.Demand, _pool: objstore
             e.pruning_bounds = [(t.fields[i].id, lo, hi) for (i, lo, hi) in d.snapshot.pruning_bounds(f, columns)]
         }
         e.unwanted = !want.allows(t, e)
-        if d.snapshot.vector(f.path) is .Some(v) {
+        // Spark's empty inline descriptor has an identity but no bitmap to decode.
+        // A nonempty payload claiming zero rows still requires validation.
+        if d.snapshot.vector(f.path) is .Some(v) && !(v.path.len() == 0 && v.size == 0 && v.count == 0) {
             let deletion = if v.path.len() == 0 {
                 scan.inline_vector(e, std.enc.base64_str(tabular.framed_vector(v.inline), .Standard), v.count, true)
             } else {
@@ -150,7 +152,8 @@ priv fn representations(typ: tabular.Type) -> Vec<tabular.ParquetType> {
     }
 }
 
-priv fn scan_snapshot(root: str, move snapshot: delta.Snapshot, trust_requested: bool) -> scan.OpenTable<Delta> fails { scan.ScanError } {
+priv fn scan_snapshot(root: str, move snapshot: delta.Snapshot, trust_requested: bool, pool: objstore.Pool) -> scan.OpenTable<Delta>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { scan.ScanError } {
     let logical: Vec<delta.Field> = snapshot.fields()
     let fields: Vec<tabular.Field> = []
     for i in 0..logical.len() {
@@ -180,11 +183,22 @@ priv fn scan_snapshot(root: str, move snapshot: delta.Snapshot, trust_requested:
         t.parquet_types.push((f.id, move allowed))
     }
     let active: Vec<delta.File> = snapshot.files()
+    let stored: Set<str> = Set.new()
+    let urls: Vec<str> = []
     let trust_log_stats = trust_requested
     for f in active {
         if snapshot.vector(f.path) is .Some(v) {
+            if v.path.len() > 0 && stored.insert(v.path.clone()) { urls.push("${root}/${v.path}") }
             trust_log_stats = false
             bytes += 192 + v.key.len() + v.path.len() + v.inline.len()
+        }
+    }
+    // The frame checksum does not cover the containing file's format version.
+    if urls.len() > 0 {
+        let ranges = [objstore.Range { off: 0, len: 1 } for _ in urls]
+        let headers = pool.read_many_ranges(urls, ranges) catch { e => fail .Store { error: e.clone() } }
+        for header in headers {
+            if header.len() != 1 || header[0] != 1 { fail corrupt(root, "invalid deletion vector file version") }
         }
     }
     let remaining: u64 = std.i64.MAX.to_u64()
