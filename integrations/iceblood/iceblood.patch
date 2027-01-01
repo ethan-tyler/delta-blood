@@ -325,7 +325,7 @@ index c8de5ff..9e33b16 100644
      n
  }
 diff --git a/pkg/objstore/faults_tests.blood b/pkg/objstore/faults_tests.blood
-index c4118fe..a4850ac 100644
+index c4118fe..537aa89 100644
 --- a/pkg/objstore/faults_tests.blood
 +++ b/pkg/objstore/faults_tests.blood
 @@ -21,6 +21,9 @@ priv enum Deed {
@@ -349,7 +349,7 @@ index c4118fe..a4850ac 100644
      h.push("\r\n")
      let out: Vec<u8> = std.bytes.of_str(h)
      let start: u64 = out.len()
-@@ -1287,3 +1292,88 @@ test "a cut range holds only the weight and bytes of its retry, until the worker
+@@ -1287,3 +1292,105 @@ test "a cut range holds only the weight and bytes of its retry, until the worker
          assert gate_holds(l) == (0, 0)
      }
  }
@@ -411,6 +411,23 @@ index c4118fe..a4850ac 100644
 +    }
 +}
 +
++test "range reads refuse aws-chunked responses" {
++    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sys.Dns.Memory, Pretend } {
++        let l: Loop = Loop.open(start(1), 4)?
++        defer (move l).close()
++        let s: Fake = open_store([])?
++        s.then = .AwsChunked
++        l.submit(1, PLACE, one_read(1000))?
++        assert finish(mut l, mut s)?.status == FAULT_PROTOCOL
++    }
++}
++
++test "calls refuse aws-chunked responses" {
++    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sys.Dns.Memory, Pretend } {
++        assert heard("HTTP/1.1 200 OK\r\nContent-Encoding: aws-chunked\r\nContent-Length: 2\r\n\r\nok", 1)?.status == FAULT_PROTOCOL
++    }
++}
++
 +test "a twin that isn't the end of the object doesn't replace the first answer" {
 +    for after in [0u64, 60_000] {
 +        provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sys.Dns.Memory, Pretend } {
@@ -439,7 +456,7 @@ index c4118fe..a4850ac 100644
 +    }
 +}
 diff --git a/pkg/objstore/head.blood b/pkg/objstore/head.blood
-index c42c789..b64bc18 100644
+index c42c789..9259078 100644
 --- a/pkg/objstore/head.blood
 +++ b/pkg/objstore/head.blood
 @@ -71,6 +71,7 @@ priv struct Head {
@@ -450,22 +467,26 @@ index c42c789..b64bc18 100644
  }
 
  priv const NO_LENGTH: u64 = 0xffff_ffff_ffff_ffff
-@@ -154,7 +155,9 @@ priv fn parse_head(rx: [u8]) -> Option<Head> fails { BadHead } {
-             // `aws-chunked` names the framing of a streaming SigV4 upload, not of the stored bytes. AWS strips it on PUT;
-             // SeaweedFS keeps it and returns it on GET over the plain object (files written by Trino and Spark through the
-             // AWS SDK v2), so the body is identity-coded.
+@@ -151,10 +152,10 @@ priv fn parse_head(rx: [u8]) -> Option<Head> fails { BadHead } {
+             h.chunked = true
+         } else if header_is(line, "content-encoding") {
+             h.gzip = ends_with_word(line, "gzip")
+-            // `aws-chunked` names the framing of a streaming SigV4 upload, not of the stored bytes. AWS strips it on PUT;
+-            // SeaweedFS keeps it and returns it on GET over the plain object (files written by Trino and Spark through the
+-            // AWS SDK v2), so the body is identity-coded.
 -            let plain: bool = ends_with_word(line, "identity") || ends_with_word(line, "aws-chunked")
++            // Recognise aws-chunked here so final_head can refuse it on every read.
 +            let upload: bool = ends_with_word(line, "aws-chunked")
 +            if upload { h.aws_chunked = true }
 +            let plain: bool = ends_with_word(line, "identity") || upload
              if !h.gzip && !plain { fail BadHead {} }
          }
          line_no += 1
-@@ -168,6 +171,8 @@ priv const MAX_INTERIM: u64 = 64
+@@ -168,6 +169,8 @@ priv const MAX_INTERIM: u64 = 64
  priv fn final_head(mut rx: std.bytes.Bytes) -> Option<Head> fails { BadHead } {
      for _ in 0..MAX_INTERIM {
          let h: Head = parse_head(rx.view_of())? ?? { return .None }
-+        // Keep refusing upload framing on reads, even when a store may mean identity.
++        // Refuse SigV4 upload framing even if the store sent plain bytes.
 +        if h.aws_chunked { fail BadHead {} }
          if h.status < 100 || h.status >= 200 { return .Some(h) }
          rx.consume(h.size)
