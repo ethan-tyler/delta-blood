@@ -22,6 +22,7 @@ import sys
 import tarfile
 from tempfile import TemporaryDirectory
 import time
+import urllib.parse
 import urllib.request
 
 import pyarrow as pa
@@ -135,6 +136,13 @@ def check_inventory(specs, designated, undesignated):
                        f"The manifest accounts for {undesignated['count']} with {undesignated['names_sha256']}")
 
 
+def once(pairs):
+    """An object of the manifest, in which JSON would let the last of two equal keys win."""
+    if len(dict(pairs)) != len(pairs):
+        raise Mismatch(f"an object in the manifest has a key twice: {', '.join(key for key, _ in pairs)}")
+    return dict(pairs)
+
+
 def check_manifest(manifest):
     """Nothing that this runner would pass over: no unknown key or area, and no case twice."""
     def keys(what, entry, needed, allowed=frozenset()):
@@ -166,8 +174,10 @@ def answer(binary, sql, mode, names):
     if done.returncode != 0:
         raise Mismatch(f"the statement failed with exit code {done.returncode}", f"{sql}\n{done.stderr.strip()}")
     # Tuples of pairs, so that an object isn't taken for an array and a repeated key isn't lost.
-    # A number with a point keeps its digits, as a double could be close to a wrong decimal. See plain.
-    rows = json.loads(done.stdout, object_pairs_hook=tuple, parse_float=lambda digits: {"decimal": digits})
+    # A number with a point keeps its digits, as a double could be close to a wrong decimal. See plain. So does -0, whose
+    # sign an integer would lose. Any other integer is exact.
+    rows = json.loads(done.stdout, object_pairs_hook=tuple, parse_float=lambda digits: {"decimal": digits},
+                      parse_int=lambda digits: {"decimal": digits} if digits == "-0" else int(digits))
     if not isinstance(rows, list) or not all(isinstance(row, tuple) for row in rows):
         raise Mismatch("the answer isn't an array of objects", f"{sql}\n{done.stdout[:500]}")
     for n, row in enumerate(rows, 1):
@@ -178,11 +188,11 @@ def answer(binary, sql, mode, names):
 def refusal(binary, sql, mode, table, message, files):
     """The CLI ends with 1 if a statement fails. A crash, a usage error or a partial answer isn't a refusal, and neither
     is a failure for another reason: the whole diagnostic is compared. {data file} stands for one of `files`, as the manifest
-    doesn't have DAT's file names, and a table with several may be refused for any of them."""
+    doesn't have DAT's file names, and a table with several live ones may be refused for any of them."""
     done = run(binary, sql, mode)
     if done.returncode != 1 or done.stdout.strip():
         raise Mismatch(f"the statement isn't refused, but ends with exit code {done.returncode}", f"{sql}\n{done.stdout[:500]}{done.stderr.strip()}")
-    possible = [f"iceblood: {message.replace('{table}', table.as_posix()).replace('{data file}', file)}" for file in files or [""]]
+    possible = [f"iceblood: {message.replace('{table}', table.as_posix()).replace('{data file}', file)}" for file in files or ["{data file}"]]
     if done.stderr.strip() not in possible:
         raise Mismatch("unexpected diagnostic", f"{sql}\nexpected {possible!r}\nreceived {done.stderr.strip()!r}")
 
@@ -229,12 +239,22 @@ def plain(value, kind):
 
 
 def received(value, kind):
-    """A value of Iceblood's JSON, in which only a float or double isn't compared as it is written."""
+    """A value of Iceblood's JSON, in which only a float or double isn't compared as it is written. Iceblood has strings for
+    what isn't finite, so a number that only rounding makes infinite, or zero, is wrong."""
     if kind not in {"FLOAT", "DOUBLE"}:
         return value
-    if isinstance(value, dict):
-        return real(value["decimal"], kind)
-    return real(value, kind) if type(value) is int or (isinstance(value, str) and value in {"nan", "inf", "-inf"}) else value
+    if isinstance(value, str) and value in {"nan", "inf", "-inf"}:
+        return real(value, kind)
+    if type(value) is not int and not isinstance(value, dict):
+        return value
+    digits = Decimal(value["decimal"] if isinstance(value, dict) else value)
+    try:
+        result = real(digits, kind)
+    except OverflowError:
+        result = {"real": "inf"}
+    if result["real"] in {"inf", "-inf"} or (float(result["real"]) == 0) != digits.is_zero():
+        raise Mismatch(f"a number is beyond the range of {kind}", str(digits))
+    return result
 
 
 def bag(rows):
@@ -295,6 +315,24 @@ def check_rows(binary, columns, rows, sql, mode, *, expected_count=None):
 def log_actions(table):
     logs = sorted((table / "_delta_log").glob("*.json"))
     return [json.loads(line) for log in logs for line in log.read_text(encoding="utf-8").splitlines()]
+
+
+def live_files(table, version=None):
+    """The data files of the table at this version, or the latest, by its JSON commits. All of them have to be there."""
+    logs = {int(log.stem): log for log in (table / "_delta_log").glob("*.json") if log.stem.isdigit()}
+    if not logs or sorted(logs) != list(range(len(logs))):
+        raise Mismatch("the live files aren't known without all commits")
+    live = set()
+    for number in sorted(logs):
+        if version is not None and number > version:
+            break
+        actions = [json.loads(line) for line in logs[number].read_text(encoding="utf-8").splitlines()]
+        # A file that gets another deletion vector is removed and added in one commit, in any order.
+        for kind, change in [("remove", live.discard), ("add", live.add)]:
+            for action in actions:
+                if kind in action:
+                    change(urllib.parse.unquote(action[kind]["path"]))
+    return sorted(live)
 
 
 def logged_count(table, rows):
@@ -359,7 +397,11 @@ def check(binary, top, case, mode):
     elif "refused" in case:
         # DAT itself says whether the table is broken, or only beyond this reader.
         same("answer to whether DAT expects an error", case["dat_error"], "error" in spec)
-        files = [check_absent(table, case["absent"])] if "absent" in case else [f.relative_to(table).as_posix() for f in table.rglob("*.parquet")]
+        files = []
+        if "absent" in case:
+            files = [check_absent(table, case["absent"])]
+        elif "{data file}" in case["refused"]:
+            files = live_files(table, spec.get("version"))
         refusal(binary, sql, mode, table, case["refused"], files)
     elif "error" in spec:
         raise Mismatch("DAT expects an error, but the manifest a result")
@@ -391,7 +433,7 @@ def main():
     parser.add_argument("--details", action="store_true", help="tell failures with DAT's values and filters: not for public logs")
     parser.add_argument("--manifest", type=Path, default=ROOT / "dat.json")
     args = parser.parse_args()
-    manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
+    manifest = json.loads(args.manifest.read_text(encoding="utf-8"), object_pairs_hook=once)
     check_manifest(manifest)
     release, cases, differences = manifest["release"], manifest["cases"], manifest["differences"]
     everything = cases + differences
