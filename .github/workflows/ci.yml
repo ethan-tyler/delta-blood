@@ -57,8 +57,13 @@ jobs:
         run: integrations/iceblood/iceblood.sh materialize "$RUNNER_TEMP/iceblood"
       - name: Run this part of check, lint, test and build
         run: time integrations/iceblood/iceblood.sh test "$RUNNER_TEMP/iceblood" "${{ matrix.part }}"
+      # The Python that fixtures/requirements.txt has wheels for. The one of the macOS image is newer.
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        if: matrix.part == 'reader'
+        with:
+          python-version: '3.12'
       - name: Exercise modern Delta tables through SQL
-        if: matrix.part == 'reader' && runner.os == 'Linux'
+        if: matrix.part == 'reader'
         run: |
           du -sh "$RUNNER_TEMP/iceblood/iceblood"
           python3 -m venv "$RUNNER_TEMP/fixture-env"
