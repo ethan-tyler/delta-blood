@@ -200,8 +200,9 @@ run_tests() {
     cd "$dir"
     say blood pkg fetch
     verify
+    # In every part: without what it leaves in the checkout's store, each engine test takes twice as long.
+    say blood check
     if in_part reader; then
-        say blood check
         say blood lint pkg/delta pkg/delta_iceblood
         say blood test -k delta.
     fi
