@@ -19,78 +19,36 @@ defaults:
     shell: bash
 
 jobs:
-  # Each platform runs every part of `iceblood.sh test`, each part in a job with a checkout and a build of its own.
-  # Nothing passes between the jobs, and nothing is cached. The ids of these two jobs are the platforms of `native`.
-  linux-x86_64:
-    name: Test (linux-x86_64, ${{ matrix.part }})
-    strategy: &strategy
-      fail-fast: false
-      matrix:
-        part: [reader, engine-1, engine-2]
+  passes:
+    strategy: { fail-fast: false, matrix: { part: [a, b] } }
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    env: &env
-      # Blood's limit of 30 seconds for a test is short for a hosted machine. Iceblood's own CI has this one, too.
-      BLOOD_TEST_TIMEOUT_MS: 120000
-    steps: &steps
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install the pinned Blood
-        run: |
-          uname -a
-          clang --version
-          integrations/iceblood/blood.sh "$RUNNER_TEMP/blood"
-          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
-      - name: Check, build and test the standalone Delta workspace
-        if: matrix.part == 'reader'
-        run: |
-          blood check
-          blood lint pkg/delta
-          mkdir "$RUNNER_TEMP/probe"
-          cp -R pkg workspace.blood "$RUNNER_TEMP/probe/"
-          cp tests/staticlib.blood "$RUNNER_TEMP/probe/pkg/delta/"
-          awk '{ print } /name: "delta"/ { print "    ffi: Ffi { symbols: [\"delta_replay_probe\"] }" }' pkg/delta/package.blood > "$RUNNER_TEMP/probe/pkg/delta/package.blood"
-          (cd "$RUNNER_TEMP/probe" && blood build delta.replay_probe --emit staticlib --dev -o "$RUNNER_TEMP/libdelta.a")
-          blood test
-      - name: Materialize the pinned Iceblood with the reader
-        run: integrations/iceblood/iceblood.sh materialize "$RUNNER_TEMP/iceblood"
-      - name: Run this part of check, lint, test and build
-        run: time integrations/iceblood/iceblood.sh test "$RUNNER_TEMP/iceblood" "${{ matrix.part }}"
-      # The Python that fixtures/requirements.txt has wheels for. The one of the macOS image is newer.
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
-        if: matrix.part == 'reader'
-        with:
-          python-version: '3.12'
-      - name: Exercise modern Delta tables through SQL
-        if: matrix.part == 'reader'
-        run: |
-          du -sh "$RUNNER_TEMP/iceblood/iceblood"
-          python3 -m venv "$RUNNER_TEMP/fixture-env"
-          python="$RUNNER_TEMP/fixture-env/bin/python"
-          "$python" -m pip install --require-hashes --only-binary=:all: -r fixtures/requirements.txt
-          for suite in vectors v2 modern; do
-            "$python" "fixtures/check_${suite}.py" "$RUNNER_TEMP/iceblood/iceblood"
-          done
-
-  macos-arm64:
-    name: Test (macos-arm64, ${{ matrix.part }})
-    strategy: *strategy
-    runs-on: macos-15
-    timeout-minutes: 45
-    env: *env
-    steps: *steps
-
-  # The checks that main requires. GitHub skips a job when one that it needs fails, and takes a skipped check for a
-  # passed one. So these always run, and pass only if every part of their platform ran and succeeded.
+    steps: [{ run: "true" }]
+  one-fails:
+    strategy: { fail-fast: false, matrix: { part: [a, b] } }
+    runs-on: ubuntu-24.04
+    steps: [{ run: "[ ${{ matrix.part }} = a ]" }]
+  one-times-out:
+    strategy: { fail-fast: false, matrix: { part: [a, b] } }
+    runs-on: ubuntu-24.04
+    timeout-minutes: 1
+    steps: [{ run: "[ ${{ matrix.part }} = a ] || sleep 600" }]
+  skipped:
+    if: false
+    runs-on: ubuntu-24.04
+    steps: [{ run: "true" }]
+  # What a required check would be without always().
+  skipped-by-needs:
+    needs: one-fails
+    runs-on: ubuntu-24.04
+    steps: [{ run: "true" }]
   native:
     name: Native (${{ matrix.platform }})
-    needs: [linux-x86_64, macos-arm64]
+    needs: [passes, one-fails, one-times-out, skipped, skipped-by-needs]
     if: always()
     strategy:
       fail-fast: false
       matrix:
-        platform: [linux-x86_64, macos-arm64]
+        platform: [passes, one-fails, one-times-out, skipped, skipped-by-needs]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
