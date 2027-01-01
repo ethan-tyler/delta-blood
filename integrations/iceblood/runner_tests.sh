@@ -172,9 +172,44 @@ grep '^test ' "$top/blood-calls" | LC_ALL=C sort > "$top/called"
 diff "$top/wanted" "$top/called" > "$top/log" || fail "the engine parts don't run every engine test once"
 pass "the engine parts run every engine test once"
 
+# What each job of the workflow is, without comments, quotes and the layout of lists: its runner, the part that it tests,
+# the jobs that it needs, its condition and the parts that it requires.
+ci_jobs() {
+    awk '
+        { sub(/^[ \t]*#.*/, ""); sub(/[ \t]#.*/, ""); gsub(/["\047]/, "") }
+        /^[^ ]/ { jobs = /^jobs:/; next }
+        !jobs || !NF { next }
+        { match($0, /^ */); indent = RLENGTH }
+        !job_indent { job_indent = indent }
+        indent == job_indent { job = $1; sub(/:$/, "", job); key_indent = 0; key = ""; next }
+        !key_indent { key_indent = indent }
+        indent == key_indent && !/^ *- / { key = $1 }
+        key == "runs-on:" { print job, "runs-on", $2 }
+        key == "name:" && indent == key_indent { sub(/^ *name: */, ""); print job, "name", $0 }
+        key == "if:" { sub(/^ *if: */, ""); print job, "if", $0 }
+        key == "env:" && match($0, /PART: *[^ ,}]+/) { part = substr($0, RSTART + 5, RLENGTH - 5); sub(/^ */, "", part); print job, "part", part }
+        key == "needs:" { sub(/^ *needs:/, ""); gsub(/[][,]/, " "); for (i = 1; i <= NF; i++) if ($i != "-") print job, "needs", $i }
+        /for part in / { sub(/.*for part in /, ""); sub(/;.*/, ""); for (i = 1; i <= NF; i++) print job, "requires", $i }
+    ' "$1"
+}
+
+ci_jobs "$here/../../.github/workflows/ci.yml" > "$top/jobs"
 parts=$(sed -n 's/^parts="\(.*\)"$/\1/p' "$runner")
-grep -Fq "part: [$(echo "$parts" | sed 's/ /, /g')]" "$here/../../.github/workflows/ci.yml" > "$top/log" || fail "CI doesn't run the parts $parts"
-pass "CI runs every part"
+for platform in linux-x86_64:ubuntu-24.04 macos-arm64:macos-15; do
+    os=${platform#*:} platform=${platform%%:*}
+    cp "$top/jobs" "$top/log"
+    gate=$(sed -n "s/ name Native ($platform)\$//p" "$top/jobs")
+    grep -Fxq "$gate if always()" "$top/jobs" || fail "CI, $platform: the required check can be skipped"
+    for part in $parts; do
+        job=$platform-$part
+        for fact in "$job runs-on $os" "$job part $part" "$gate needs $job"; do
+            grep -Fxq -- "$fact" "$top/jobs" || fail "CI, $platform, $part: no \"$fact\""
+        done
+        # Both checks have the steps of the first.
+        grep -q -- " requires $part\$" "$top/jobs" || fail "CI doesn't require the part $part"
+    done
+done
+pass "CI runs every part on both platforms and requires it"
 
 # ---- What Blood itself leaves behind
 
