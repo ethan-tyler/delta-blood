@@ -1,0 +1,51 @@
+name: Replay controls
+on:
+  push:
+    branches: [polly/iceblood-upgrade-gates]
+permissions:
+  contents: read
+jobs:
+  replay:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - name: Build and verify
+        run: |
+          integrations/iceblood/blood.sh "$RUNNER_TEMP/blood"
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+          export PATH="$RUNNER_TEMP/blood:$PATH"
+          integrations/iceblood/iceblood.sh materialize "$RUNNER_TEMP/iceblood"
+          (cd "$RUNNER_TEMP/iceblood" && blood pkg fetch && blood build iceblood.main --dev -o iceblood)
+          integrations/iceblood/iceblood.sh verify "$RUNNER_TEMP/iceblood"
+          python -m pip install --require-hashes --only-binary=:all: -r fixtures/requirements.txt
+      - name: Modern fixtures with serial replay
+        run: |
+          for suite in vectors v2 modern; do
+            python "fixtures/check_${suite}.py" "$RUNNER_TEMP/iceblood/iceblood"
+          done
+      - name: Disable only serial_rows and require the order guard to fire
+        if: runner.os == 'Linux'
+        run: |
+          cd "$RUNNER_TEMP/iceblood"
+          sed -i 's/serial_rows: true/serial_rows: false/' pkg/scan/rows.blood
+          grep 'workers: 1, serial_rows: false' pkg/scan/rows.blood
+          blood build iceblood.main --dev -o unordered
+          cd "$GITHUB_WORKSPACE"
+          for mode in "" "--remote"; do
+            if python fixtures/check_streaming.py "$RUNNER_TEMP/iceblood/unordered" $mode >control.log 2>&1; then
+              cat control.log
+              exit 1
+            fi
+            cat control.log
+            grep -F 'incomplete or unordered checkpoint scan' control.log
+          done

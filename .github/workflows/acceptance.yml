@@ -5,7 +5,7 @@ name: Acceptance
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [polly/iceblood-upgrade-gates]
   workflow_dispatch:
 
 permissions:
