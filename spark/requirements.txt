@@ -1,0 +1,4 @@
+# PySpark ships as a source archive. Reuse the fixture suite's PyArrow wheel pins.
+-r ../fixtures/requirements.txt
+pyspark==4.1.1 --hash=sha256:77f78984aa84fbe865c717dd37b49913b4e5c97d76ef6824f932f1aefa6621ec
+py4j==0.10.9.9 --hash=sha256:c7c26e4158defb37b0bb124933163641a2ff6e3a3913f7811b0ddbe07ed61533
