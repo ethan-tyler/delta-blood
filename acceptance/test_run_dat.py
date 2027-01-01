@@ -30,6 +30,10 @@ CLI = """#!{python}
 import json, pathlib, sys
 told = json.loads(pathlib.Path(__file__).with_name("told.json").read_text())
 sql = sys.argv[-1]
+# The options of the three modes, and no others. The last one goes with trusted statistics only.
+common = ["--no-init", "--workers", "2", "--mode", "json"]
+if sys.argv[1:-1] not in [common, common + ["--without", "counts,skip"]] or ("--without" in sys.argv and "trust_log_stats => true" not in sql):
+    sys.exit("unexpected arguments: " + repr(sys.argv[1:]))
 if "/bad/" in sql:
     table = sql.split("'")[1]
     print(told["stderr"].replace("{table}", table), file=sys.stderr)
@@ -142,6 +146,23 @@ class RunDat(unittest.TestCase):
         self.told["shortcut"] = ROWS[:1]
         self.assert_fails("FAIL good/read [trusted without counts,skip]", 1)
 
+    def test_each_mode_has_its_own_arguments(self):
+        common = ["--no-init", "--workers", "2", "--mode", "json"]
+        modes = {"default": (common, False), "trusted log stats": (common, True), "trusted without counts,skip": ([*common, "--without", "counts,skip"], True)}
+        self.assertEqual(list(run_dat.MODES), list(modes))
+        (self.top / "told.json").write_text(json.dumps(self.told))
+        for mode, (options, trusted) in modes.items():
+            for case, statements in [*zip(self.manifest["cases"], [3, 1, 1], strict=True), (self.manifest["differences"][0], 3)]:
+                with self.subTest(mode=mode, case=case["spec"]), mock.patch.object(run_dat.subprocess, "run", wraps=run_dat.subprocess.run) as ran:
+                    passed, line = run_dat.outcome(str(self.cli), self.corpus, case, mode)
+                    self.assertTrue(passed, line)
+                    self.assertEqual(ran.call_count, statements)
+                    table = (self.corpus / case["spec"].split("/")[0] / "delta").as_posix()
+                    for call in ran.call_args_list:
+                        command = call.args[0]
+                        self.assertEqual(command[:-1], [str(self.cli), *options])
+                        self.assertIn(f"read_delta('{table}'{', trust_log_stats => true' if trusted else ''})", command[-1])
+
     def test_wrong_schemas_and_counts_fail(self):
         self.told["columns"] = [("id", "INTEGER"), *COLUMNS[1:]]
         self.assert_fails("unexpected schema", 6)
@@ -240,6 +261,40 @@ class RunDat(unittest.TestCase):
                 self.assert_fails("rows: 1 missing and 1 unexpected of 3 expected", 3)
         self.assertEqual(run_dat.plain(at.replace(tzinfo=utc), "TIMESTAMP WITH TIME ZONE"), "1969-12-31 23:59:59.12+00")
 
+    def test_the_sign_of_zero_and_the_range_of_numbers_are_kept(self):
+        kinds = {"DOUBLE": pa.float64(), "FLOAT": pa.float32()}
+        self.told.update({"for": "SELECT *", "only": "/good/", "count": 1})
+        self.spec(self.corpus, "good/read", {"type": "read", "expected": {"rowCount": 1}})
+        for kind, arrow in kinds.items():
+            self.told["columns"] = [("x", kind)]
+            self.spec(self.corpus, "good/snapshot", {"type": "snapshot", "expected": {"metadata": {"schemaString": json.dumps({"fields": [{"name": "x", "type": kind.lower()}]})}}})
+            for expected, right, wrong in [(0.0, ["0.0", "0"], ["-0.0", "-0", "1e-999", "-1e-999"]), (-0.0, ["-0.0", "-0"], ["0.0", "0", "-1e-999"]),
+                                           (float("inf"), ['"inf"'], ["1e999", "1" + "0" * 400, "Infinity", '"-inf"', '"Infinity"']), (float("-inf"), ['"-inf"'], ["-1e999", "-Infinity", '"inf"'])]:
+                self.expect(pa.table({"x": pa.array([expected], arrow)}))
+                for token in right + wrong:
+                    with self.subTest(kind=kind, expected=expected, token=token[:9]):
+                        self.told["raw"] = f'[{{"x":{token}}}]'
+                        code, out = self.run_it()
+                        self.assertEqual(code, 0 if token in right else 1, out)
+                        self.assertIn(f"{0 if token in right else 3} failures", out)
+
+    def test_a_float_has_the_precision_and_range_of_one(self):
+        # The float nearest to 0.1, as its shortest digits, as a double and as its neighbors.
+        nearest = run_dat.plain(pa.scalar(0.1, pa.float32()).as_py(), "FLOAT")
+        for digits in ["0.1", "0.10000000149011612"]:
+            self.assertEqual(run_dat.received({"decimal": digits}, "FLOAT"), nearest)
+        for digits in ["0.10000001", "0.099999994"]:
+            self.assertNotEqual(run_dat.received({"decimal": digits}, "FLOAT"), nearest)
+        self.assertNotEqual(run_dat.received({"decimal": "0.1"}, "DOUBLE"), nearest)
+        # In the range of a double only.
+        for digits in ["3.5e38", "-3.5e38", "1e-46"]:
+            run_dat.received({"decimal": digits}, "DOUBLE")
+            with self.subTest(digits=digits), self.assertRaisesRegex(run_dat.Mismatch, "beyond the range of FLOAT"):
+                run_dat.received({"decimal": digits}, "FLOAT")
+        # An integer or a decimal has no negative zero.
+        for kind in ["BIGINT", "DECIMAL(38,0)"]:
+            self.assertNotEqual(run_dat.received({"decimal": "-0"}, kind), 0)
+
     def test_int96_is_an_instant_beyond_the_range_of_nanoseconds(self):
         file = self.top / "instant.parquet"
         instants = [datetime.datetime(9999, 12, 31, 1, 2, 3), datetime.datetime(1, 1, 1), None]
@@ -278,6 +333,30 @@ class RunDat(unittest.TestCase):
             with self.subTest(told=told):
                 self.told.update({"exit": 1, "stderr": right, **told})
                 self.assert_fails("FAIL bad/read", 3)
+
+    def test_a_data_file_in_a_diagnostic_has_to_be_live(self):
+        log = self.corpus / "bad" / "delta" / "_delta_log"
+        def commit(version, *actions):
+            (log / f"{version:020}.json").write_text("".join(json.dumps({kind: {"path": path}}) + "\n" for kind, path in actions))
+        (log / "0.json").unlink()
+        commit(0, ("add", "old.parquet"), ("add", "a%20b.parquet"))
+        # The second file gets a deletion vector, and its add comes first.
+        commit(1, ("add", "a%20b.parquet"), ("remove", "a%20b.parquet"), ("remove", "old.parquet"), ("add", "new.parquet"))
+        for name in ["old.parquet", "a b.parquet", "new.parquet", "stray.parquet", "_delta_log/1.checkpoint.parquet"]:
+            (self.corpus / "bad" / "delta" / name).touch()
+        self.pack()
+        self.bad["refused"] = "bad type in {table}/{data file}"
+        for name, live in [("a b.parquet", True), ("new.parquet", True), ("old.parquet", False), ("stray.parquet", False), ("_delta_log/1.checkpoint.parquet", False), ("{data file}", False)]:
+            with self.subTest(name=name):
+                self.told["stderr"] = f"iceblood: bad type in {{table}}/{name}"
+                code, out = self.run_it()
+                self.assertEqual(code, 0 if live else 1, out)
+        self.assertEqual(run_dat.live_files(self.corpus / "bad" / "delta", 0), ["a b.parquet", "old.parquet"])
+        # Without the first commit, or without any, nothing says what is live.
+        for path in sorted(log.glob("*.json")):
+            path.unlink()
+            self.pack()
+            self.assert_fails("live files aren't known", 3)
 
     def test_a_missing_file_isnt_any_failure_to_read(self):
         self.bad.update(refused="can't read {table}/{data file}", absent="data file")
@@ -405,6 +484,19 @@ class RunDat(unittest.TestCase):
         del self.bad["dat_error"]
         with self.assertRaisesRegex(run_dat.Mismatch, "in the manifest has"):
             self.run_it()
+
+    def test_a_key_that_is_there_twice_in_the_manifest_fails(self):
+        self.assertEqual(self.run_it()[0], 0)
+        raw = (self.top / "dat.json").read_text()
+        # At the top, in the release, in undesignated, in a case and in a difference.
+        for key in ['"differences": ', '"sha256": ', '"count": ', '"refused": ', '"differs": ']:
+            with self.subTest(key=key):
+                self.assertEqual(raw.count(key), 1)
+                twice = self.top / "twice.json"
+                twice.write_text(raw.replace(key, f'{key}"first", {key}'))
+                json.loads(twice.read_text())
+                with self.assertRaisesRegex(run_dat.Mismatch, "a key twice"):
+                    self.run_it("--manifest", str(twice))
 
     def test_only_details_tell_values_and_filters(self):
         self.spec(self.corpus, "good/read", {"type": "read", "predicate": "s = 'secret filter'", "expected": {"rowCount": 3}})
