@@ -1,0 +1,4 @@
+# PyArrow reads DAT's expected results. The wheels are those for Python 3.13 on Linux x86_64 and macOS ARM64.
+pyarrow==25.0.1 \
+    --hash=sha256:c7c534ec03c358a76ea3e505e74c1b6aef290af90c444dfd092dbfe23e755b85 \
+    --hash=sha256:0befcf816e45a1af33ac775a9970b749e4868a230c7372f0ae5e932bee27039f
