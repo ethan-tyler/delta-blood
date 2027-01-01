@@ -4,10 +4,10 @@ Delta Blood is a read-only Delta Lake reader written in Blood. It resolves a com
 
 ## Quickstart
 
-Use Apple Silicon macOS or x86-64 Linux with Git, Python 3, and the [Iceblood build prerequisites](https://github.com/nicosuave/iceblood/blob/4b1544880848bb68b7911297c96ac2af1582b87e/docs/getting-started.md). From the repository root, run the commands below. If Blood 0.0.24 is already on `PATH`, start at `materialize`.
+Use Apple Silicon macOS or x86-64 Linux with Git, Python 3, and the [Iceblood build prerequisites](https://github.com/nicosuave/iceblood/blob/88e881de0f0c67ee7900a125a4fe4f281809363c/docs/getting-started.md). From the repository root, run the commands below. If Blood 0.0.25 is already on `PATH`, start at `materialize`.
 
 ```sh
-integrations/iceblood/blood.sh ../blood-0.0.24 && export PATH="$(cd ../blood-0.0.24 && pwd):$PATH"
+integrations/iceblood/blood.sh ../blood-0.0.25 && export PATH="$(cd ../blood-0.0.25 && pwd):$PATH"
 export ICEBLOOD_REMOTE="$PWD/../ice.git"
 integrations/iceblood/iceblood.sh materialize ../iceblood-scratch
 integrations/iceblood/iceblood.sh test ../iceblood-scratch
@@ -51,7 +51,7 @@ A checkpoint that the reader refuses as unsupported is passed over where the log
 
 ## OneLake (experimental)
 
-Use the canonical OneLake host and a table-scoped [Iceblood Azure secret](https://github.com/nicosuave/iceblood/blob/4b1544880848bb68b7911297c96ac2af1582b87e/docs/storage.md). For example, with a Microsoft Entra token for Azure Storage in `ONELAKE_TOKEN`:
+Use the canonical OneLake host and a table-scoped [Iceblood Azure secret](https://github.com/nicosuave/iceblood/blob/88e881de0f0c67ee7900a125a4fe4f281809363c/docs/storage.md). For example, with a Microsoft Entra token for Azure Storage in `ONELAKE_TOKEN`:
 
 ```sql
 CREATE SECRET fabric (
