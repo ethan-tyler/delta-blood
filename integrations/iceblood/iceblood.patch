@@ -790,7 +790,7 @@ index e5fd2e1..30acfe7 100644
 +    out
 +}
 diff --git a/pkg/scan/sched.blood b/pkg/scan/sched.blood
-index dc0fb00..921b420 100644
+index dc0fb00..519e265 100644
 --- a/pkg/scan/sched.blood
 +++ b/pkg/scan/sched.blood
 @@ -664,7 +664,7 @@ pub fn run_plans_mapped<C: std.Shareable, S: Sink<C> + std.Portable + std.Sharea
@@ -820,6 +820,15 @@ index dc0fb00..921b420 100644
                  lend_unit(lock, pool, net.scan, move q.run, q.wanted)
                  return .Ran
              }
+@@ -1133,7 +1133,7 @@ priv fn step<C, S: Sink<C>>(
+                     run_local(mut w, shared, mut net, from.at, plan, pool, lock, move u)?
+                 } else {
+                     let more: Vec<Unit> = []
+-                    if !net.helper && start == std.u64.MAX && plan.spec.order is .None && u.avro is .None {
++                    if !plan.opt.serial_rows && !net.helper && start == std.u64.MAX && plan.spec.order is .None && u.avro is .None {
+                         let slots: u64 = std.num.clamp(io.stats.bulk_limit / pool.callers(), 1, net.slots)
+                         let free: u64 = (slots - std.num.min(net.asked, slots)) * pool.callers()
+                         let (small, longest): (u64, u64) = (shared_length(io), request_length(io))
 @@ -1212,7 +1212,7 @@ priv fn next_job(mut s: State, plan: Plan, memory: u64, share: bool, bar: Option
      }
      // Only callers can request. While one decodes, a unit that could be on its way would wait, and nobody else takes it. How much lands
