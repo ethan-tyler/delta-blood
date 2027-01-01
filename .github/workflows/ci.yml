@@ -72,6 +72,9 @@ jobs:
           for suite in vectors v2 modern; do
             "$python" "fixtures/check_${suite}.py" "$RUNNER_TEMP/iceblood/iceblood"
           done
+      - name: Verify that what these suites ran on is still the pinned Iceblood with the reader
+        if: matrix.part == 'reader'
+        run: integrations/iceblood/iceblood.sh verify "$RUNNER_TEMP/iceblood"
 
   macos-arm64:
     name: Test (macos-arm64, ${{ matrix.part }})
