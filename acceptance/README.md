@@ -4,7 +4,7 @@
 
 ## Run it
 
-You need Python 3.13 and Blood 0.0.24 on `PATH`.
+You need Python 3.13 and Blood 0.0.25 on `PATH`.
 
 ```sh
 python3.13 -m venv ../dat-venv
