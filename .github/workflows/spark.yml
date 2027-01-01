@@ -28,10 +28,15 @@ jobs:
           (cd "$RUNNER_TEMP/iceblood" && blood pkg fetch)
           integrations/iceblood/iceblood.sh verify "$RUNNER_TEMP/iceblood"
           (cd "$RUNNER_TEMP/iceblood" && blood build iceblood.main --dev -o iceblood)
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12.16'
       - name: Install Spark and Delta Lake
         run: |
           python3 -m venv "$RUNNER_TEMP/env"
-          "$RUNNER_TEMP/env/bin/python" -m pip install --require-hashes -r spark/requirements.txt
+          python="$RUNNER_TEMP/env/bin/python"
+          "$python" -m pip install --require-hashes --only-binary=:all: -r spark/build-requirements.txt
+          "$python" -m pip install --require-hashes --no-build-isolation -r spark/requirements.txt
           mkdir "$RUNNER_TEMP/jars"
           cd "$RUNNER_TEMP/jars"
           while read -r _ jar; do
