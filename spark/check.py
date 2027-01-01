@@ -1,0 +1,407 @@
+"""Write fresh Delta tables and compare each snapshot with the integrated CLI."""
+
+import json
+import logging
+import subprocess
+import sys
+from collections import Counter
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+from pyspark.sql import SparkSession
+
+
+def actions(log, version, key):
+    lines = (log / f"{version:020}.json").read_text().splitlines()
+    return [row[key] for row in map(json.loads, lines) if key in row]
+
+
+def feature(log, name):
+    (protocol,) = actions(log, 0, "protocol")
+    assert (protocol["minReaderVersion"], protocol["minWriterVersion"]) == (3, 7)
+    assert name in protocol["readerFeatures"] and name in protocol["writerFeatures"]
+
+
+def changes(spark, name, log, policy):
+    v2 = policy != "classic"
+    spark.conf.set("spark.databricks.delta.checkpointV2.topLevelFileFormat", policy if v2 else "json")
+    spark.conf.set("spark.databricks.delta.checkpoint.partSize", "1" if v2 else "10000")
+    spark.sql(f"""CREATE TABLE {name} USING DELTA TBLPROPERTIES (
+        'delta.enableDeletionVectors'='true',
+        'delta.checkpointPolicy'='{"v2" if v2 else "classic"}',
+        'delta.checkpointInterval'='2') AS SELECT id, id AS val FROM range(0, 100, 1, 16)""")
+    spark.sql(f"DELETE FROM {name} WHERE id = 1")
+    spark.sql(f"UPDATE {name} SET val = -2 WHERE id = 2")
+    spark.sql(f"""MERGE INTO {name} t USING (SELECT 3L AS id, -3L AS val UNION ALL SELECT 100L, 100L) s
+                 ON t.id = s.id WHEN MATCHED THEN UPDATE SET *
+                 WHEN NOT MATCHED THEN INSERT *""")
+    feature(log, "deletionVectors")
+    originals = {a["path"] for a in actions(log, 0, "add")}
+    assert len(originals) == 16
+    (original,) = [a["path"] for a in actions(log, 1, "add") if a["path"] in originals]
+    for version, op in enumerate(["DELETE", "UPDATE", "MERGE"], 1):
+        (info,) = actions(log, version, "commitInfo")
+        assert info["operation"] == op
+        (add,) = [a for a in actions(log, version, "add") if a["path"] == original]
+        assert add["deletionVector"]["cardinality"] == version, add
+
+    if v2:
+        feature(log, "v2Checkpoint")
+        (manifest,) = log.glob(f"{2:020}.checkpoint.*.{policy}")
+        rows = (
+            map(json.loads, manifest.read_text().splitlines())
+            if policy == "json"
+            else pq.read_table(manifest).to_pylist()
+        )
+        parts = [r["sidecar"]["path"] for r in rows if r.get("sidecar")]
+        live = [
+            p
+            for p in set(parts)
+            if any(
+                row["add"] is not None
+                for row in pq.read_table(log / "_sidecars" / p, columns=["add"]).to_pylist()
+            )
+        ]
+        assert len(live) >= 2, live
+        print(policy, "sidecars with adds:", len(live), flush=True)
+    else:
+        assert (log / f"{2:020}.checkpoint.parquet").is_file()
+    return 3
+
+
+def mapping(spark, name, log):
+    spark.sql(f"""CREATE TABLE {name} USING DELTA TBLPROPERTIES (
+        'delta.columnMapping.mode'='name', 'delta.enableDeletionVectors'='true')
+        AS SELECT 1 AS id, 'old' AS label, 42 AS obsolete""")
+    spark.sql(f"ALTER TABLE {name} RENAME COLUMN label TO title")
+    spark.sql(f"ALTER TABLE {name} DROP COLUMN obsolete")
+    spark.sql(f"ALTER TABLE {name} ADD COLUMNS (obsolete INT)")
+    spark.sql(f"INSERT INTO {name} VALUES (2, 'new', 99)")
+    feature(log, "columnMapping")
+    physical = []
+    obsolete = []
+    schemas = [
+        ["id", "label", "obsolete"],
+        ["id", "title", "obsolete"],
+        ["id", "title"],
+        ["id", "title", "obsolete"],
+    ]
+    for version, names in enumerate(schemas):
+        (meta,) = actions(log, version, "metaData")
+        assert meta["configuration"]["delta.columnMapping.mode"] == "name"
+        fields = json.loads(meta["schemaString"])["fields"]
+        assert [f["name"] for f in fields] == names
+        physical.append(fields[1]["metadata"]["delta.columnMapping.physicalName"])
+        if version in (0, 3):
+            obsolete.append(fields[2]["metadata"]["delta.columnMapping.physicalName"])
+    assert len(set(physical)) == 1 and obsolete[0] != obsolete[1]
+    return 4
+
+
+def partitions(spark, name, log):
+    keys = ["city", "big", "i", "flag", "d"]
+    spark.sql(f"""CREATE TABLE {name} USING DELTA PARTITIONED BY (city, big, i, flag, d)
+        AS SELECT * FROM VALUES (1, NULL, NULL, NULL, NULL, NULL),
+        (2, 'a/b%= ?#', 4294967296L, -1, true, DATE '1969-12-31'),
+        (3, 'Zürich', -1L, 0, false, DATE '2024-02-29') AS t(id, city, big, i, flag, d)""")
+    spark.sql(f"ALTER TABLE {name} ADD COLUMNS (note STRING)")
+    spark.sql(f"""INSERT INTO {name} (id, city, big, i, flag, d, note)
+        VALUES (4, 'a/b%= ?#', 4294967296L, -1, true, DATE '1969-12-31', 'added')""")
+    adds = actions(log, 0, "add")
+    assert {tuple(a["partitionValues"][k] for k in keys) for a in adds} == {
+        (None,) * 5,
+        ("a/b%= ?#", "4294967296", "-1", "true", "1969-12-31"),
+        ("Zürich", "-1", "0", "false", "2024-02-29"),
+    }
+    assert any("%" in a["path"] for a in adds)
+    for version, names in enumerate([["id", *keys], ["id", *keys, "note"]]):
+        (meta,) = actions(log, version, "metaData")
+        assert meta["partitionColumns"] == keys
+        assert [f["name"] for f in json.loads(meta["schemaString"])["fields"]] == names
+    return 2
+
+
+def scalars(spark, name, log):
+    spark.sql(f"""CREATE TABLE {name} USING DELTA AS SELECT
+        9223372036854775806L AS big, -123 AS i, 'λ' AS txt, true AS flag, DATE '1969-12-31' AS d,
+        CAST(-12.30 AS DECIMAL(8,2)) AS small_dec,
+        CAST(1234567890123.456 AS DECIMAL(18,3)) AS mid_dec,
+        CAST(123456789012345678901234567890.12345678 AS DECIMAL(38,8)) AS wide_dec,
+        TIMESTAMP '1969-12-31 23:59:59.999999' AS instant,
+        TIMESTAMP_NTZ '2024-02-29 12:34:56.123456' AS wall, X'00FF80' AS bytes_col,
+        CAST(x AS FLOAT) AS f, CAST(x AS DOUBLE) AS dbl
+        FROM VALUES ('NaN'), ('-0.0'), ('Infinity'), ('-Infinity'), ('1.1'), ('1.1') AS t(x)""")
+    spark.sql(f"""INSERT INTO {name} VALUES
+        (-9223372036854775808L, -2147483648, '', false, DATE '0001-01-01',
+         -999999.99, -999999999999999.999, -999999999999999999999999999999.99999999,
+         TIMESTAMP '0001-01-01 00:00:00', TIMESTAMP_NTZ '0001-01-01 00:00:00',
+         X'', -3.4028235E38, -1.7976931348623157E308),
+        (9223372036854775807L, 2147483647, 'max', true, DATE '9999-12-31',
+         999999.99, 999999999999999.999, 999999999999999999999999999999.99999999,
+         TIMESTAMP '9999-12-31 23:59:59.999999', TIMESTAMP_NTZ '9999-12-31 23:59:59.999999',
+         X'FF', 3.4028235E38, 1.7976931348623157E308)""")
+    spark.sql(f"INSERT INTO {name} VALUES ({','.join(['NULL'] * 13)})")
+    feature(log, "timestampNtz")
+    (meta,) = actions(log, 0, "metaData")
+    assert [f["type"] for f in json.loads(meta["schemaString"])["fields"]] == [
+        "long",
+        "integer",
+        "string",
+        "boolean",
+        "date",
+        "decimal(8,2)",
+        "decimal(18,3)",
+        "decimal(38,8)",
+        "timestamp",
+        "timestamp_ntz",
+        "binary",
+        "float",
+        "double",
+    ]
+    extremes = spark.sql(f"SELECT big, i, f, dbl FROM {name} WHERE i <> -123 ORDER BY i").collect()
+    assert [(r.big, r.i) for r in extremes] == [(-(2**63), -(2**31)), (2**63 - 1, 2**31 - 1)]
+    max_float = float.fromhex("0x1.fffffep127")
+    assert [r.f for r in extremes] == [-max_float, max_float]
+    assert [r.dbl for r in extremes] == [-sys.float_info.max, sys.float_info.max]
+    for col in ("f", "dbl"):
+        assert {"nan", "-0x0.0p+0", "inf", "-inf"} <= {
+            r[0].hex() for r in spark.sql(f"SELECT {col} FROM {name} VERSION AS OF 0").collect()
+        }
+    return 2
+
+
+def required(spark, name, log):
+    spark.sql(f"CREATE TABLE {name} (id BIGINT NOT NULL, label STRING) USING DELTA")
+    spark.sql(f"INSERT INTO {name} VALUES (1, NULL), (2, 'two')")
+    (meta,) = actions(log, 0, "metaData")
+    fields = json.loads(meta["schemaString"])["fields"]
+    assert [(f["name"], f["type"], f["nullable"]) for f in fields] == [
+        ("id", "long", False),
+        ("label", "string", True),
+    ]
+    return 1
+
+
+def dense(spark, name, log):
+    spark.sql(f"""CREATE TABLE {name} USING DELTA TBLPROPERTIES ('delta.enableDeletionVectors'='true')
+                  AS SELECT id FROM range(0, 16384, 1, 1)""")
+    spark.sql(f"DELETE FROM {name} WHERE id % 4 <> 0")
+    feature(log, "deletionVectors")
+    (original,) = actions(log, 0, "add")
+    (add,) = actions(log, 1, "add")
+    assert add["path"] == original["path"] and add["deletionVector"]["cardinality"] == 12288
+    footer = pq.read_metadata(log.parent / add["path"])
+    assert footer.num_row_groups >= 3 and footer.num_rows == 16384, footer
+    print("Dense DV row groups:", footer.num_row_groups, flush=True)
+    return 1
+
+
+FILTERS = ("big <= 2", "i >= 3", "d = DATE '1970-01-06'", "big IS NULL", "i IS NULL", "d IS NULL")
+
+
+def pruning(spark, name, log):
+    spark.sql(f"""CREATE TABLE {name} USING DELTA TBLPROPERTIES ('delta.enableDeletionVectors'='false')
+        AS SELECT k AS big, CAST(k AS INT) AS i, date_add(DATE '1970-01-01', CAST(k AS INT)) AS d
+        FROM (SELECT IF(id < 6, id, NULL) AS k FROM range(0, 9, 1, 3))""")
+    adds = actions(log, 0, "add")
+    assert len(adds) == 3 and all(not a.get("deletionVector") for a in adds)
+    stats = [json.loads(a["stats"]) for a in adds]
+    assert all(s["numRecords"] == 3 for s in stats)
+    for key, bounds in [
+        ("big", [(0, 2), (3, 5)]),
+        ("i", [(0, 2), (3, 5)]),
+        ("d", [("1970-01-01", "1970-01-03"), ("1970-01-04", "1970-01-06")]),
+    ]:
+        assert sorted(s["nullCount"][key] for s in stats) == [0, 0, 3]
+        assert (
+            sorted((s["minValues"][key], s["maxValues"][key]) for s in stats if not s["nullCount"][key])
+            == bounds
+        )
+    return 0
+
+
+def multiset(table):
+    columns = []
+    for col in table.columns:
+        # Compare the exported bits, including signed zero, infinities and NaN-ness.
+        # COPY can canonicalize double NaN 7ff8000000000abc to 7ff8000000000000,
+        # so the original stored payload cannot be established through this interface.
+        if pa.types.is_floating(col.type):
+            col = col.combine_chunks().view(pa.binary(col.type.byte_width))
+        columns.append(col.to_pylist())
+    return Counter(zip(*columns))
+
+
+def compare(expected, actual):
+    assert expected.schema == actual.schema, f"Spark:\n{expected.schema}\nIceblood:\n{actual.schema}"
+    assert len(expected) == len(actual), (len(expected), len(actual))
+    left, right = multiset(expected), multiset(actual)
+    assert left == right, f"missing {left - right}, extra {right - left}"
+
+
+def scan(table, version, trust):
+    options = "" if version == "latest" else f", version => {version}"
+    if trust:
+        options += ", trust_log_stats => true"
+    path = str(table).replace("'", "''")
+    return f"delta_scan('{path}'{options})"
+
+
+def check(binary, table, version, trust, where, expected):
+    source = scan(table, version, trust) + where
+    cli = [binary, "--no-init", "--mode", "json"]
+    count = subprocess.check_output(cli + [f"SELECT count(*) AS n FROM {source}"], timeout=60)
+    assert json.loads(count) == [{"n": len(expected)}], count
+    with TemporaryDirectory() as tmp:
+        dest = Path(tmp) / "result.parquet"
+        subprocess.run(
+            cli + [f"COPY (SELECT * FROM {source}) TO '{dest}'"],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            timeout=60,
+        )
+        actual = pq.read_table(dest)
+        if table.name == "required":
+            # COPY, DESCRIBE and information_schema all expose this NOT NULL id as nullable.
+            # Check the declaration in the Delta metadata and Spark schema, and the values here.
+            field = expected.schema.field(0)
+            assert field == pa.field("id", pa.int64(), nullable=False)
+            assert actual["id"].null_count == 0
+            if actual.schema.field(0).nullable:
+                expected = expected.set_column(0, field.with_nullable(True), expected.column(0))
+        compare(expected, actual)
+
+
+def verify(binary, table, version, where, expected, failures):
+    for trust in (False, True):
+        label = f"{table.name} version={version} trust_log_stats={trust}{where}"
+        try:
+            check(binary, table, version, trust, where, expected)
+            print("PASS", label, flush=True)
+        except Exception:
+            logging.getLogger(__name__).exception("FAIL %s", label)
+            failures.append(label)
+
+
+def finish(failures):
+    if failures:
+        raise SystemExit(f"Failed: {failures}")
+
+
+def changed_row(binary, table, expected):
+    # Run the same CLI checks and failure reporting in a child so we can assert its exit status.
+    values = expected["dbl"].to_pylist()
+    (index,) = [i for i, v in enumerate(values) if v.hex() == "-0x0.0p+0"]
+    values[index] = 0.0
+    altered = expected.set_column(
+        expected.schema.get_field_index("dbl"), expected.schema.field("dbl"), [pa.array(values)]
+    )
+    pq.write_table(altered, table.parent / "altered.parquet")
+    result = subprocess.run(
+        [sys.executable, __file__, binary, "--changed-row", table],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    assert result.returncode == 1 and result.stderr.count("AssertionError: missing ") == 2, result.stderr
+    assert (
+        "Failed: ['scalars version=0 trust_log_stats=False', 'scalars version=0 trust_log_stats=True']"
+        in result.stderr
+    ), result.stderr
+    print("PASS changed signed zero rejected in both modes, exit 1", flush=True)
+
+
+def require_checkpoint(binary, table):
+    log = table / "_delta_log"
+    for v in (0, 1):
+        (log / f"{v:020}.json").unlink()
+    assert (log / f"{2:020}.json").is_file()
+    (checkpoint,) = log.glob(f"{2:020}.checkpoint.*")
+    hidden = checkpoint.rename(table.parent / "hidden")
+    try:
+        sql = f"SELECT count(*) FROM {scan(table, 'latest', False)}"
+        result = subprocess.run(
+            [binary, "--no-init", "--mode", "json", sql],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert result.returncode == 1 and not result.stdout, result
+        assert "missing commit 0 for version 3" in result.stderr, result.stderr
+        print("PASS hidden checkpoint rejected:", table.name, flush=True)
+    finally:
+        hidden.rename(checkpoint)
+
+
+def exercise(spark, binary, table, writer, failures):
+    name = f"delta.`{table}`"
+    log = table / "_delta_log"
+    last = writer(spark, name, log) if writer else changes(spark, name, log, table.name)
+    assert max(int(p.stem) for p in log.glob("*.json") if p.stem.isdigit()) == last
+    # Materialize all Spark answers before making the checkpoint indispensable.
+    answers = []
+    predicates = ("", *FILTERS) if writer is pruning else ("",)
+    for version in [*range(last), "latest"]:
+        snapshot = name if version == "latest" else f"{name} VERSION AS OF {version}"
+        for predicate in predicates:
+            where = f" WHERE {predicate}" if predicate else ""
+            expected = spark.sql(f"SELECT * FROM {snapshot}{where}").toArrow()
+            assert spark.sql(f"SELECT count(*) FROM {snapshot}{where}").collect()[0][0] == len(expected)
+            if predicate:
+                assert len(expected) == (1 if predicate.startswith("d =") else 3)
+            answers.append((version, where, expected))
+    for version, where, expected in answers:
+        if writer is None and version == 2:
+            require_checkpoint(binary, table)
+        verify(binary, table, version, where, expected, failures)
+        if writer is scalars and version == 0:
+            changed_row(binary, table, expected)
+
+
+def run(binary):
+    if not __debug__:
+        raise RuntimeError("Assertions must be enabled")
+    spark = (
+        SparkSession.builder.master("local[2]")
+        .appName("Delta Blood differential")
+        .config("spark.sql.extensions", "io.delta.sql.DeltaSparkSessionExtension")
+        .config("spark.sql.catalog.spark_catalog", "org.apache.spark.sql.delta.catalog.DeltaCatalog")
+        .config("spark.sql.shuffle.partitions", "2")
+        .config("spark.databricks.delta.snapshotPartitions", "2")
+        .config("spark.sql.session.timeZone", "UTC")
+        .config("spark.hadoop.parquet.block.size", "16384")
+        # Delta Blood does not yet support Spark's default INT96 timestamps.
+        .config("spark.sql.parquet.outputTimestampType", "TIMESTAMP_MICROS")
+        .config("spark.ui.enabled", "false")
+        .getOrCreate()
+    )
+    spark.sparkContext.setLogLevel("WARN")
+    failures = []
+    logger = logging.getLogger(__name__)
+    try:
+        with TemporaryDirectory() as tmp:
+            writers = {f.__name__: f for f in (required, dense, pruning, scalars, mapping, partitions)}
+            for case in (*writers, "classic", "json", "parquet"):
+                table = Path(tmp).resolve() / case
+                try:
+                    exercise(spark, binary, table, writers.get(case), failures)
+                except Exception:
+                    logger.exception("FAIL %s", case)
+                    failures.append(case)
+    finally:
+        spark.stop()
+    finish(failures)
+
+
+if __name__ == "__main__":
+    if sys.argv[2:3] == ["--changed-row"]:
+        table = Path(sys.argv[3])
+        failures = []
+        verify(sys.argv[1], table, 0, "", pq.read_table(table.parent / "altered.parquet"), failures)
+        finish(failures)
+    else:
+        run(sys.argv[1])

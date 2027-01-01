@@ -4,10 +4,10 @@ Delta Blood is a read-only Delta Lake reader written in Blood. It resolves a com
 
 ## Quickstart
 
-Use Apple Silicon macOS or x86-64 Linux with Git, Python 3, and the [Iceblood build prerequisites](https://github.com/nicosuave/iceblood/blob/4b1544880848bb68b7911297c96ac2af1582b87e/docs/getting-started.md). From the repository root, run the commands below. If Blood 0.0.24 is already on `PATH`, start at `materialize`.
+Use Apple Silicon macOS or x86-64 Linux with Git, Python 3, and the [Iceblood build prerequisites](https://github.com/nicosuave/iceblood/blob/88e881de0f0c67ee7900a125a4fe4f281809363c/docs/getting-started.md). From the repository root, run the commands below. If Blood 0.0.25 is already on `PATH`, start at `materialize`.
 
 ```sh
-integrations/iceblood/blood.sh ../blood-0.0.24 && export PATH="$(cd ../blood-0.0.24 && pwd):$PATH"
+integrations/iceblood/blood.sh ../blood-0.0.25 && export PATH="$(cd ../blood-0.0.25 && pwd):$PATH"
 export ICEBLOOD_REMOTE="$PWD/../ice.git"
 integrations/iceblood/iceblood.sh materialize ../iceblood-scratch
 integrations/iceblood/iceblood.sh test ../iceblood-scratch
@@ -36,7 +36,7 @@ Iceblood also accepts `read_delta` with the same options. Use `delta_scan` for S
 - Experimental unmapped structs, arrays and maps with scalar leaves. Nested partition columns, name mapping on nested tables and nested type widening are refused. Containers are limited to 32 levels and 65,536 parts per column. As on flat tables, a name in a data file may differ from the schema's in case, and the exact name wins.
 - Experimental portable deletion vectors, inline (`i`) or stored under the table root by UUID (`u`). Absolute paths and legacy bitmap formats are unsupported. The adapter validates vector counts and positions and disables trusted statistics for snapshots with active vectors. Standalone callers must apply each `File.vector` to that file's physical rows before filtering or counting.
 
-ID mapping, timestamp travel and multipart V1 checkpoints remain unsupported.
+`id` mapping, timestamp travel, and multipart V1 checkpoints are outside the supported scope.
 
 Counts and pruning bounds from the Delta log are off by default. Set `trust_log_stats => true` only when you trust the publisher’s counts and bounds. Inaccurate statistics can change query results.
 
@@ -50,17 +50,9 @@ V2 accepts UUID JSON and Parquet manifests and classic-name Parquet checkpoints 
 
 A checkpoint that the reader refuses as unsupported is passed over where the log is complete without it: the adapter replays an older checkpoint or the JSON commits instead. Where the commits it covers are gone, the first refusal is the error. A corrupt checkpoint always fails. Standalone callers get the same listing from `pass_over` and plan again.
 
-The additional local regression fixtures need Python and PyArrow, pinned in `fixtures/requirements.txt`. Pass the integrated CLI path as the argument to each script.
-
-```sh
-for test in vectors v2 nested modern; do
-  python3 "fixtures/check_$test.py" ../iceblood-scratch/iceblood
-done
-```
-
 ## OneLake (experimental)
 
-Use the canonical OneLake host and a table-scoped [Iceblood Azure secret](https://github.com/nicosuave/iceblood/blob/4b1544880848bb68b7911297c96ac2af1582b87e/docs/storage.md). For example, with a Microsoft Entra token for Azure Storage in `ONELAKE_TOKEN`:
+Use the canonical OneLake host and a table-scoped [Iceblood Azure secret](https://github.com/nicosuave/iceblood/blob/88e881de0f0c67ee7900a125a4fe4f281809363c/docs/storage.md). For example, with a Microsoft Entra token for Azure Storage in `ONELAKE_TOKEN`:
 
 ```sql
 CREATE SECRET fabric (

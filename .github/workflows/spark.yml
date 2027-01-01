@@ -1,0 +1,50 @@
+name: Spark
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  differential:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: '17.0.21+9'
+      - name: Build the pinned Iceblood with this reader
+        run: |
+          integrations/iceblood/blood.sh "$RUNNER_TEMP/blood"
+          export PATH="$RUNNER_TEMP/blood:$PATH"
+          integrations/iceblood/iceblood.sh materialize "$RUNNER_TEMP/iceblood"
+          (cd "$RUNNER_TEMP/iceblood" && blood pkg fetch)
+          integrations/iceblood/iceblood.sh verify "$RUNNER_TEMP/iceblood"
+          (cd "$RUNNER_TEMP/iceblood" && blood build iceblood.main --dev -o iceblood)
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12.16'
+      - name: Install Spark and Delta Lake
+        run: |
+          python3 -m venv "$RUNNER_TEMP/env"
+          python="$RUNNER_TEMP/env/bin/python"
+          "$python" -m pip install --require-hashes --only-binary=:all: -r spark/build-requirements.txt
+          "$python" -m pip install --require-hashes --no-build-isolation -r spark/requirements.txt
+          mkdir "$RUNNER_TEMP/jars"
+          cd "$RUNNER_TEMP/jars"
+          while read -r _ jar; do
+            curl -fsSLO --retry 3 "https://repo.maven.apache.org/maven2/io/delta/${jar%-4.2.0.jar}/4.2.0/$jar"
+          done < "$GITHUB_WORKSPACE/spark/delta.sha256"
+          sha256sum -c "$GITHUB_WORKSPACE/spark/delta.sha256"
+      - name: Compare Spark snapshots with Delta Blood
+        run: |
+          source "$RUNNER_TEMP/env/bin/activate"
+          jars=$(printf '%s,' "$RUNNER_TEMP"/jars/*.jar)
+          spark-submit --jars "${jars%,}" spark/check.py "$RUNNER_TEMP/iceblood/iceblood"
