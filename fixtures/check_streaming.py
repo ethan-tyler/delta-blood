@@ -27,16 +27,22 @@ def check(binary, remote):
             import check_remote
 
             client = check_remote.Check(binary, temp)
-        for extra, error in [
-            ([], None),
-            ([add, protocol], "more than one checkpoint action"),
-            ([protocol, add], "duplicate checkpoint protocol"),
+        for early, extra, error in [
+            ([], [], None),
+            ([], [add, protocol], "more than one checkpoint action"),
+            ([], [protocol, add], "duplicate checkpoint protocol"),
+            # The duplicate in group 2 must win even if the last group is ready first.
+            ([add], [protocol], "more than one checkpoint action"),
+            ([protocol], [add], "duplicate checkpoint protocol"),
         ]:
             with pq.ParquetWriter(checkpoint, original.schema, compression="NONE") as writer:
                 writer.write_table(original)
+                if early:
+                    writer.write_table(pa.Table.from_pylist(early, schema=original.schema))
                 writer.write_table(removed, row_group_size=2048)
                 for row in extra:
                     writer.write_table(pa.Table.from_pylist([row], schema=original.schema))
+            assert pq.read_metadata(checkpoint).num_row_groups >= 26
             if remote:
                 store = client.fresh()
                 store.put_tree(check_remote.AT, table)
