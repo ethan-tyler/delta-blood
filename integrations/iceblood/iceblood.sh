@@ -19,6 +19,9 @@ for name in $(env -i PATH="$PATH" git rev-parse --local-env-vars) GIT_ATTR_SOURC
 done
 export GIT_NO_REPLACE_OBJECTS=1
 
+# What test can be split into, for machines that each have a checkout of their own.
+parts="reader engine-1 engine-2"
+
 remote=${ICEBLOOD_REMOTE:-https://github.com/nicosuave/iceblood.git}
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 repo=$(CDPATH= cd -- "$here/../.." && pwd)
@@ -27,7 +30,8 @@ usage() {
     cat >&2 <<USAGE
 usage: $0 materialize DIR    create a scratch checkout with the reader in it, or verify the one that is there
        $0 verify DIR         prove that DIR is the pinned Iceblood plus this repository's files
-       $0 test DIR           runner regressions, check, lint, native tests, development build and SQL fixtures
+       $0 test DIR [PART]    runner regressions, check, lint, native tests, development build and SQL fixtures,
+                             or only one part of these: $parts
        $0 sql DIR SQL        run SQL with the CLI that test built
 USAGE
     exit 2
@@ -172,24 +176,48 @@ check_dependencies() {
     done
 }
 
+# Whether the step of part $1 is to run. Without a part, all do.
+in_part() {
+    # A step of no known part would run nowhere but in a whole test.
+    known=$(for p in $parts; do [ "$p" != "$1" ] || echo yes; done)
+    [ -n "$known" ] || die "no such part: $1"
+    [ -z "$part" ] || [ "$part" = "$1" ]
+}
+
+# The part that tests file $1 of tests/. Each file builds the engine anew, so they are most of the time. A new file is
+# in engine-2 without being named here.
+part_of() {
+    case ${1##*/} in
+        column_mapping_tests.blood | decimal_tests.blood) echo engine-1 ;;
+        *) echo engine-2 ;;
+    esac
+}
+
 run_tests() {
     verify
     # From the checkout, so that it downloads nothing.
-    ICEBLOOD_REMOTE=$dir say "$here/runner_tests.sh"
+    if in_part reader; then ICEBLOOD_REMOTE=$dir say "$here/runner_tests.sh"; fi
     cd "$dir"
     say blood pkg fetch
     verify
+    # In every part: without what it leaves in the checkout's store, each engine test takes twice as long.
     say blood check
-    say blood lint pkg/delta pkg/delta_iceblood
-    say blood test -k delta.
-    say blood test pkg/engine/sources_tests.blood
+    if in_part reader; then
+        say blood lint pkg/delta pkg/delta_iceblood
+        say blood test -k delta.
+    fi
+    if in_part engine-1; then say blood test pkg/engine/sources_tests.blood; fi
     # The patch touches the transport.
-    say blood test pkg/objstore/faults_tests.blood
-    for f in "$here"/tests/*.blood; do say blood test "pkg/engine/${f##*/}"; done
-    say blood build iceblood.main --dev -o iceblood
-    say python3 "$repo/fixtures/check_iceblood.py" "$dir/iceblood"
-    say python3 "$repo/fixtures/check_decimals.py" "$dir/iceblood"
-    say python3 "$repo/fixtures/check_remote.py" "$dir/iceblood"
+    if in_part reader; then say blood test pkg/objstore/faults_tests.blood; fi
+    for f in "$here"/tests/*.blood; do
+        if in_part "$(part_of "$f")"; then say blood test "pkg/engine/${f##*/}"; fi
+    done
+    if in_part reader; then
+        say blood build iceblood.main --dev -o iceblood
+        say python3 "$repo/fixtures/check_iceblood.py" "$dir/iceblood"
+        say python3 "$repo/fixtures/check_decimals.py" "$dir/iceblood"
+        say python3 "$repo/fixtures/check_remote.py" "$dir/iceblood"
+    fi
     # What was tested is still what was verified.
     verify
 }
@@ -206,7 +234,12 @@ trap 'rm -rf "$work"' EXIT
 case $command in
     materialize) materialize ;;
     verify) verify ;;
-    test) run_tests ;;
+    test)
+        part=${3-}
+        # An empty part isn't a whole test: it may be a variable that isn't set.
+        [ $# -eq 2 ] || { [ $# -eq 3 ] && in_part "$part"; } || usage
+        run_tests
+        ;;
     sql) [ $# -eq 3 ] || usage; "$dir/iceblood" --no-init "$3" ;;
     *) usage ;;
 esac
