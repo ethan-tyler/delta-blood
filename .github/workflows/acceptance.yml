@@ -1,0 +1,40 @@
+# Build the reader into the pinned Iceblood and compare it with Delta Acceptance Testing.
+# DAT states no license: its archive is downloaded for the run and neither cached nor uploaded, and the log has no values of it.
+name: Acceptance
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: acceptance-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  dat:
+    name: Delta Acceptance Testing (linux-x86_64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.13"
+      - name: Install the pinned Blood and PyArrow
+        run: |
+          integrations/iceblood/blood.sh "$RUNNER_TEMP/blood"
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+          python -m pip install --disable-pip-version-check --only-binary :all: --require-hashes -r acceptance/requirements.txt
+      - name: Build and run the designated cases in all modes
+        run: time acceptance/release_gate.sh "$RUNNER_TEMP/iceblood"
