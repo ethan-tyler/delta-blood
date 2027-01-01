@@ -154,6 +154,24 @@ unusable "a linked source is refused" "not a regular file: ./pkg/delta/path.bloo
 rm "$scratch/pkg/delta/path.blood"
 mv "$top/path.blood" "$scratch/pkg/delta/path.blood"
 
+# ---- The parts of a test
+
+for part in "" other "engine-1 engine-2"; do refused "the part \"$part\"" "no such part" test "$scratch" "$part"; done
+pass "an unknown part is refused"
+
+# The reader part runs this file, so only the others run here, with the Blood that only notes its calls.
+rm -f "$top/blood-calls"
+for part in engine-1 engine-2; do
+    PATH="$top/bin:$PATH" "$runner" test "$scratch" "$part" > "$top/log" 2>&1 || fail "the part $part"
+done
+{
+    echo "test pkg/engine/sources_tests.blood"
+    for f in "$here"/tests/*.blood; do echo "test pkg/engine/${f##*/}"; done
+} | LC_ALL=C sort > "$top/wanted"
+grep '^test ' "$top/blood-calls" | LC_ALL=C sort > "$top/called"
+diff "$top/wanted" "$top/called" > "$top/log" || fail "the engine parts don't run every engine test once"
+pass "the engine parts run every engine test once"
+
 # ---- What Blood itself leaves behind
 
 mkdir -p "$scratch/.blood/store-main" "$scratch/.blood/pkgs"
