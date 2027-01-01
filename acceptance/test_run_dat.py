@@ -4,11 +4,13 @@ python3 -m unittest discover -s acceptance
 """
 from contextlib import redirect_stdout
 import datetime
-from decimal import Decimal
+from decimal import Context, Decimal
 import hashlib
 import io
 import json
+import math
 from pathlib import Path
+import struct
 import sys
 import tarfile
 from tempfile import TemporaryDirectory
@@ -291,7 +293,30 @@ class RunDat(unittest.TestCase):
             run_dat.received({"decimal": digits}, "DOUBLE")
             with self.subTest(digits=digits), self.assertRaisesRegex(run_dat.Mismatch, "beyond the range of FLOAT"):
                 run_dat.received({"decimal": digits}, "FLOAT")
-        # An integer or a decimal has no negative zero.
+    def test_a_float_is_rounded_once_from_its_digits(self):
+        # The bits are those of IEEE 754, and not computed by the runner. A tie goes to the even one.
+        nearest = [
+            ("1.0000000596046448", 0x3F800001), ("1.000000059604644775390624", 0x3F800000), ("1.000000059604644775390625", 0x3F800000), ("1.000000059604644775390626", 0x3F800001),
+            ("1.000000178813934326171874", 0x3F800001), ("1.000000178813934326171875", 0x3F800002), ("16777217", 0x4B800000), ("16777219", 0x4B800002),
+            ("7.006492321624086e-46", 0x00000001), ("1.401298464324817e-45", 0x00000001), ("1.1754943508222875e-38", 0x00800000),
+            ("3.4028234663852886e38", 0x7F7FFFFF), ("3.4028235677973365e38", 0x7F7FFFFF), ("340282356779733661637539395458142568447", 0x7F7FFFFF), ("0.0", 0x00000000), ("-0", 0x80000000)]
+        for digits, bits in nearest:
+            for digits, bits in [(digits, bits), (f"-{digits}", bits | 0x80000000)] if digits[0] != "-" else [(digits, bits)]:
+                with self.subTest(digits=digits):
+                    value, = struct.unpack(">f", struct.pack(">I", bits))
+                    # As a token that JSON takes for an integer comes, too.
+                    for token in [{"decimal": digits}, *([int(digits)] if digits.lstrip("-").isdigit() and digits != "-0" else [])]:
+                        got = float(run_dat.received(token, "FLOAT")["real"])
+                        self.assertEqual((got, math.copysign(1, got)), (value, math.copysign(1, value)))
+                        self.assertEqual(run_dat.received(token, "FLOAT"), run_dat.plain(value, "FLOAT"))
+        # The tie above the largest float goes to infinity, and the one below the smallest to zero: 2**-150, in full.
+        smallest_tie = str(Decimal(5**150).scaleb(-150, Context(prec=200)))
+        for digits in ["340282356779733661637539395458142568448", "3.4028235677973367e38", "7.006492321624085e-46", smallest_tie]:
+            for digits in [digits, f"-{digits}"]:
+                with self.subTest(digits=digits), self.assertRaisesRegex(run_dat.Mismatch, "beyond the range of FLOAT"):
+                    run_dat.received({"decimal": digits}, "FLOAT")
+
+    def test_an_integer_or_a_decimal_has_no_negative_zero(self):
         for kind in ["BIGINT", "DECIMAL(38,0)"]:
             self.assertNotEqual(run_dat.received({"decimal": "-0"}, kind), 0)
 
@@ -352,6 +377,14 @@ class RunDat(unittest.TestCase):
                 code, out = self.run_it()
                 self.assertEqual(code, 0 if live else 1, out)
         self.assertEqual(run_dat.live_files(self.corpus / "bad" / "delta", 0), ["a b.parquet", "old.parquet"])
+        for version in [-1, 2, 99]:
+            with self.subTest(version=version), self.assertRaisesRegex(run_dat.Mismatch, f"no commit for version {version}$"):
+                run_dat.live_files(self.corpus / "bad" / "delta", version)
+        # Without a live file, not even the placeholder itself is a name for one.
+        commit(2, ("remove", "a%20b.parquet"), ("remove", "new.parquet"))
+        self.pack()
+        self.assertEqual(self.told["stderr"], "iceblood: bad type in {table}/{data file}")
+        self.assert_fails("no live data file", 3)
         # Without the first commit, or without any, nothing says what is live.
         for path in sorted(log.glob("*.json")):
             path.unlink()

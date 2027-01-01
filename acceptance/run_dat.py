@@ -14,9 +14,9 @@ from decimal import Decimal
 import hashlib
 import http.client
 import json
+import math
 import os
 from pathlib import Path
-import struct
 import subprocess
 import sys
 import tarfile
@@ -192,7 +192,9 @@ def refusal(binary, sql, mode, table, message, files):
     done = run(binary, sql, mode)
     if done.returncode != 1 or done.stdout.strip():
         raise Mismatch(f"the statement isn't refused, but ends with exit code {done.returncode}", f"{sql}\n{done.stdout[:500]}{done.stderr.strip()}")
-    possible = [f"iceblood: {message.replace('{table}', table.as_posix()).replace('{data file}', file)}" for file in files or ["{data file}"]]
+    if "{data file}" in message and not files:
+        raise Mismatch("the table has no live data file that the diagnostic could name")
+    possible = [f"iceblood: {message.replace('{table}', table.as_posix()).replace('{data file}', file)}" for file in files or [""]]
     if done.stderr.strip() not in possible:
         raise Mismatch("unexpected diagnostic", f"{sql}\nexpected {possible!r}\nreceived {done.stderr.strip()!r}")
 
@@ -212,10 +214,9 @@ def query(table, spec, mode="default"):
     return f"SELECT {columns} FROM read_delta('{path}'{version}{trust}){where}"
 
 
-def real(value, kind):
-    """A float or double by its exact bits, apart from those of NaN. -0.0 isn't 0.0, and a FLOAT is rounded to one first."""
-    value = float(value)
-    return {"real": repr(struct.unpack("<f", struct.pack("<f", value))[0] if kind == "FLOAT" else value)}
+def real(value):
+    """A float or double by its exact value, which Python has as a double. -0.0 isn't 0.0."""
+    return {"real": repr(float(value))}
 
 
 def plain(value, kind):
@@ -223,7 +224,7 @@ def plain(value, kind):
     if value is None:
         return None
     if kind in {"FLOAT", "DOUBLE"}:
-        return real(value, kind)
+        return real(value)
     if kind == "BLOB":
         return "".join(chr(b) if 32 <= b <= 126 and b not in b"\\'\"" else f"\\x{b:02X}" for b in value)
     if isinstance(value, Decimal):
@@ -244,17 +245,15 @@ def received(value, kind):
     if kind not in {"FLOAT", "DOUBLE"}:
         return value
     if isinstance(value, str) and value in {"nan", "inf", "-inf"}:
-        return real(value, kind)
+        return real(value)
     if type(value) is not int and not isinstance(value, dict):
         return value
     digits = Decimal(value["decimal"] if isinstance(value, dict) else value)
-    try:
-        result = real(digits, kind)
-    except OverflowError:
-        result = {"real": "inf"}
-    if result["real"] in {"inf", "-inf"} or (float(result["real"]) == 0) != digits.is_zero():
+    # Rounded once, from the digits: by way of a double, some would become the neighbor of the nearest float.
+    number = pa.scalar(str(digits)).cast(pa.float32()).as_py() if kind == "FLOAT" else float(digits)
+    if math.isinf(number) or (number == 0) != digits.is_zero():
         raise Mismatch(f"a number is beyond the range of {kind}", str(digits))
-    return result
+    return real(number)
 
 
 def bag(rows):
@@ -322,6 +321,8 @@ def live_files(table, version=None):
     logs = {int(log.stem): log for log in (table / "_delta_log").glob("*.json") if log.stem.isdigit()}
     if not logs or sorted(logs) != list(range(len(logs))):
         raise Mismatch("the live files aren't known without all commits")
+    if version is not None and version not in logs:
+        raise Mismatch(f"the table has no commit for version {version}")
     live = set()
     for number in sorted(logs):
         if version is not None and number > version:
