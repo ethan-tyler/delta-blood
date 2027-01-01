@@ -172,6 +172,10 @@ grep '^test ' "$top/blood-calls" | LC_ALL=C sort > "$top/called"
 diff "$top/wanted" "$top/called" > "$top/log" || fail "the engine parts don't run every engine test once"
 pass "the engine parts run every engine test once"
 
+parts=$(sed -n 's/^parts="\(.*\)"$/\1/p' "$runner")
+grep -Fq "part: [$(echo "$parts" | sed 's/ /, /g')]" "$here/../../.github/workflows/ci.yml" > "$top/log" || fail "CI doesn't run the parts $parts"
+pass "CI runs every part"
+
 # ---- What Blood itself leaves behind
 
 mkdir -p "$scratch/.blood/store-main" "$scratch/.blood/pkgs"
