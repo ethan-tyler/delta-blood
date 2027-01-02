@@ -28,7 +28,7 @@ Iceblood also accepts `read_delta` with the same options. Use `delta_scan` for S
 ## Supported tables
 
 - Local tables with immutable files, JSON commits, classic Parquet checkpoints and V2 checkpoints.
-- Delta reader 1, reader 2 with flat `name` mapping, and reader 3 with writer 7. Reader 3 requires both feature arrays. The supported reader features are `columnMapping`, `timestampNtz`, `deletionVectors` and `v2Checkpoint`. Both arrays may be empty. Each reader feature must also appear in the writer list.
+- Delta reader 1, reader 2 with flat `name` mapping, and reader 3 with writer 7. Reader 3 requires both feature arrays. The supported reader features are `columnMapping`, `timestampNtz`, `deletionVectors`, `v2Checkpoint` and `vacuumProtocolCheck`, which only binds `VACUUM`. Both arrays may be empty. Each reader feature must also appear in the writer list.
 - Flat `long`, `integer`, `string`, `boolean`, `date`, and `decimal(p,s)` columns. Decimal data requires matching Parquet precision and scale, up to 38 digits. Iceblood returns `DOUBLE` for `AVG` and division.
 - Nonpartition `timestamp` (UTC instant) and `timestamp_ntz` (wall time) require Parquet INT64 with a logical TIMESTAMP MICROS annotation and the corresponding UTC adjustment flag. Only `timestamp_ntz` requires the `timestampNtz` feature. INT96 and legacy-only annotations are unsupported.
 - Nonpartition `binary`, `float` and `double` require unannotated BYTE_ARRAY, FLOAT and DOUBLE respectively. The reader ignores Delta log bounds for these types and both timestamp types.
