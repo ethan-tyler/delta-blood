@@ -1,0 +1,20 @@
+namespace delta_iceblood
+
+test "delta.flatten assigns preorder ids, subtree sizes and required flags" {
+    let typ: delta.FieldType = .Struct { fields: [
+        delta.Field { name: "a", nullable: true, typ: .Array { contains_null: false, element: Box.new(delta.FieldType.Map {
+            key: Box.new(delta.FieldType.Text), value: Box.new(delta.FieldType.Long), value_contains_null: true,
+        }) } },
+        delta.Field { name: "b", nullable: false, typ: .Bool },
+    ] }
+    let parts: Vec<tabular.Part> = []
+    let next: i32 = -10
+    flatten("", mut parts, mut next, "root", typ, true)?
+    assert next == -16 && parts.len() == 6
+    assert [p.name.clone() for p in parts] == ["root", "a", "element", "key", "value", "b"]
+    assert [p.size for p in parts] == [6, 4, 3, 1, 1, 1]
+    assert [p.required for p in parts] == [true, false, true, true, false, true]
+    assert [p.id for p in parts] == [-10, -11, -12, -13, -14, -15]
+    assert parts[0].form == .Struct && parts[1].form == .List && parts[2].form == .Map
+    assert parts[3].typ == .Text && parts[4].typ == .Long && parts[5].typ == .Bool
+}
