@@ -29,10 +29,10 @@ pub fn Moment.agrees_from(m: Moment) -> i64 {
 /// What the key-value pairs of a footer say about its calendar. It is as small for any footer, so that a footer can be kept with it.
 @derive(Copy, Eq, Show)
 pub struct SparkKeys {
-    priv versioned: bool = false,
+    pub versioned: bool = false,
     /// Whether a version isn't clearly a new one. There may be several.
-    priv old: bool = false,
-    priv legacy: bool = false,
+    pub old: bool = false,
+    pub legacy: bool = false,
 }
 
 /// Takes note of a pair, as its bytes are in the file. One without a value has an empty one here.

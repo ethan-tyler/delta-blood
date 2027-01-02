@@ -1197,19 +1197,20 @@ index a6ca2bf..728457d 100644
          Dep { name: "json", source: .Path { path: "../json" } }
          Dep { name: "csv", source: .Path { path: "../csv" } }
 diff --git a/pkg/scan/parquet_types_tests.blood b/pkg/scan/parquet_types_tests.blood
-index 21075ea..59fbdfe 100644
+index 21075ea..c2c112a 100644
 --- a/pkg/scan/parquet_types_tests.blood
 +++ b/pkg/scan/parquet_types_tests.blood
-@@ -293,3 +293,13 @@ test "strict primitive roots distinguish absent fields from ambiguous names, gro
+@@ -293,3 +293,14 @@ test "strict primitive roots distinguish absent fields from ambiguous names, gro
          if !ok { assert !e.counted && e.bounds.len() == 0 }
      }
  }
 +
 +test "bounds tell which groups are complete, but not by dates whose calendar isn't checked yet" {
 +    let date = tabular.ParquetType { physical: .Int32, logical: .Date }
-+    for (typ, allowed, told) in [(tabular.Type.Date, [tabular.ParquetType { dated: true, ..date.clone() }], false), (.Date, [date.clone()], true), (.Int, [tabular.ParquetType { physical: .Int32 }], true), (.Date, [], true)] {
-+        let t = restricted_table(typ, allowed)
-+        if allowed.len() == 0 { t.parquet_types = [] }
++    let number = tabular.ParquetType { physical: .Int32 }
++    for (typ, rule, told) in [(tabular.Type.Date, Option<tabular.ParquetType>.Some(tabular.ParquetType { dated: true, ..date.clone() }), false), (.Date, .Some(date.clone()), true), (.Int, .Some(number.clone()), true), (.Date, .None, true)] {
++        let t = restricted_table(typ, [])
++        t.parquet_types = if rule is .Some(r) { [(tabular.PLAIN_ID, [r.clone()])] } else { [] }
 +        let c = Column { name: "i", field_id: tabular.PLAIN_ID, kind: .Int, unit: unit_of(typ) }
 +        assert bind(ScanSpec { columns: [move c], ranges: [], parted: .Some(0) }, t)?.parted == if told { .Some(0) } else { .None }
 +    }
