@@ -471,6 +471,40 @@ def require_checkpoint(binary, table):
         hidden.rename(checkpoint)
 
 
+def check_v2_counts(binary, table, expected):
+    # Spark 4.2 writes no count tags. Exercise newer tags on the same DV sidecars
+    # after comparing the untouched checkpoint, with the early commits still absent.
+    log = table / "_delta_log"
+    (manifest,) = log.glob(f"{2:020}.checkpoint.*.json")
+    original = manifest.read_text()
+    rows = [json.loads(line) for line in original.splitlines()]
+    (metadata,) = [r["checkpointMetadata"] for r in rows if r.get("checkpointMetadata")]
+    assert not metadata.get("tags")
+    parts = [r["sidecar"] for r in rows if r.get("sidecar")]
+    files = [row for part in parts for row in pq.read_table(log / "_sidecars" / part["path"]).to_pylist()]
+    counts = {
+        "sidecarNumActions": len(files),
+        "sidecarSizeInBytes": sum(part["sizeInBytes"] for part in parts),
+        "numOfAddFiles": sum(row.get("add") is not None for row in files),
+    }
+    assert counts["sidecarNumActions"] > counts["numOfAddFiles"] > 0
+
+    def write(values):
+        metadata["tags"] = {k: str(v) for k, v in values.items()}
+        manifest.write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+    try:
+        write(counts)
+        check(binary, table, 2, False, "", expected)
+        for key, actual in counts.items():
+            write({**counts, key: actual + 1})
+            query(binary, f"SELECT count(*) FROM {scan(table, 2, False)}",
+                  error=f"{key} recorded {actual + 1}, actual {actual}")
+        print("PASS V2 counts on Spark sidecars", flush=True)
+    finally:
+        manifest.write_text(original)
+
+
 def exercise(spark, binary, table, writer, failures):
     name = f"delta.`{table}`"
     log = table / "_delta_log"
@@ -492,6 +526,8 @@ def exercise(spark, binary, table, writer, failures):
         if writer in (None, nested) and version == 2:
             require_checkpoint(binary, table)
         verify(binary, table, version, where, expected, failures)
+        if writer is None and table.name == "json" and version == 2:
+            check_v2_counts(binary, table, expected)
         if writer is vacuum and version == 1:
             # From here on, no JSON history can stand in for the checkpoint with the feature.
             require_checkpoint(binary, table)
