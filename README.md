@@ -37,7 +37,7 @@ Iceblood also accepts `read_delta` with the same options. Use `delta_scan` for S
 
 `id` mapping, nested schemas, timestamp travel, and multipart V1 checkpoints are outside the supported scope.
 
-Tables whose commits go through a catalog or a coordinator are refused, as the log may lack their latest commits. That is any version with the feature `catalogManaged` or `catalogOwned-preview`, or with the feature or a property of legacy coordinated commits, such as `coordinatedCommits-preview` or `delta.coordinatedCommits.commitCoordinator-preview`. Versions from before a coordinator, or after a downgrade that removed both its feature and its properties, can be read.
+Tables whose commits go through a catalog or a coordinator are refused, as the log may lack their latest commits. That is any version with the feature `catalogManaged` or `catalogOwned-preview`, or with the feature or a property of legacy coordinated commits, such as `coordinatedCommits-preview` or `delta.coordinatedCommits.commitCoordinator-preview`. Versions from before a coordinator, or after a downgrade that removed both its feature and its properties, can be read. The exception is `managed-commit-dev`, which Delta Spark 3.2 listed as a reader feature, too: a version stays refused, even after a downgrade, while reading it takes a commit or checkpoint with that protocol.
 
 Counts and pruning bounds from the Delta log are off by default. Set `trust_log_stats => true` only when you trust the publisher’s counts and bounds. Inaccurate statistics can change query results.
 

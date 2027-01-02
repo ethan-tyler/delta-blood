@@ -54,19 +54,31 @@ test "a coordinator is refused from a commit's protocol or metadata alone, in ei
 test "every name that Delta gave to coordinated commits is refused, whatever its value, and no other one" {
     for name in ["managed-commit-dev", "managed-commit-preview", "managedCommit-preview", "managedCommit", "coordinatedCommits-preview", "coordinatedCommits", "COORDINATEDCOMMITS-preview"] {
         assert commits_refusal(["${features_line("\"$name\"")}\n${contract_meta()}"]) == refused_for("the feature $name")
-        // The first releases had it as a feature for readers.
+        // Delta Spark 3.2 had managed-commit-dev as a feature for readers, too. That alone refuses it, and for good: a
+        // history with such a protocol can't be replayed, even if a later one is clean.
         let both: str = "{\"protocol\":{\"minReaderVersion\":3,\"minWriterVersion\":7,\"readerFeatures\":[\"$name\"],\"writerFeatures\":[\"$name\"]}}"
-        assert commits_refusal(["$both\n${contract_meta()}"]).starts_with("unsupported: ")
+        let after: Vec<Vec<str>> = [[], [PROTOCOL_JSON.clone()]]
+        for later in after {
+            let history: Vec<str> = ["$both\n${contract_meta()}"]
+            history.append_cloned(later)
+            assert commits_refusal(history) == "unsupported: Delta line 1: Delta reader feature $name"
+        }
     }
     for key in [
         "delta.managedCommits.commitOwner-dev", "delta.managedCommits.commitOwnerConf-dev", "delta.managedCommits.tableConf-dev",
         "delta.managedCommits.commitOwner-preview", "delta.managedCommit.commitOwner-preview", "delta.managedCommit.commitOwner",
         COORDINATOR_KEY, "delta.coordinatedCommits.commitCoordinatorConf-preview", "delta.coordinatedCommits.tableConf-preview",
-        "delta.coordinatedCommits.commitCoordinator", "delta.coordinatedcommits.commitcoordinator-preview",
+        "delta.coordinatedCommits.commitCoordinator", "delta.coordinatedcommits.commitcoordinator-preview", "delta.coordinatedCommits.somethingNew",
     ] {
         for value in ["\"in-memory\"", "\"\"", "\"{}\"", "null"] {
             assert commits_refusal(["$PROTOCOL_JSON\n${config_line("\"k\":\"v\",\"$key\":$value")}"]) == refused_for(key)
         }
+    }
+    for name in ["managedCommitment", "managed-commit", "managed-commit-development", "managedCommits-preview", "coordinatedCommitsAudit", "coordinatedCommits-preview2", "coordinated-commits", "xcoordinatedCommits-preview"] {
+        assert commits_refusal(["${features_line("\"$name\"")}\n${contract_meta()}"]) == "nothing"
+    }
+    for key in ["delta.coordinatedCommitsAudit", "delta.coordinatedCommits", "delta.managedCommitment.owner", "delta.managedCommitsX.a", "delta.managed-commit.a", "coordinatedCommits.commitCoordinator-preview", "my.delta.coordinatedCommits.a", "delta.", ""] {
+        assert commits_refusal(["$PROTOCOL_JSON\n${config_line("\"$key\":\"v\"")}"]) == "nothing"
     }
     // What a coordinator needs, and what a downgrade leaves, doesn't say that there is one.
     assert commits_refusal(["${features_line("\"inCommitTimestamp\",\"checkpointProtection\"")}\n${config_line("\"delta.enableInCommitTimestamps\":\"true\",\"coordinator\":\"delta.coordinatedCommits.\"")}"]) == "nothing"
@@ -156,6 +168,25 @@ test "a coordinator is refused from classic and both V2 checkpoints, and not as 
     }
 }
 
+test "a coordinator is refused from a classic checkpoint of a table with reader version 2 and mapped columns" {
+    let schema: str = struct_of([mapped_field("x", "long", "p", "1")])
+    let mode: (str, Option<str>) = ("delta.columnMapping.mode", .Some("name"))
+    let cases: Vec<(Option<Vec<str>>, Vec<(str, Option<str>)>, str)> = [
+        (.Some(["columnMapping", COORDINATED]), [mode.clone()], by_feature()),
+        (.Some(["columnMapping"]), [mode.clone(), (COORDINATOR_KEY, .Some("dynamodb"))], by_key()),
+        (.None, [(COORDINATOR_KEY, .Some("dynamodb")), mode.clone()], by_key()),
+        (.Some(["columnMapping"]), [mode.clone()], "nothing"),
+    ]
+    for (features, config, why) in cases {
+        let protocol = CheckpointRow { protocol: .Some(CheckpointProtocol { reader: 2, writer: if features is .None { 5 } else { 7 }, writer_features: features.clone() }) }
+        let metadata = CheckpointRow { metadata: .Some(CheckpointMetadata { id: "table", schema: schema.clone(), partition_columns: [], provider: "parquet", configuration: config.clone() }) }
+        let orders: Vec<Vec<Result<CheckpointRow, Error>>> = [[.Ok(protocol.clone()), .Ok(metadata.clone())], [.Ok(metadata.clone()), .Ok(protocol.clone())]]
+        for rows in orders {
+            for whole in [false, true] { assert based_refusal(CLASSIC, rows, "", [], whole)? == why }
+        }
+    }
+}
+
 test "a coordinator is refused from a V2 checkpoint in JSON, and after any checkpoint until a commit takes it back" {
     let v2: str = "{\"protocol\":{\"minReaderVersion\":3,\"minWriterVersion\":7,\"readerFeatures\":[\"v2Checkpoint\"],\"writerFeatures\":[\"v2Checkpoint\"]}}"
     let version: str = "{\"checkpointMetadata\":{\"version\":1}}"
@@ -180,15 +211,27 @@ test "a coordinator is refused from a V2 checkpoint in JSON, and after any check
     assert based_refusal(CLASSIC, both, "", [contract_meta(), features_line("")])? == "nothing"
 }
 
-test "a log without the checkpoint that was passed over still refuses a coordinator" {
-    let commits: Vec<str> = ["$PROTOCOL_JSON\n${contract_meta()}", "${coordinated_protocol()}\n${coordinated_meta()}"]
-    let names = commits_named(2)
-    names.push(CLASSIC.clone())
-    let .Some(base) = plan_log(names, .None)?.checkpoint() else { assert false; return }
-    let plan = plan_log(pass_over(names, base), .None)?
-    assert plan.checkpoint() is .None
-    let entries = plan.commits()
-    let state = start_replay(move plan, .None)?
-    for entry in entries { state = Replay.apply(move state, entry, commits[entry.index])? }
-    assert (try Replay.finish(move state)) is .Err(.Unsupported { .. })
+test "a coordinated table whose checkpoint is passed over for another reason is refused from its commits" {
+    let v2: str = "\"minReaderVersion\":3,\"minWriterVersion\":7,\"readerFeatures\":[\"v2Checkpoint\"],\"writerFeatures\":[\"v2Checkpoint\""
+    let sidecar: str = "{\"sidecar\":{\"path\":\"s3://other/a.parquet\",\"sizeInBytes\":1,\"modificationTime\":1}}"
+    for (protocol, meta, why) in [
+        ("{\"protocol\":{$v2,\"$COORDINATED\"]}}", contract_meta(), by_feature()),
+        ("{\"protocol\":{$v2]}}", coordinated_meta(), by_key()),
+        ("{\"protocol\":{$v2]}}", contract_meta(), "nothing"),
+    ] {
+        let doc: str = "{\"checkpointMetadata\":{\"version\":1}}\n$protocol\n$meta\n$sidecar\n"
+        assert based_refusal(UUID_JSON, [], doc, [])? == "passed over: unsupported: non-local sidecar name"
+        // The same table in its commits, which the adapter reads next.
+        let commits: Vec<str> = ["$PROTOCOL_JSON\n${contract_meta()}", "$protocol\n$meta"]
+        let names = commits_named(2)
+        names.push(UUID_JSON.clone())
+        let .Some(base) = plan_log(names, .None)?.checkpoint() else { assert false; return }
+        let plan = plan_log(pass_over(names, base), .None)?
+        assert plan.checkpoint() is .None
+        let entries = plan.commits()
+        let state = start_replay(move plan, .None)?
+        for entry in entries { state = Replay.apply(move state, entry, commits[entry.index])? }
+        let found: str = match (try Replay.finish(move state)) { .Ok(_) => "nothing", .Err(e) => why_refused(e) }
+        assert found == why
+    }
 }

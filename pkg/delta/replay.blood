@@ -113,16 +113,20 @@ priv fn check_mode(image: Image) fails { Error } {
     if !seen.contains("columnMapping") { fail .Unsupported { what: "Delta column mapping without its writer feature" } }
 }
 
-/// Whether a writer feature or a table property is one of legacy coordinated commits. Delta Spark called them
-/// managed-commit-dev, managed-commit-preview, managedCommit-preview and coordinatedCommits-preview, and looks features
-/// up in any case. The properties start with `delta.`: the coordinator's name and configuration, and the table's.
+/// Whether a writer feature is the one of legacy coordinated commits, in any case, as Delta Spark looks features up.
+/// The first four are what it called the feature. Then come the name in its RFC and the last one without the suffix.
 priv fn is_coordinated(name: str) -> bool {
-    let low: str = std.text.ascii_lower_str(name)
-    low.starts_with("coordinatedcommits") || low.starts_with("managedcommit") || low.starts_with("managed-commit")
+    match std.text.ascii_lower_str(name) {
+        "managed-commit-dev" | "managed-commit-preview" | "managedcommit-preview" | "coordinatedcommits-preview" => true,
+        "managedcommit" | "coordinatedcommits" => true,
+        _ => false,
+    }
 }
 
+/// Whether a table property is about a coordinator: its name, its configuration, the table's or anything else there.
 priv fn is_coordinator_property(key: str) -> bool {
-    std.text.ascii_lower_str(key).starts_with("delta.") && is_coordinated(key[6..key.len()])
+    let low: str = std.text.ascii_lower_str(key)
+    low.starts_with("delta.managedcommits.") || low.starts_with("delta.managedcommit.") || low.starts_with("delta.coordinatedcommits.")
 }
 
 /// Refuse a version in which a coordinator is in charge: it may have commits that are not in `_delta_log` yet, and only
