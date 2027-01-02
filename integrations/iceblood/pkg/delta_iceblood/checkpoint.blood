@@ -48,8 +48,11 @@ priv fn checkpoint_pairs(c: scan.Cell, name: str, counts_only: bool = false) -> 
     let .Map(pairs) = c else { fail .Corrupt { what: "missing checkpoint $name" } }
     let out: Vec<(str, Option<str>)> = []
     for (k, v) in pairs {
-        let key: str = checkpoint_text(k, name)?
-        if counts_only && !delta.is_checkpoint_count(key) { continue }
+        let key: str = if counts_only {
+            let .Ok(tag) = try checkpoint_text(k, name) else { continue }
+            if !delta.is_checkpoint_count(tag) { continue }
+            move tag
+        } else { checkpoint_text(k, name)? }
         let value: Option<str> = if v.is_null() { .None } else { .Some(checkpoint_text(v, name)?) }
         out.push((move key, move value))
     }

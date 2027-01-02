@@ -47,10 +47,10 @@ def run(binary, parent, suffix):
     query(binary,sql,[{"total":330}])
     query(binary,f"select sum(amount) as total from {source(table,1)}",[{"total":350}])
     if suffix.endswith("parquet"):
-        # Unknown values must never be decoded, even for repeated keys.
-        unknown = [("future", None), ("future", b"\xff")]
+        # Ignore unreadable keys and skip unknown values, even for repeated keys.
+        unknown = [(b"future", None), (b"future", b"\xff"), (b"\xff\xfe", b"1")]
         raw = schema.set(0, pa.field("checkpointMetadata", pa.struct([
-            ("version", pa.int64()), ("tags", pa.map_(pa.string(), pa.binary()))])))
+            ("version", pa.int64()), ("tags", pa.map_(pa.binary(), pa.binary()))])))
         rows = [{"checkpointMetadata":{"version":1, "tags":unknown}}, *top[1:]]
         batch = pa.Table.from_pylist(rows, schema=raw).cast(schema, safe=False)
         pq.write_table(batch, target)
