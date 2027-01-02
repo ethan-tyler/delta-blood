@@ -374,6 +374,9 @@ def exercise(spark, binary, table, writer, failures):
         if writer is None and version == 2:
             require_checkpoint(binary, table)
         verify(binary, table, version, where, expected, failures)
+        if writer is vacuum and version == 1:
+            # From here on, no JSON history can stand in for the checkpoint with the feature.
+            require_checkpoint(binary, table)
         if writer is scalars and version == 0:
             changed_row(binary, table, expected)
 

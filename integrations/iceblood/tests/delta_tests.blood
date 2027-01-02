@@ -93,7 +93,7 @@ test "a Delta checkpoint that has a file both live and removed, or a protocol or
         assert delta_refusal(d, q)? == "unsupported: the file path file:///old.parquet, which isn't a plain relative one"
         checkpoint_in(d, "city=Zürich/a.parquet", "old.parquet", "['catalogManaged']")?
         assert delta_refusal(d, q)? == "unsupported: a catalog-managed Delta table"
-        // A checkpoint beyond this reader is passed over for the commits. One that names a coordinator never is.
+        // A coordinator alone is no reason to pass a checkpoint over, so commits that don't name it can't hide it.
         checkpoint_in(d, "city=Zürich/a.parquet", "old.parquet", "['coordinatedCommits-preview']")?
         let coordinated: str = "unsupported: a Delta table with a commit coordinator (the feature coordinatedCommits-preview), which may hold commits that are not in the log"
         assert delta_refusal(d, q)? == coordinated

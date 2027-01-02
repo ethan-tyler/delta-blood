@@ -47,7 +47,7 @@ def run(binary, parent, suffix):
     query(binary,sql,[{"total":330}])
     query(binary,f"select sum(amount) as total from {source(table,1)}",[{"total":350}])
     # A coordinator that only the checkpoint names is refused, though all commits are there and say nothing of it.
-    first = copy(ROOT / "orders" / "_delta_log" / f"{0:020}.json", log)
+    first = Path(copy(ROOT / "orders" / "_delta_log" / f"{0:020}.json", log))
     marked = dict(protocol, writerFeatures=["v2Checkpoint","coordinatedCommits-preview"])
     config = {"delta.coordinatedCommits.commitCoordinator-preview":"in-memory"}
     owned = dict(meta, configuration=config if suffix.endswith("json") else list(config.items()))
@@ -56,11 +56,24 @@ def run(binary, parent, suffix):
         query(binary,sql,error="a commit coordinator")
     write(top)
     query(binary,sql,[{"total":330}])
-    Path(first).unlink()
+    first.unlink()
     qualified = {"sidecar":dict(top[-1]["sidecar"],path=file.as_uri())}
     write(top[:-1]+[qualified])
     query(binary,sql,[{"total":330}])
     foreign = {"sidecar":dict(top[-1]["sidecar"],path=(parent/file.name).as_uri())}
+    # A checkpoint that is passed over for its sidecar leaves it to the commits, which name the same coordinator.
+    history = [json.loads(line) for line in (ROOT / "orders" / "_delta_log" / first.name).read_text().splitlines()]
+    plain = [a for a in history if not a.keys() & {"protocol","metaData"}]
+    for p, config, error in [(marked,{},"a commit coordinator"),(protocol,config,"a commit coordinator"),(protocol,{},None)]:
+        now = next(a["metaData"] for a in history if "metaData" in a)
+        now = {"metaData":dict(now,configuration=dict(now["configuration"],**config))}
+        first.write_text("".join(json.dumps(a)+"\n" for a in [{"protocol":p},now,*plain]))
+        config = now["metaData"]["configuration"]
+        owned = dict(meta, configuration=config if suffix.endswith("json") else list(config.items()))
+        write([top[0],{"protocol":p},{"metaData":owned},*top[3:-1],foreign])
+        query(binary,sql,None if error else [{"total":330}],error=error)
+    first.unlink()
+    query(binary,sql,error="non-local sidecar name")
     for broken in [top+[qualified],top[:-1]+[foreign],top[1:],top+[top[-1]],top+[top[0]],[{"checkpointMetadata":{"version":0}}]+top[1:],
                    top[:-1]+[{"sidecar":dict(top[-1]["sidecar"],path="%2e%2e%2fx.parquet")}],
                    top[:-1]+[{"sidecar":dict(top[-1]["sidecar"],sizeInBytes=10)}]]:
