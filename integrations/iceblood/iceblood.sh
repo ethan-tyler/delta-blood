@@ -3,8 +3,8 @@
 # It creates checkouts and never changes the inputs of one that exists.
 set -eu
 
-revision=4b1544880848bb68b7911297c96ac2af1582b87e
-# Blood 0.0.24 package.lock hashes and corresponding dependency trees.
+revision=88e881de0f0c67ee7900a125a4fe4f281809363c
+# Blood 0.0.25 package.lock hashes and corresponding dependency trees.
 dependencies="34e30df77accd39de278609f30181eeae12ff323e1950d86f8089570b24ef1a6:e2066c684e19a8de3b8521f63aa263cac5324645
 8a1f379c2dc5c104a848d3054e63718cef44a8c8c8ce68e5d31af107378d34e9:6b61760b92d1d1d523bc021b44bd8f7ae4e67ad5
 ec061b2fa95699e662451259f0102f0d1554c05b6800c08de4d7a5ea1469e0d4:04e0f7b8b9f310b49b7b64518adb5751707daee5

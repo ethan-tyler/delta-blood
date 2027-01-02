@@ -1,49 +1,49 @@
 diff --git a/pkg/engine/amend.blood b/pkg/engine/amend.blood
-index 2bb464f..3c11a65 100644
+index bf5a038..e4c61ce 100644
 --- a/pkg/engine/amend.blood
 +++ b/pkg/engine/amend.blood
-@@ -203,7 +203,7 @@ priv fn prepare_amend(j: Job, s: sql.Statement, name: Vec<str>, o: ledger.Open,
-     let b: Statement = optimize(bind_amending(q, tables, j.known, m, now, lake.lucky(), pivots, lake.caller, lake.pl_bindings(), lake.pl_params, regclasses, lake.pg_wire) catch { e => fail located(j.text, e) })
+@@ -204,7 +204,7 @@ priv fn prepare_amend(j: Job, s: sql.Statement, name: Vec<str>, o: ledger.Open,
      lake.sow(b)
      b.numbers = lake.numbering()
+     let remotes: Vec<RemoteEndpoint> = attach_remote_fragments(mut b, tables, mut lake, pool, j.limits.scan.workers)?
 -    lake.list_sources(b, tables, pool) catch { e => fail located(j.text, e) }
 +    lake.list_sources(b, tables, pool, j.limits.scan.takes(.Skip)) catch { e => fail located(j.text, e) }
-     (Prepared { statement: move b, tables: move tables }, move m)
+     (Prepared { statement: move b, tables: move tables, remotes: move remotes }, move m)
  }
 
 diff --git a/pkg/engine/attached.blood b/pkg/engine/attached.blood
-index abbb0ea..c1ee99a 100644
+index 2597220..d486560 100644
 --- a/pkg/engine/attached.blood
 +++ b/pkg/engine/attached.blood
-@@ -61,7 +61,12 @@ priv fn mount_of(place: str, name: str, settings: Vec<sql.Setting>, at: u64) ->
+@@ -81,7 +81,12 @@ priv fn mount_of(place: str, name: str, settings: Vec<sql.Setting>, at: u64) ->
              "secret" => fail sql.SyntaxError { at: s.at, what: "the secret for a store is found by its SCOPE: leave out SECRET" },
              _ => {
                  if s.pairs.len() > 0 { fail sql.SyntaxError { at: s.at, what: "this setting takes a plain value" } }
--                m.call.options.push((s.name.clone(), text_of(s)?))
+-                opts.push((s.name.clone(), text_of(s)?))
 +                if kind == .Delta && s.name == "trust_log_stats" {
 +                    if !s.literal_bool { fail sql.SyntaxError { at: s.at, what: "trust_log_stats of ATTACH TYPE delta has to be a boolean" } }
-+                    m.call.options.push((s.name.clone(), std.text.lower(s.value)))
++                    opts.push((s.name.clone(), std.text.lower(s.value)))
 +                } else {
-+                    m.call.options.push((s.name.clone(), text_of(s)?))
++                    opts.push((s.name.clone(), text_of(s)?))
 +                }
              }
          }
      }
 diff --git a/pkg/engine/change.blood b/pkg/engine/change.blood
-index b8365f4..357b684 100644
+index b187bcc..a7f7e23 100644
 --- a/pkg/engine/change.blood
 +++ b/pkg/engine/change.blood
-@@ -647,7 +647,7 @@ priv fn prepare_fill(j: Job, name: Vec<str>, move f: Filling, query: Vec<sql.Que
-     s.numbers = lake.numbering()
-     // Files hold the bytes of texts, and rows go into partitions by them.
-     let p = Prepared { statement: Statement { by_number: .Some([]), ..optimize(s) }, tables: move tables }
+@@ -654,7 +654,7 @@ priv fn prepare_fill(j: Job, name: Vec<str>, move f: Filling, query: Vec<sql.Que
+     let opt_stmt: Statement = Statement { by_number: .Some([]), ..optimize(s) }
+     let remotes: Vec<RemoteEndpoint> = attach_remote_fragments(mut opt_stmt, tables, mut lake, pool, j.limits.scan.workers)?
+     let p = Prepared { statement: move opt_stmt, tables: move tables, remotes: move remotes }
 -    lake.list_sources(p.statement, p.tables, pool) catch { e => fail located(j.text, e) }
 +    lake.list_sources(p.statement, p.tables, pool, j.limits.scan.takes(.Skip)) catch { e => fail located(j.text, e) }
      p
  }
 
 diff --git a/pkg/engine/constraints.blood b/pkg/engine/constraints.blood
-index 315aa1b..38b54cd 100644
+index 1b0c85f..e3a762d 100644
 --- a/pkg/engine/constraints.blood
 +++ b/pkg/engine/constraints.blood
 @@ -263,7 +263,7 @@ priv fn key_differs(j: Job, o: ledger.Open, r: tabular.Rule, new: Vec<str>, mut
@@ -65,23 +65,49 @@ index 315aa1b..38b54cd 100644
      defer a.close()
      if a.rows() > 0 { fail said("a row of the table breaks CHECK (${r.sql})") }
 diff --git a/pkg/engine/ducklake_write.blood b/pkg/engine/ducklake_write.blood
-index e9d775e..8f5a468 100644
+index 6c1f613..ac805b3 100644
 --- a/pkg/engine/ducklake_write.blood
 +++ b/pkg/engine/ducklake_write.blood
-@@ -507,7 +507,7 @@ priv fn dl_amend(
-     let b: Statement = optimize(bind_amending(q, tables, j.known, m, now, lake.lucky(), pivots, lake.caller, lake.pl_bindings(), lake.pl_params, regclasses, lake.pg_wire) catch { e => fail located(j.text, e) })
+@@ -522,7 +522,7 @@ priv fn dl_amend(
      lake.sow(b)
      b.numbers = lake.numbering()
+     let remotes: Vec<RemoteEndpoint> = attach_remote_fragments(mut b, tables, mut lake, pool, j.limits.scan.workers)?
 -    lake.list_sources(b, tables, pool) catch { e => fail located(j.text, e) }
 +    lake.list_sources(b, tables, pool, j.limits.scan.takes(.Skip)) catch { e => fail located(j.text, e) }
-     let p = Prepared { statement: move b, tables: move tables }
+     let p = Prepared { statement: move b, tables: move tables, remotes: move remotes }
      let a: Answer = j.run(p, pool)?
      if m.branches.any(|b_act: Branch| -> bool { b_act.act == .Error }) { check_errors(a, m)? }
+diff --git a/pkg/engine/ivm_apply.blood b/pkg/engine/ivm_apply.blood
+index 37f52ac..2370c02 100644
+--- a/pkg/engine/ivm_apply.blood
++++ b/pkg/engine/ivm_apply.blood
+@@ -286,7 +286,7 @@ priv fn ivm_run_in_ctx(
+ ) -> (u64, Vec<u64>, Vec<str>) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+     pool.heed()
+     defer pool.unheed()
+-    let stats: Vec<TableStats> = read_stats(s, tables, pool, j.limits.scan.takes(.Counts)) catch { e => fail stopped_or(located("", e), pool) }
++    let stats: Vec<TableStats> = read_stats(s, tables, pool, j.limits.scan.takes(.Counts), j.limits.scan.takes(.Skip)) catch { e => fail stopped_or(located("", e), pool) }
+     let memory: u64 = ivm_ctx_memory(j)
+     let opt: scan.ScanOptions = j.limits.scan
+     let most: u64 = std.num.min(opt.most_memory, std.num.max(memory / 8, std.num.min(memory / 2, LEAST_FETCHED)))
+diff --git a/pkg/engine/matview_refresh.blood b/pkg/engine/matview_refresh.blood
+index bc7a9fb..bdf22bf 100644
+--- a/pkg/engine/matview_refresh.blood
++++ b/pkg/engine/matview_refresh.blood
+@@ -764,7 +764,7 @@ priv fn execute_full_refresh(
+         let remotes: Vec<RemoteEndpoint> = attach_remote_fragments(mut opt_stmt, tables, mut lake, pool, j.limits.scan.workers)?
+         Prepared { statement: move opt_stmt, tables: move tables, remotes: move remotes }
+     }
+-    lake.list_sources(p.statement, p.tables, pool) catch { e => fail located(j.text, e) }
++    lake.list_sources(p.statement, p.tables, pool, j.limits.scan.takes(.Skip)) catch { e => fail located(j.text, e) }
+
+     // Stream rows to new Parquet files under `--memory`.
+     let shape: Layout = layout_of(storage)?
 diff --git a/pkg/engine/package.blood b/pkg/engine/package.blood
-index d407cf7..98469e3 100644
+index 45a5cd0..281e444 100644
 --- a/pkg/engine/package.blood
 +++ b/pkg/engine/package.blood
-@@ -18,6 +18,7 @@ Package {
+@@ -21,6 +21,7 @@ Package {
          Dep { name: "objstore", source: .Path { path: "../objstore" } }
          Dep { name: "exec", source: .Path { path: "../exec" } }
          Dep { name: "listing", source: .Path { path: "../listing" } }
@@ -90,24 +116,24 @@ index d407cf7..98469e3 100644
          Dep { name: "json", source: .Path { path: "../json" } }
          Dep { name: "csv", source: .Path { path: "../csv" } }
 diff --git a/pkg/engine/pivots.blood b/pkg/engine/pivots.blood
-index b055155..f624fbd 100644
+index 0ba0b80..1c052a2 100644
 --- a/pkg/engine/pivots.blood
 +++ b/pkg/engine/pivots.blood
-@@ -85,7 +85,7 @@ priv fn find_pivots(names: Names, tables: Vec<TableInfo>, text: str, known: Vec<
-             opt_s = optimize(s2, opt)
+@@ -86,7 +86,7 @@ priv fn find_pivots(names: Names, tables: Vec<TableInfo>, text: str, known: Vec<
          }
-         let p = Prepared { statement: move opt_s, tables: move mine }
+         let remotes: Vec<RemoteEndpoint> = attach_remote_fragments(mut opt_s, mine, mut lake, pool, opt.workers)?
+         let p = Prepared { statement: move opt_s, tables: move mine, remotes: move remotes }
 -        lake.list_sources(p.statement, p.tables, pool) catch { e => fail located(text, e) }
 +        lake.list_sources(p.statement, p.tables, pool, opt.takes(.Skip)) catch { e => fail located(text, e) }
          let a: Answer = p.run(pool, opt)?
          let found: Vec<str> = []
          let seen: Map<str, bool> = Map.new()
 diff --git a/pkg/engine/session.blood b/pkg/engine/session.blood
-index c8539cb..ccdd7d1 100644
+index a00d494..481e373 100644
 --- a/pkg/engine/session.blood
 +++ b/pkg/engine/session.blood
-@@ -515,7 +515,7 @@ priv fn plan_query(q: sql.Query, text: str, known: Vec<exec.Ex>, mut lake: Lake,
-     let p = Prepared { statement: optimize(s, opt), tables: move tables, join_meta: move join_meta, heavy_keys_on: opt.takes(.HeavyKeys) }
+@@ -778,7 +778,7 @@ priv fn plan_query(q: sql.Query, text: str, known: Vec<exec.Ex>, mut lake: Lake,
+     let p = Prepared { statement: move opt_stmt, tables: move tables, join_meta: move join_meta, heavy_keys_on: opt.takes(.HeavyKeys), elements_on: opt.takes(.EarlyGroups) && opt.takes(.Share), remotes: move remotes, matviews: move matviews }
      pool.trace.end(better)
      check_stopped(pool)?
 -    if resolve { lake.list_sources(p.statement, p.tables, pool) catch { e => fail located(text, e) } }
@@ -115,7 +141,7 @@ index c8539cb..ccdd7d1 100644
      p
  }
 
-@@ -751,7 +751,7 @@ priv fn Prepared.run_heeding(p: Prepared, mut cache: Option<Box<JoinCache>>, poo
+@@ -1025,7 +1025,7 @@ priv fn Prepared.run_heeding(p: Prepared, mut cache: Option<Box<JoinCache>>, poo
      defer pool.trace.end(run)
      let from: Since = if measure || run > 0 { Since { ns: profile_now(), net: pool.stats() } } else { Since {} }
      let sizes: u64 = pool.trace.begin("read statistics")
@@ -125,7 +151,7 @@ index c8539cb..ccdd7d1 100644
      let applying: u64 = pool.trace.begin("apply statistics")
      let settled: Option<Statement> = with_listed_counts(p.statement, stats) catch { e => fail located("", e) }
 diff --git a/pkg/engine/sources.blood b/pkg/engine/sources.blood
-index 9de6aa0..6aabcd4 100644
+index 0593986..bd36018 100644
 --- a/pkg/engine/sources.blood
 +++ b/pkg/engine/sources.blood
 @@ -10,6 +10,7 @@ namespace engine
@@ -243,16 +269,16 @@ index 9de6aa0..6aabcd4 100644
      pool.listings.clear_due()
      if !tables.any(|t: TableInfo| -> bool { t.source is .Some(_) }) { return }
      let id: u64 = pool.trace.begin("list files")
-@@ -286,7 +300,7 @@ pub fn Lake.list_sources(lake: Lake, s: Statement, tables: Vec<TableInfo>, pool:
-     let wants: Vec<Wants> = wants_of(s, tables)
+@@ -287,7 +301,7 @@ pub fn Lake.list_sources(lake: Lake, s: Statement, tables: Vec<TableInfo>, pool:
      for i in 0..tables.len() {
+         if wants[i].specs.len() == 0 { continue }
          let .Some(r) = tables[i].source else { continue }
 -        let (want, key) = source_demand(tables[i], r, wants[i])
 +        let (want, key) = source_demand(tables[i], r, wants[i], skip)
          if r.version.len() > 0 && pool.listings.reserve(key) { continue }
          for x in lake.sources.all {
              if x.number != r.number { continue }
-@@ -310,8 +324,8 @@ priv fn listed_again(t: tabular.Table, r: SourceRef, want: scan.Demand, pool: ob
+@@ -311,8 +325,8 @@ priv fn listed_again(t: tabular.Table, r: SourceRef, want: scan.Demand, pool: ob
  }
 
  /// The files of table `t`, which isn't an Iceberg table, for the scans of `w`, see [[file_stats]].
@@ -264,7 +290,7 @@ index 9de6aa0..6aabcd4 100644
      if had is .None && r.version.len() > 0 && pool.listings.reserve(key) { had = pool.listings.take_due(key) }
      let iceberg.Taken { files, counts, known, .. } = (move had) ?? {
 diff --git a/pkg/engine/stats.blood b/pkg/engine/stats.blood
-index f02d7b1..3446d7c 100644
+index 8571d40..7456136 100644
 --- a/pkg/engine/stats.blood
 +++ b/pkg/engine/stats.blood
 @@ -264,7 +264,7 @@ priv fn wants_of(s: Statement, tables: Vec<TableInfo>) -> Vec<Wants> {
@@ -276,10 +302,10 @@ index f02d7b1..3446d7c 100644
      let wants: Vec<Wants> = wants_of(s, tables)
      // A delete file with others is matched to more files than it has to be, once.
      let keyed: Vec<Option<Vec<i32>>> = [pool.last_keys(t.table.location) for t in tables]
-@@ -281,7 +281,7 @@ priv fn read_stats(s: Statement, tables: Vec<TableInfo>, pool: objstore.Pool, co
-         if tables[i].pending.len() > 0 { fail wrong("internal error: pending table ${path_text(tables[i].path)} was not resolved before execution") }
-         known.push([])
-         if tables[i].only is .Some(fs) { out[i].add(fs.clone()); continue }
+@@ -290,7 +290,7 @@ priv fn read_stats(s: Statement, tables: Vec<TableInfo>, pool: objstore.Pool, co
+             out[i] = TableStats { rows: ut.rows.to_f64(), files: [] }
+             continue
+         }
 -        if tables[i].source is .Some(r) { out[i] = source_stats(tables[i], r, wants[i], told[i], pool)?; continue }
 +        if tables[i].source is .Some(r) { out[i] = source_stats(tables[i], r, wants[i], told[i], pool, skip)?; continue }
          let .Some(s) = tables[i].table.snapshot else { continue }
@@ -299,29 +325,31 @@ index c8de5ff..9e33b16 100644
      n
  }
 diff --git a/pkg/objstore/faults_tests.blood b/pkg/objstore/faults_tests.blood
-index aa79cbf..440b34a 100644
+index c4118fe..537aa89 100644
 --- a/pkg/objstore/faults_tests.blood
 +++ b/pkg/objstore/faults_tests.blood
-@@ -21,6 +21,8 @@ priv enum Deed {
+@@ -21,6 +21,9 @@ priv enum Deed {
      Refuse { status: u32, wait: u64 }
      /// Replaces the object, then serves the new one.
      Replace
 +    /// Serves the object, but says that it is a part one byte further on.
 +    Misplace
++    AwsChunked
  }
 
  priv struct Ask {
-@@ -181,7 +183,8 @@ priv fn Fake.answer(mut s: Fake, i: u64, text: str, now: u64) -> bool needs { st
+@@ -181,7 +184,9 @@ priv fn Fake.answer(mut s: Fake, i: u64, text: str, now: u64) -> bool needs { st
      let h: str = "HTTP/1.1 $status Whatever\r\nContent-Length: ${body.len()}\r\n"
      if s.tags { h.push("ETag: $tag\r\n") }
      if wait > 0 { h.push("Retry-After: $wait\r\n") }
 -    if status == 206 { h.push("Content-Range: bytes $from-${to - 1}/${s.size}\r\n") }
++    if deed is .AwsChunked { h.push("Content-Encoding: aws-chunked\r\n") }
 +    let off: u64 = if deed is .Misplace { 1 } else { 0 }
 +    if status == 206 { h.push("Content-Range: bytes ${from + off}-${to - 1 + off}/${s.size}\r\n") }
      h.push("\r\n")
      let out: Vec<u8> = std.bytes.of_str(h)
      let start: u64 = out.len()
-@@ -1253,3 +1256,86 @@ test "a cut range holds only the weight and bytes of its retry, until the worker
+@@ -1287,3 +1292,105 @@ test "a cut range holds only the weight and bytes of its retry, until the worker
          assert gate_holds(l) == (0, 0)
      }
  }
@@ -375,9 +403,28 @@ index aa79cbf..440b34a 100644
 +        assert is_tail(finish(mut l, mut s)?, 50_000, s.size, 0)
 +        assert s.asks.len() == 4
 +        // Never right.
-+        s.then = .Misplace
-+        l.submit_tail(3, PLACE, 50_000)?
++        for deed in [Deed.Misplace, Deed.AwsChunked] {
++            s.then = deed
++            l.submit_tail(3, PLACE, 50_000)?
++            assert finish(mut l, mut s)?.status == FAULT_PROTOCOL
++        }
++    }
++}
++
++test "range reads refuse aws-chunked responses" {
++    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sys.Dns.Memory, Pretend } {
++        let l: Loop = Loop.open(start(1), 4)?
++        defer (move l).close()
++        let s: Fake = open_store([])?
++        s.then = .AwsChunked
++        l.submit(1, PLACE, one_read(1000))?
 +        assert finish(mut l, mut s)?.status == FAULT_PROTOCOL
++    }
++}
++
++test "calls refuse aws-chunked responses" {
++    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sys.Dns.Memory, Pretend } {
++        assert heard("HTTP/1.1 200 OK\r\nContent-Encoding: aws-chunked\r\nContent-Length: 2\r\n\r\nok", 1)?.status == FAULT_PROTOCOL
 +    }
 +}
 +
@@ -408,6 +455,42 @@ index aa79cbf..440b34a 100644
 +        if head is .Some(h) { assert is_end(raw, h) == fine }
 +    }
 +}
+diff --git a/pkg/objstore/head.blood b/pkg/objstore/head.blood
+index c42c789..9259078 100644
+--- a/pkg/objstore/head.blood
++++ b/pkg/objstore/head.blood
+@@ -71,6 +71,7 @@ priv struct Head {
+     /// Whether the body comes in chunks, and whether it is gzipped.
+     priv chunked: bool,
+     priv gzip: bool,
++    priv aws_chunked: bool = false,
+ }
+
+ priv const NO_LENGTH: u64 = 0xffff_ffff_ffff_ffff
+@@ -151,10 +152,10 @@ priv fn parse_head(rx: [u8]) -> Option<Head> fails { BadHead } {
+             h.chunked = true
+         } else if header_is(line, "content-encoding") {
+             h.gzip = ends_with_word(line, "gzip")
+-            // `aws-chunked` names the framing of a streaming SigV4 upload, not of the stored bytes. AWS strips it on PUT;
+-            // SeaweedFS keeps it and returns it on GET over the plain object (files written by Trino and Spark through the
+-            // AWS SDK v2), so the body is identity-coded.
+-            let plain: bool = ends_with_word(line, "identity") || ends_with_word(line, "aws-chunked")
++            // Recognise aws-chunked here so final_head can refuse it on every read.
++            let upload: bool = ends_with_word(line, "aws-chunked")
++            if upload { h.aws_chunked = true }
++            let plain: bool = ends_with_word(line, "identity") || upload
+             if !h.gzip && !plain { fail BadHead {} }
+         }
+         line_no += 1
+@@ -168,6 +169,8 @@ priv const MAX_INTERIM: u64 = 64
+ priv fn final_head(mut rx: std.bytes.Bytes) -> Option<Head> fails { BadHead } {
+     for _ in 0..MAX_INTERIM {
+         let h: Head = parse_head(rx.view_of())? ?? { return .None }
++        // Refuse SigV4 upload framing even if the store sent plain bytes.
++        if h.aws_chunked { fail BadHead {} }
+         if h.status < 100 || h.status >= 200 { return .Some(h) }
+         rx.consume(h.size)
+     }
 diff --git a/pkg/objstore/list.blood b/pkg/objstore/list.blood
 index fc5a07b..5f058ac 100644
 --- a/pkg/objstore/list.blood
@@ -505,10 +588,10 @@ index f4b0cdf..fb9d372 100644
      if p.want == .Whole { l.bufs[p.group] = room_for(std.num.min(head.length, MAX_ROOM)) }
      if p.want == .Length || p.want == .Tail || p.want == .Front {
 diff --git a/pkg/objstore/store.blood b/pkg/objstore/store.blood
-index 8133926..0460a58 100644
+index ae825c5..552502d 100644
 --- a/pkg/objstore/store.blood
 +++ b/pkg/objstore/store.blood
-@@ -222,6 +222,8 @@ pub struct Request {
+@@ -228,6 +228,8 @@ pub struct Request {
      /// How long to wait for an answer, and how often to try, or 0 for as long and often as usual.
      pub wait_ms: u64 = 0,
      pub tries: u32 = 0,
@@ -539,7 +622,7 @@ index ff150ab..68675e6 100644
                  if e.logical != .Null && col.physical_width is .Some(width) && e.type_length != .Some(width) { return .Some((c, "needs fixed[$width] at ${e.name}")) }
                  cols[c] = .Some(es[k].leaf)
 diff --git a/pkg/scan/nested.blood b/pkg/scan/nested.blood
-index d887081..2d726c6 100644
+index b7b35a6..36e1457 100644
 --- a/pkg/scan/nested.blood
 +++ b/pkg/scan/nested.blood
 @@ -169,10 +169,19 @@ priv fn children_of(es: Vec<Element>, i: u64) -> Vec<u64> {
@@ -565,7 +648,7 @@ index d887081..2d726c6 100644
  }
 
 diff --git a/pkg/scan/parquet_types.blood b/pkg/scan/parquet_types.blood
-index d100fc1..a85601e 100644
+index 76500d4..9e4480c 100644
 --- a/pkg/scan/parquet_types.blood
 +++ b/pkg/scan/parquet_types.blood
 @@ -20,7 +20,11 @@ priv fn check_parquet_types(meta: parquet.FileMetaData, df: DataFile, l: Layout,
@@ -590,7 +673,7 @@ index d100fc1..a85601e 100644
              }
          }
 diff --git a/pkg/sql/session.blood b/pkg/sql/session.blood
-index f06f8cf..fbea677 100644
+index 514de52..1a70b37 100644
 --- a/pkg/sql/session.blood
 +++ b/pkg/sql/session.blood
 @@ -11,6 +11,8 @@ pub struct Setting {
@@ -601,8 +684,8 @@ index f06f8cf..fbea677 100644
 +    pub literal_bool: bool = false,
      /// Of `MAP {'name': 'value'}`, or of a list with no names.
      pub pairs: Vec<(str, str)>,
-     pub at: u64,
-@@ -185,6 +187,7 @@ pub fn Parser.settings(mut p: Parser) -> Vec<Setting> fails { SyntaxError } {
+     /// Parallel to `pairs`: true when the pair's value names an environment variable from `getenv('NAME')`.
+@@ -239,6 +241,7 @@ pub fn Parser.settings(mut p: Parser) -> Vec<Setting> fails { SyntaxError } {
          } else {
              let t: view Token = p.tokens[p.i]
              if !(t.kind is .Text | .Number | .Word | .Quoted) { fail p.unexpected("a value") }
@@ -611,7 +694,7 @@ index f06f8cf..fbea677 100644
              p.i += 1
          }
 diff --git a/pkg/tabular/files.blood b/pkg/tabular/files.blood
-index 1287a5b..a081f55 100644
+index 0a06de0..b5286f8 100644
 --- a/pkg/tabular/files.blood
 +++ b/pkg/tabular/files.blood
 @@ -75,6 +75,8 @@ pub struct Entry {
@@ -623,7 +706,7 @@ index 1287a5b..a081f55 100644
      pub equality_ids: Vec<i32>,
      /// The one data file a delete is about, when that is recorded.
      pub referenced: Option<str>,
-@@ -354,6 +356,10 @@ pub fn entry_may_match(t: Table, spec: PartSpec, e: Entry, preds: Vec<Pred>) ->
+@@ -356,6 +358,10 @@ pub fn entry_may_match(t: Table, spec: PartSpec, e: Entry, preds: Vec<Pred>) ->
              if !may_match(pf.usable(), typ, p, v, v) { return false }
          }
          for b in e.bounds { if b.field_id == p.field_id && !bounds_may_match(typ, p, b) { return false } }
@@ -648,10 +731,10 @@ index 9f7e9b1..ad8b409 100644
      pub mapped: bool = false,
      /// Literal Parquet name of this struct field, if supplied by the source.
 diff --git a/workspace.blood b/workspace.blood
-index 2d97679..8027c0e 100644
+index 4c39e2e..fa189ee 100644
 --- a/workspace.blood
 +++ b/workspace.blood
-@@ -19,6 +19,8 @@ Workspace {
+@@ -21,6 +21,8 @@ Workspace {
          "pkg/csv",
          "pkg/desk",
          "pkg/ducklake",
@@ -664,7 +747,8 @@ diff --git a/pkg/scan/rows.blood b/pkg/scan/rows.blood
 index e5fd2e1..30acfe7 100644
 --- a/pkg/scan/rows.blood
 +++ b/pkg/scan/rows.blood
-@@ -34,17 +34,5 @@ pub fn read_rows_with_keys(files: Vec<(str, u64, Vec<u8>)>, fields: Vec<tabular.
+@@ -33,19 +33,7 @@ pub fn read_rows(files: Vec<(str, u64)>, fields: Vec<tabular.Field>, pool: objst
+ pub fn read_rows_with_keys(files: Vec<(str, u64, Vec<u8>)>, fields: Vec<tabular.Field>, pool: objstore.Pool) -> Vec<Vec<Vec<Cell>>> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { ScanError } {
      let out: Vec<Vec<Vec<Cell>>> = [[] for _ in files]
      if files.len() == 0 { return out }
 -    // Made-up ids, so that none is taken for one of the files' own.
@@ -683,7 +767,9 @@ index e5fd2e1..30acfe7 100644
 +    let (t, tops, spec) = row_projection(files[0].0, fields)?
      let which: Map<str, Vec<u64>> = Map.new()
      let entries: Vec<tabular.Entry> = []
-@@ -163,2 +151,40 @@ priv fn count_in(b: [u8], mut at: u64) -> u64 {
+     for i in 0..files.len() {
+@@ -162,3 +150,41 @@ priv fn count_in(b: [u8], mut at: u64) -> u64 {
+     at += 4
      std.bytes.load_u32_le(b, at - 4).to_u64()
  }
 +
@@ -725,38 +811,100 @@ index e5fd2e1..30acfe7 100644
 +    out
 +}
 diff --git a/pkg/scan/sched.blood b/pkg/scan/sched.blood
-index 07ed6cf..f997d0d 100644
+index dc0fb00..519e265 100644
 --- a/pkg/scan/sched.blood
 +++ b/pkg/scan/sched.blood
-@@ -629,5 +629,5 @@ pub fn run_plans_mapped<C: std.Shareable, S: Sink<C> + std.Portable + std.Sharea
+@@ -664,7 +664,7 @@ pub fn run_plans_mapped<C: std.Shareable, S: Sink<C> + std.Portable + std.Sharea
+     pool.share_pace()
      pool.tend_all()
      pool.crew.drain()
 -    let nw: u64 = useful_workers(plans, pool)
 +    let nw: u64 = if plans.len() == 1 && plans[0].opt.serial_rows { 1 } else { useful_workers(plans, pool) }
      let held_count: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new<std.sync.Atomic<u64>>(std.sync.Atomic.new(0u64))
      let scan_metas: std.sync.Shared<std.sync.Mutex<Vec<ScanMeta>>> = new_scan_metas()
-@@ -1118,5 +1118,5 @@ priv fn next_job(mut s: State, plan: Plan, memory: u64, share: bool, bar: Option
+     let aheads: Vec<Option<FooterAhead>> = Vec.new_linear<Option<FooterAhead>>()
+@@ -1002,7 +1002,7 @@ priv fn step<C, S: Sink<C>>(
+     // Units stay with who asked for them. More than its connections get to soon would wait there while others have some to spare.
+     let share: bool = net.coming < std.num.max((if net.asked < net.slots * 2 { budget } else { plan.opt.memory }) / pool.callers(), 1)
+     // Whoever has requests in flight leaves decoding to workers that sleep, and goes on receiving.
+-    let leave: bool = !net.helper && io.is_busy() && pool.crew.has_sleepers()
++    let leave: bool = !plan.opt.serial_rows && !net.helper && io.is_busy() && pool.crew.has_sleepers()
+     let turn: Turn = turn_of(w)
+     let room: bool = plan.ahead.len() > 0 && !io.link_full && io.unused() > 0
+     let (job, wake_n, wake_c, waited, done_now, now, pruned_now, skipped): (Job, u64, bool, bool, bool, Following, u64, Vec<u64>) = lock.with(|mut s: State| -> (Job, u64, bool, bool, bool, Following, u64, Vec<u64>) {
+@@ -1083,7 +1083,7 @@ priv fn step<C, S: Sink<C>>(
+             rouse(mut net, pool.crew)
+             let q: Waiting = move x
+             let url: str = plan.src[q.run.u.file].at.clone()
+-            if spares(net, io, pool, more) && pool.data.missing(url, q.wanted) == 0 {
++            if !plan.opt.serial_rows && spares(net, io, pool, more) && pool.data.missing(url, q.wanted) == 0 {
+                 lend_unit(lock, pool, net.scan, move q.run, q.wanted)
+                 return .Ran
+             }
+@@ -1133,7 +1133,7 @@ priv fn step<C, S: Sink<C>>(
+                     run_local(mut w, shared, mut net, from.at, plan, pool, lock, move u)?
+                 } else {
+                     let more: Vec<Unit> = []
+-                    if !net.helper && start == std.u64.MAX && plan.spec.order is .None && u.avro is .None {
++                    if !plan.opt.serial_rows && !net.helper && start == std.u64.MAX && plan.spec.order is .None && u.avro is .None {
+                         let slots: u64 = std.num.clamp(io.stats.bulk_limit / pool.callers(), 1, net.slots)
+                         let free: u64 = (slots - std.num.min(net.asked, slots)) * pool.callers()
+                         let (small, longest): (u64, u64) = (shared_length(io), request_length(io))
+@@ -1212,7 +1212,7 @@ priv fn next_job(mut s: State, plan: Plan, memory: u64, share: bool, bar: Option
+     }
      // Only callers can request. While one decodes, a unit that could be on its way would wait, and nobody else takes it. How much lands
      // before it is decoded is up to the memory budget.
 -    let ask: bool = !helper && !s.warm && plan.spec.order is .None && start == std.u64.MAX && share && s.memory < memory && s.ready.len() > 0
 +    let ask: bool = !plan.opt.serial_rows && !helper && !s.warm && plan.spec.order is .None && start == std.u64.MAX && share && s.memory < memory && s.ready.len() > 0
      if !ask && plan.spec.emit_ordered { landed_last(mut s, turn) }
      if !ask { if take_landed(mut s.landed, leave) is .Some(p) {
-@@ -1159,5 +1159,5 @@ priv fn next_job(mut s: State, plan: Plan, memory: u64, share: bool, bar: Option
+         s.rows_queued = std.u64.saturating_sub(s.rows_queued, parked_rows(p))
+@@ -1253,7 +1253,7 @@ priv fn next_job(mut s: State, plan: Plan, memory: u64, share: bool, bar: Option
+     let opens: bool = s.next_file < plan.files.len() && s.footers < (if wait { std.num.min(FOOTERS_AHEAD, most) } else { FOOTERS_AHEAD }) && s.ready.len() < (if wait && !sooner { most } else { 4096 }) && (!wait || plan.files[s.next_file].best <= edge)
      // How finely [[cuts_of_few]] cuts depends on how many row groups the filters leave, so local files are opened until each worker has one.
      let counting: bool = cuts_local(plan) && s.begun + s.ready.len() + s.ranges.len() < plan.opt.workers && s.next_file < plan.files.len() && plan.src[s.next_file].local
 -    let max_going: u64 = if plan.all_local && plan.spec.order is .Some(_) && bar is .Some(_) { std.u64.MAX } else if wide { std.num.max(most, WIDE_UNITS) } else { most }
 +    let max_going: u64 = if plan.opt.serial_rows { 1 } else if plan.all_local && plan.spec.order is .Some(_) && bar is .Some(_) { std.u64.MAX } else if wide { std.num.max(most, WIDE_UNITS) } else { most }
      if !((sooner || counting) && opens) && share && s.memory < memory && s.ready.len() > 0 && going < max_going {
          if !slow || wide || s.ready[top].places.0 <= edge {
+             let popped: Option<Unit> = if plan.spec.order is .Some(o) { heap_pop(mut s.ready, o) } else { s.ready.try_pop() }
+@@ -2380,7 +2380,8 @@ priv fn push_queued_units(
+             make_room(mut s.ready, queue.len() + before.len())
+             while queue.try_pop() is .Some(u) { s.ready.push(move u) }
+             for u in move before { s.ready.push(move u) }
+-            if plan.spec.emit_ordered { s.ready.sort_by_key(|u: Unit| -> u64 { std.u64.MAX - u.seq_rank }) }
++            // Serial queues arrive in physical order. Pieces of one group have equal rank.
++            if plan.spec.emit_ordered && !plan.opt.serial_rows { s.ready.sort_by_key(|u: Unit| -> u64 { std.u64.MAX - u.seq_rank }) }
+         }
+         (s.open == 0, s.warm, s.ready.len(), last && s.put_off.len() > 0)
+     })
+@@ -2440,6 +2441,7 @@ priv fn queue_units<C, S: Sink<C>>(
+         let stop_inline: bool = false
+         for u in move queue {
+             let q: Unit = move u
++            if plan.opt.serial_rows && again.len() > 0 { again.push(move q); continue }
+             if stop_inline {
+                 lock.with(|mut s: State| { release_group_dict_state(mut s, q.shared_dicts) })
+                 continue
+@@ -2596,7 +2598,7 @@ priv fn start_unit<C, S: Sink<C>>(
+     let all: Vec<objstore.Range> = []
+     for c in 0..u.columns.len() { let _ = want_column(u, c, mut all) }
+     if all.len() > 0 && pool.data.missing(url, all) == 0 {
+-        if spares(net, io, pool, false) {
++        if !plan.opt.serial_rows && spares(net, io, pool, false) {
+             let _ = set_warm(lock, true)
+             return lend_unit(lock, pool, net.scan, Run { u: move u, pass: .Whole, early: nothing(), late: nothing(), held: 0 }, [])
+         }
 diff --git a/pkg/scan/spec.blood b/pkg/scan/spec.blood
-index 2b68f65..496391b 100644
+index 7c55a88..84f5e6a 100644
 --- a/pkg/scan/spec.blood
 +++ b/pkg/scan/spec.blood
-@@ -842,4 +842,6 @@ priv const TAIL: u64 = 262_144
+@@ -843,6 +843,8 @@ priv const TAIL: u64 = 262_144
+
  @derive(Copy, Eq)
  pub struct ScanOptions {
 +    /// Single-file metadata replay needs one sink and one unit in flight, even on a shared pool.
 +    pub serial_rows: bool = false,
      pub workers: u64 = 4,
      /// Bytes of fetched data that may wait in memory.
+     pub memory: u64 = 536_870_912,

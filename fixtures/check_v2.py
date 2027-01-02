@@ -9,6 +9,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from check_iceblood import ROOT, query, source
+from check_streaming import check as check_streaming
 
 
 def run(binary, parent, suffix):
@@ -66,6 +67,8 @@ def run(binary, parent, suffix):
 
 
 if __name__ == "__main__":
+    for remote in (False, True):
+        check_streaming(sys.argv[1], remote)
     for suffix in ["parquet"] + ["80a083e8-7026-4e79-81be-64bd76c43a11."+ext for ext in ["json","parquet"]]:
         with TemporaryDirectory() as temp:
             run(sys.argv[1],Path(temp),suffix)
