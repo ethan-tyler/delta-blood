@@ -14,12 +14,11 @@ pub const LEGACY_DATETIME_KEY: str = "org.apache.spark.legacyDateTime"
 /// The same for INT96.
 pub const LEGACY_INT96_KEY: str = "org.apache.spark.legacyINT96"
 
-/// What a column has that depends on the calendar: days, or microseconds or milliseconds of an INT64, since 1970.
+/// What a column has that depends on the calendar: days, or microseconds of an INT64, since 1970.
 @derive(Copy, Eq, Show)
 pub enum Moment {
     Date
     Timestamp
-    Millis
 }
 
 /// The first value from which on both calendars agree: 1582-10-15, or 1900-01-01T00:00:00Z. The latter is the last switch of any time
@@ -28,7 +27,6 @@ pub fn Moment.agrees_from(m: Moment) -> i64 {
     match m {
         .Date => -141_427,
         .Timestamp => -2_208_988_800_000_000,
-        .Millis => -2_208_988_800_000,
     }
 }
 
@@ -212,26 +210,30 @@ pub fn ChunkFacts.same_in_both(c: ChunkFacts, m: Moment) -> bool {
     }
 }
 
-/// What a footer leaves open about the timestamps of a column, the least first.
-@derive(Copy, Eq, Show)
-pub enum Doubt {
-    None
-    /// One may be [[Instant.Reserved]].
-    Reserved
-    /// One may be of the old calendar and from before 1900, or as above.
-    Old
-}
-
-/// The greater one.
-pub fn Doubt.with(a: Doubt, b: Doubt) -> Doubt { if a == .Old || b == .None { a } else { b } }
-
-/// What is open about a chunk of INT64 timestamps, in a file that is `old` or isn't. Bounds count as in [[ChunkFacts.same_in_both]].
-pub fn ChunkFacts.doubt(c: ChunkFacts, m: Moment, old: bool) -> Doubt {
-    if old && !c.same_in_both(m) { return .Old }
-    let sure: bool = c.is_sound() && match (c.min, c.max) {
-        // Milliseconds are looked at one by one, as they may not fit.
+/// Whether no value of a chunk of INT64 timestamps is [[Instant.Reserved]]. Bounds count as in [[ChunkFacts.same_in_both]].
+pub fn ChunkFacts.is_finite(c: ChunkFacts) -> bool {
+    c.is_sound() && match (c.min, c.max) {
         (.At { value: lo }, .At { value: hi }) => lo <= hi && lo > -std.i64.MAX && hi < std.i64.MAX,
         _ => c.is_empty(),
     }
-    if sure { .None } else { .Reserved }
 }
+
+/// What the timestamps of a column have to be looked at for, one by one.
+@derive(Copy, Eq, Show)
+pub enum Doubt {
+    /// For nothing, if the reader wants instants and the file has them in `utc`, or wants wall times and it hasn't.
+    Clear { utc: bool }
+    /// For [[Instant.Reserved]].
+    Reserved
+    /// For those of the old calendar, too.
+    Old
+}
+
+/// Of a column by its annotation alone: whether that is the newer one, and then whether it says UTC.
+pub fn Doubt.annotated(utc: Option<bool>) -> Doubt { if utc is .Some(u) { .Clear { utc: u } } else { .Reserved } }
+
+/// The same in a file with these chunks, which is `old` or isn't. Bounds can be false, so they aren't enough for an old file.
+pub fn Doubt.in_file(d: Doubt, old: bool, chunks: [ChunkFacts]) -> Doubt { if old { .Old } else if chunks.all(|c: ChunkFacts| -> bool { c.is_finite() }) { d } else { .Reserved } }
+
+/// Whether a reader that wants instants, if `zoned`, or wall times can take microseconds as they are.
+pub fn Doubt.is_clear(d: Doubt, zoned: bool) -> bool { d == .Clear { utc: zoned } }

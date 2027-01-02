@@ -639,14 +639,14 @@ index ae825c5..552502d 100644
      /// for requests that change nothing.
      pub first_wait_ms: u64 = 0,
 diff --git a/pkg/parquet/cursor.blood b/pkg/parquet/cursor.blood
-index ead1c4a..f9bc945 100644
+index ead1c4a..3edd2f5 100644
 --- a/pkg/parquet/cursor.blood
 +++ b/pkg/parquet/cursor.blood
 @@ -176,6 +176,7 @@ pub struct ChunkSpec {
      /// What a time counts in the file, and what the reader wants it to.
      pub unit: TimeUnit = .None,
      pub want: TimeUnit = .None,
-+    pub doubt: delta.Doubt = .None,
++    pub doubt: delta.Doubt = .Reserved,
      /// As in [[LeafColumn]].
      pub text: bool = false,
      pub digits: u32 = 0,
@@ -732,10 +732,10 @@ index ead1c4a..f9bc945 100644
      while at < n {
 diff --git a/pkg/parquet/instants_tests.blood b/pkg/parquet/instants_tests.blood
 new file mode 100644
-index 0000000..e1dd014
+index 0000000..cb7b282
 --- /dev/null
 +++ b/pkg/parquet/instants_tests.blood
-@@ -0,0 +1,63 @@
+@@ -0,0 +1,64 @@
 +/// Timestamps of Delta tables: what can't be read is marked in a second word, and so it only matters where its row is wanted.
 +namespace parquet
 +
@@ -791,7 +791,8 @@ index 0000000..e1dd014
 +    for zoned in [true, false] {
 +        let want: TimeUnit = .Instants { zoned: zoned }
 +        for (pt, unit) in [(PhysicalType.Int96, TimeUnit.DayAndNanos), (.Int64, .Millis), (.Int64, .Micros)] {
-+            assert change_of(pt, unit, want) == if unit == .Micros { .None } else { .ToInstants { of: unit, old: false } }
++            assert change_of(pt, unit, want, .Clear { utc: zoned }) == if unit == .Micros { .None } else { .ToInstants { of: unit, old: false } }
++            assert change_of(pt, unit, want, .Clear { utc: !zoned }) == .ToInstants { of: unit, old: false }
 +            assert change_of(pt, unit, want, .Reserved) == .ToInstants { of: unit, old: false }
 +            assert change_of(pt, unit, want, .Old) == .ToInstants { of: unit, old: zoned }
 +            // Other readers don't see a difference.
@@ -800,7 +801,7 @@ index 0000000..e1dd014
 +    }
 +}
 diff --git a/pkg/parquet/meta.blood b/pkg/parquet/meta.blood
-index 07932e7..1be6365 100644
+index 07932e7..d5942ec 100644
 --- a/pkg/parquet/meta.blood
 +++ b/pkg/parquet/meta.blood
 @@ -261,6 +261,8 @@ pub struct Statistics {
@@ -816,8 +817,8 @@ index 07932e7..1be6365 100644
      pub repeats: u32 = 0,
      /// What a time counts.
      pub unit: TimeUnit = .None,
-+    /// What is open about its timestamps. That only matters to a reader that wants [[TimeUnit.Instants]].
-+    pub doubt: delta.Doubt = .None,
++    /// What its timestamps are looked at for. That only matters to a reader that wants [[TimeUnit.Instants]].
++    pub doubt: delta.Doubt = .Reserved,
      /// Whether its values have to be UTF-8.
      pub text: bool = false,
      /// How many digits its decimals can have, or 0.
@@ -884,7 +885,15 @@ index 07932e7..1be6365 100644
  priv fn decode_key_value(data: [u8], mut cur: ThriftCursor, depth: u64) -> KeyValue fails { Error } {
      if depth > MAX_THRIFT_DEPTH {
          fail .DepthLimit
-@@ -1367,6 +1413,7 @@ priv fn parse_choosing_in(footer_bytes: [u8], extent: Extent, choose: |FileMetaD
+@@ -1265,6 +1311,7 @@ priv fn build_leaves(schema: Vec<SchemaElement>, col_orders: Vec<bool>) -> Vec<L
+             levels: levels,
+             repeats: repeats,
+             unit: schema[i].unit,
++            doubt: .annotated(if schema[i].annotation == 8 && !schema[i].missing_utc { .Some(schema[i].utc) } else { .None }),
+             text: pt == .ByteArray && schema[i].logical is .Text | .Json,
+             digits: if schema[i].logical == .Decimal { std.num.clamp(schema[i].precision ?? 0, 0, 38).to_u32() } else { 0 },
+         })
+@@ -1367,6 +1414,7 @@ priv fn parse_choosing_in(footer_bytes: [u8], extent: Extent, choose: |FileMetaD
      let has_row_groups: bool = false
      let kv: Vec<KeyValue> = Vec.new()
      let has_kv: bool = false
@@ -892,7 +901,7 @@ index 07932e7..1be6365 100644
      let col_orders: Vec<bool> = Vec.new()
      let has_col_orders: bool = false
      let created_by: Option<str> = .None
-@@ -1464,6 +1511,8 @@ priv fn parse_choosing_in(footer_bytes: [u8], extent: Extent, choose: |FileMetaD
+@@ -1464,6 +1512,8 @@ priv fn parse_choosing_in(footer_bytes: [u8], extent: Extent, choose: |FileMetaD
              if cnt > MAX_KV_METADATA - kv.len() {
                  fail .SizeLimit { what: "key-value metadata entries", size: cnt, most: MAX_KV_METADATA }
              }
@@ -901,15 +910,14 @@ index 07932e7..1be6365 100644
              if x.skip_kv {
                  for _ in 0..cnt {
                      let at: ThriftCursor = cur
-@@ -1539,6 +1588,17 @@ priv fn parse_choosing_in(footer_bytes: [u8], extent: Extent, choose: |FileMetaD
+@@ -1539,6 +1589,16 @@ priv fn parse_choosing_in(footer_bytes: [u8], extent: Extent, choose: |FileMetaD
      let bounds: Vec<Bounding> = []
      let fault: str = note_geo(kv, mut schema, mut bounds)
      if shifts_times(created_by ?? "") { drop_time_bounds(schema, mut row_groups) }
 +    for k in 0..leaves.len() {
-+        let moment: delta.Moment = if leaves[k].unit == .Millis { .Millis } else { .Timestamp }
-+        if leaves[k].unit == .DayAndNanos { if spark_keys.is_old_int96() { leaves[k].doubt = .Old } } else if leaves[k].unit is .Millis | .Micros && leaves[k].phys_type == .Int64 {
-+            for g in row_groups { leaves[k].doubt = leaves[k].doubt.with(chunk_facts(g, k).doubt(moment, spark_keys.is_old_calendar())) }
-+        }
++        // Only microseconds are ever read as they are.
++        let chunks: Vec<delta.ChunkFacts> = if leaves[k].unit == .Micros && leaves[k].phys_type == .Int64 { [chunk_facts(g, k) for g in row_groups] } else { [] }
++        if leaves[k].unit is .DayAndNanos | .Millis | .Micros { leaves[k].doubt = leaves[k].doubt.in_file(if leaves[k].unit == .DayAndNanos { spark_keys.is_old_int96() } else { spark_keys.is_old_calendar() }, chunks) }
 +    }
 +    if spark_keys.is_old_calendar() {
 +        for k in 0..leaves.len() {
@@ -949,7 +957,7 @@ index f858ac2..0494318 100644
      batches: [
          Batch { name: "parquet", include: ["pkg/parquet/*.blood"], exclude: ["pkg/parquet/*_tests.blood"] }
 diff --git a/pkg/parquet/units.blood b/pkg/parquet/units.blood
-index 1434c49..e359c71 100644
+index 1434c49..18cd904 100644
 --- a/pkg/parquet/units.blood
 +++ b/pkg/parquet/units.blood
 @@ -12,8 +12,13 @@ pub enum TimeUnit {
@@ -981,7 +989,7 @@ index 1434c49..e359c71 100644
  pub const MOST_DIGITS: u32 = 18
  
 -priv fn change_of(pt: PhysicalType, from: TimeUnit, to: TimeUnit) -> UnitChange {
-+priv fn change_of(pt: PhysicalType, from: TimeUnit, to: TimeUnit, doubt: delta.Doubt = .None) -> UnitChange {
++priv fn change_of(pt: PhysicalType, from: TimeUnit, to: TimeUnit, doubt: delta.Doubt = .Reserved) -> UnitChange {
      match (from, to) {
          (.Digits(a), .Digits(b)) => if b > a && b - a <= MOST_DIGITS { .Scale(power_of_ten(b - a)) } else { .None },
          (.None, .Digits(b)) => if b > 0 && b <= MOST_DIGITS && pt is .Int32 | .Int64 { .Scale(power_of_ten(b)) } else { .None },
@@ -994,8 +1002,8 @@ index 1434c49..e359c71 100644
 +        (.Days | .OldDays, .Micros) => .Times(86_400_000_000),
 +        (.Days | .OldDays, .Nanos) => .Times(86_400_000_000_000),
 +        (.OldDays, .Days) => .FromOldDays,
-+        // Microseconds are read as they are where the footer shows that all can be.
-+        (.DayAndNanos | .Millis | .Micros, .Instants { zoned }) => if from == .Micros && doubt == .None { .None } else { .ToInstants { of: from, old: zoned && doubt == .Old } },
++        // Microseconds are read as they are where nothing has to be looked for.
++        (.DayAndNanos | .Millis | .Micros, .Instants { zoned }) => if from == .Micros && doubt.is_clear(zoned) { .None } else { .ToInstants { of: from, old: zoned && doubt == .Old } },
          (.DayAndNanos, .Micros) => .FromDays { nanos: false },
          (.DayAndNanos, .Nanos) => .FromDays { nanos: true },
          _ => .None,
@@ -1387,7 +1395,7 @@ index 76500d4..851143d 100644
              }
          }
 diff --git a/pkg/scan/parquet_types_tests.blood b/pkg/scan/parquet_types_tests.blood
-index 21075ea..3bb82aa 100644
+index 21075ea..b2ee2f6 100644
 --- a/pkg/scan/parquet_types_tests.blood
 +++ b/pkg/scan/parquet_types_tests.blood
 @@ -27,8 +27,11 @@ test "timestamp restrictions distinguish local time, instants and legacy annotat
@@ -1403,7 +1411,7 @@ index 21075ea..3bb82aa 100644
                  assert (try check_source_leaf(t, m)) is .Err(.Column { .. })
              }
          }
-@@ -293,3 +296,45 @@ test "strict primitive roots distinguish absent fields from ambiguous names, gro
+@@ -293,3 +296,48 @@ test "strict primitive roots distinguish absent fields from ambiguous names, gro
          if !ok { assert !e.counted && e.bounds.len() == 0 }
      }
  }
@@ -1442,11 +1450,14 @@ index 21075ea..3bb82aa 100644
 +            assert ((try check_source_leaf(t, m)) is .Ok(_)) == fine
 +            if fine { assert !bounds_usable(m.leaves[0], out.columns[0]) }
 +        }
-+        // Microseconds are read as they are.
-+        let m = parquet.make_metadata([parquet.schema_group("root", .Required, 1, .None), parquet.schema_leaf("i", .Optional, .Int64, .Micros, .None)])?
-+        assert !m.leaves[0].converts(out.columns[0].unit) && bounds_usable(m.leaves[0], out.columns[0])
-+        // Unless the footer leaves it open what they are.
-+        for doubt in [delta.Doubt.Reserved, .Old] { assert !bounds_usable(parquet.LeafColumn { doubt: doubt, ..m.leaves[0].clone() }, out.columns[0]) }
++        // Microseconds are read as they are if the file is annotated as the table is. Then bounds count, too.
++        for (annotation, utc, missing) in [(8i16, true, false), (8, false, false), (8, true, true), (0, true, false)] {
++            let leaf = parquet.SchemaElement { logical: .Timestamp { utc: utc }, annotation: annotation, utc: utc, missing_utc: missing, converted_type: .Some(10), ..parquet.schema_leaf("i", .Optional, .Int64, .Micros, .None) }
++            let m = parquet.make_metadata([parquet.schema_group("root", .Required, 1, .None), leaf])?
++            let direct: bool = annotation == 8 && !missing && utc == (typ == .TimestampTz)
++            assert m.leaves[0].converts(out.columns[0].unit) != direct && bounds_usable(m.leaves[0], out.columns[0]) == direct
++            for doubt in [delta.Doubt.Reserved, .Old] { assert !bounds_usable(parquet.LeafColumn { doubt: doubt, ..m.leaves[0].clone() }, out.columns[0]) }
++        }
 +    }
 +}
 diff --git a/pkg/scan/plain.blood b/pkg/scan/plain.blood

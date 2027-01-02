@@ -744,6 +744,14 @@ class Moments:
         with ThreadPoolExecutor(4) as pool:
             list(pool.map(attempt, jobs))
 
+    @classmethod
+    def attempt(cls, table, run, *args, **options):
+        """A check of its own, which Spark has no answer for."""
+        try:
+            run(*args, **options)
+        except Exception as exc:
+            cls.failed.append(f"{table.name}: {exc}")
+
     def same(self, *queries, trusts=(False, True)):
         def run(sql, expected):
             found = rows_of(self.binary, sql)
@@ -1538,6 +1546,49 @@ def false_instant_bounds(spark, binary, tmp):
         query(binary, f"SELECT epoch_us(min(t)) AS a, epoch_us(max(t)) AS b FROM {scan(table, 'latest', trust)}", [{"a": (at("1500-01-01")[0] - EPOCH_DAY) * 86400 * 10**6, "b": 0}])
 
 
+def false_long_bounds(spark, binary, tmp):
+    """Exact bounds of INT64 timestamps in a footer that are false. They don't hide a value that can't be read, unless the file is new and annotated as the Delta type is."""
+    most, early = 2**63 - 1, -5364662400000
+    both, new, old = ("t", "n"), {VERSION_KEY: b"4.1.1"}, {VERSION_KEY: b"2.4.8"}
+    for name, unit, zone, form, keys, values, columns in (
+        ("local", "us", None, "new", new, (most, -most, 0), ("t",)), ("utc", "us", "UTC", "both", new, (most, -most, 0), ("n",)), ("utc-new", "us", "UTC", "new", {}, (most, -most, 0), ("n",)),
+        ("older", "us", "UTC", "older", new, (most, -most, 0), both), ("old-utc", "us", "UTC", "both", old, (most, -most, 0), both), ("old-local", "us", None, "new", old, (most, -most, 0), both),
+        ("old-ms", "ms", "UTC", "both", old, (early, 0, 1000), ("t",)), ("old-ms-local", "ms", None, "new", old, (early, 0, 1000), ("t",)), ("old-ms-older", "ms", "UTC", "older", {**new, LEGACY_KEY: b""}, (early, 0, 1000), ("t",)),
+        ("old-us", "us", "UTC", "both", old, (early * 1000, 0, 1000), ("t",)), ("old-us-local", "us", None, "new", old, (early * 1000, 0, 1000), ("t",)), ("old-us-older", "us", "UTC", "older", old, (early * 1000, 0, 1000), ("t",)),
+    ):
+        table = tmp / f"false-long-bounds-{name}"
+        write_instants(spark, table, "TIMESTAMP_MICROS", "CORRECTED", """id, TIMESTAMP'2020-01-01' AS t, TIMESTAMP_NTZ'2020-01-01' AS n, id AS x, named_struct('t', TIMESTAMP'2020-01-01') AS s, array(TIMESTAMP'2020-01-01') AS l,
+            map(TIMESTAMP'2020-01-01', TIMESTAMP'2020-01-01') AS m FROM range(1)""")
+        put_longs(spark, table, values, unit, zone, form, keys)
+        least, last = min(values), max(values)
+
+        def change(footer):
+            for real, claimed in ((least, -2000), (last, 2000)):
+                found = b"\x08" + real.to_bytes(8, "little", signed=True)
+                assert footer.count(found) == 10, footer.count(found)
+                footer = footer.replace(found, b"\x08" + claimed.to_bytes(8, "little", signed=True))
+            assert footer.count(b"\x11\x11\x00") >= 6
+            return footer
+
+        rewrite_footers(spark, table, change)
+        bad = [i for i, v in enumerate(values) if abs(v) == most or v < -3000]
+        fine = [i for i in range(3) if i not in bad]
+        why = OLD_INSTANT if early in values or early * 1000 in values else RESERVED_INSTANT
+        # Without bounds in the log, and with false ones.
+        stats = {"numRecords": 3, "minValues": {"t": "1970-01-01T00:00:00.000Z"}, "maxValues": {"t": "1970-01-01T00:00:00.002Z"}, "nullCount": {"t": 0, "n": 0}}
+        for log in (None, json.dumps(stats)):
+            rewrite_adds(spark, table, lambda add: [{**add, "stats": log}])
+            for trust in (False, True):
+                source = f"FROM {scan(table, 'latest', trust)} t"
+                for c in columns:
+                    nested = ["t.l[1]", "t.s.t"] if c == "t" else []
+                    for value in [f"t.{c}", f"epoch_us(t.{c})", f"min(t.{c})", f"max(t.{c})", *nested]:
+                        Moments.attempt(table, query, binary, f"SELECT {value} AS v {source}", error=why)
+                    Moments.attempt(table, query, binary, f"SELECT t.{c} AS v {source} WHERE id = {bad[0]}", error=why)
+                    rows = [{"id": i, "v": values[i] * (1000 if unit == "ms" else 1)} for i in fine]
+                    Moments.attempt(table, query, binary, f"SELECT id, epoch_us(t.{c}) AS v {source} WHERE id IN ({', '.join(map(str, fine))})", rows)
+
+
 def annotated_instants(spark, binary, tmp):
     """INT64 as milliseconds or microseconds, of UTC or not, with both annotations or one of them, in columns of both types."""
     size = 1500
@@ -1656,7 +1707,7 @@ def remote_instants(spark, binary, tmp):
 
 
 def old_calendar(spark, binary, tmp, failures, cases=(legacy_writes, spark_2_footers, group_statistics, crafted_footers, many_dates, many_files, stored_dates, stored_nested_dates,
-                                                     unused_dates, bloom_filters, proven_dates, mixed_files, log_bounds, remote_dates, written_instants, stored_instants, unread_instants, unread_longs, false_instant_bounds,
+                                                     unused_dates, bloom_filters, proven_dates, mixed_files, log_bounds, remote_dates, written_instants, stored_instants, unread_instants, unread_longs, false_instant_bounds, false_long_bounds,
                                                      annotated_instants, mixed_instants, remote_instants)):
     for case in cases:
         Moments.failed.clear()

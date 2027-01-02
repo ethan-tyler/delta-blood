@@ -284,27 +284,28 @@ test "old INT64 is read from 1900 on" {
 
 priv fn within(lo: i64, hi: i64) -> ChunkFacts { ChunkFacts { rows: 10, values: 10, nulls: .Some(0), min: .At { value: lo }, max: .At { value: hi } } }
 
-test "only bounds that fit together leave no doubt about timestamps" {
-    for old in [false, true] {
-        assert within(MICROS, std.i64.MAX - 1).doubt(.Timestamp, old) == .None
-        // Either end may be one of the two, or the least number there is, above which one of them is.
-        assert within(MICROS, std.i64.MAX).doubt(.Timestamp, old) == .Reserved
-        assert ChunkFacts { rows: 10, values: 10, nulls: .Some(10) }.doubt(.Timestamp, old) == .None
-    }
-    for lo in [std.i64.MIN, -std.i64.MAX] { assert within(lo, 0).doubt(.Timestamp, false) == .Reserved && within(lo, 0).doubt(.Timestamp, true) == .Old }
-    assert within(1 - std.i64.MAX, 0).doubt(.Timestamp, false) == .None
-    assert within(MICROS - 1, 0).doubt(.Timestamp, false) == .None && within(MICROS - 1, 0).doubt(.Timestamp, true) == .Old
-    assert within(MICROS / 1_000 - 1, 0).doubt(.Millis, true) == .Old && within(MICROS / 1_000, 0).doubt(.Millis, true) == .None
+test "only bounds that fit together rule out the values for infinity" {
+    assert within(1 - std.i64.MAX, std.i64.MAX - 1).is_finite()
+    assert ChunkFacts { rows: 10, values: 10, nulls: .Some(10) }.is_finite()
+    // Either end may be one of the two, or the least number there is, above which one of them is.
+    for bad in [within(0, std.i64.MAX), within(-std.i64.MAX, 0), within(std.i64.MIN, 0)] { assert !bad.is_finite() }
     let good = within(0, 1)
     for bad in [
         ChunkFacts { rows: 10, values: 10 }, ChunkFacts { min: .Missing, ..good }, ChunkFacts { max: .Missing, ..good }, ChunkFacts { min: .Unusable, ..good }, ChunkFacts { max: .Unusable, ..good },
         within(1, 0), ChunkFacts { nulls: .Some(11), ..good }, ChunkFacts { nulls: .Some(10), ..good }, ChunkFacts { rows: -1, values: 0 },
-    ] { assert bad.doubt(.Timestamp, false) == .Reserved && bad.doubt(.Timestamp, true) == .Old }
+    ] { assert !bad.is_finite() }
 }
 
-test "the greatest doubt of a file's groups counts" {
-    assert Doubt.None.with(.None) == .None && Doubt.None.with(.Reserved) == .Reserved && Doubt.Reserved.with(.None) == .Reserved
-    for other in [Doubt.None, .Reserved, .Old] { assert other.with(.Old) == .Old && Doubt.Old.with(other) == .Old }
+test "bounds only count for timestamps of a new file that says what the reader wants" {
+    let (fine, open): (Vec<ChunkFacts>, Vec<ChunkFacts>) = ([within(0, 1), within(-1, 0)], [within(0, 1), within(0, std.i64.MAX), within(0, 1)])
+    for utc in [true, false] {
+        let told = Doubt.annotated(.Some(utc))
+        assert told.in_file(false, fine) == .Clear { utc: utc } && told.in_file(false, open) == .Reserved
+        assert told.in_file(true, fine) == .Old && told.in_file(true, open) == .Old
+        assert told.in_file(false, fine).is_clear(utc) && !told.in_file(false, fine).is_clear(!utc)
+        for doubt in [Doubt.Reserved, .Old, Doubt.annotated(.None).in_file(false, fine)] { assert !doubt.is_clear(utc) }
+    }
+    assert Doubt.annotated(.None).in_file(true, fine) == .Old
 }
 
 test "an instant that can't be read is told apart from any that can" {
@@ -316,11 +317,6 @@ test "an instant that can't be read is told apart from any that can" {
     assert !whys.contains("") && whys[0] != whys[1] && whys[1] != whys[2] && whys[0] != whys[2]
     // Those fit in 64 bits.
     assert whys[1].contains("don't fit") && !whys[2].contains("fit") && whys[2].contains("infinity")
-}
-
-test "milliseconds have the same cutoff as microseconds" {
-    assert Moment.Millis.agrees_from() * 1_000 == MICROS
-    assert from_min(MICROS / 1_000).same_in_both(.Millis) && !from_min(MICROS / 1_000 - 1).same_in_both(.Millis)
 }
 
 test "an unread instant may be anything that Spark could make of it" {
