@@ -29,10 +29,22 @@ pub fn Moment.agrees_from(m: Moment) -> i64 {
 /// What the key-value pairs of a footer say about its calendar. It is as small for any footer, so that a footer can be kept with it.
 @derive(Copy, Eq, Show)
 pub struct SparkKeys {
-    pub versioned: bool = false,
+    priv versioned: bool = false,
     /// Whether a version isn't clearly a new one. There may be several.
-    pub old: bool = false,
-    pub legacy: bool = false,
+    priv old: bool = false,
+    priv legacy: bool = false,
+}
+
+/// Of a footer without pairs.
+pub fn SparkKeys.new() -> SparkKeys { SparkKeys {} }
+
+/// Whether `key` is one that [[SparkKeys]] goes by.
+pub fn is_spark_key(key: [u8]) -> bool { std.bytes.eq(key, std.bytes.of_str(SPARK_VERSION_KEY)) || std.bytes.eq(key, std.bytes.of_str(LEGACY_DATETIME_KEY)) }
+
+/// Takes note of a pair with such a key that can be read in more than one way. The file counts as old.
+pub fn SparkKeys.distrust(mut k: SparkKeys) {
+    k.versioned = true
+    k.old = true
 }
 
 /// Takes note of a pair, as its bytes are in the file. One without a value has an empty one here.
@@ -79,8 +91,9 @@ pub struct ChunkFacts {
 }
 
 /// Whether no value of an old file's chunk needs another calendar. Statistics that are missing or contradict themselves prove nothing.
+/// Exact bounds and a count of nulls that fit together are trusted. The deprecated bounds aren't compared with them.
 pub fn ChunkFacts.same_in_both(c: ChunkFacts, m: Moment) -> bool {
-    if c.rows < 0 || c.values < c.rows { return false }
+    if c.rows < 0 || c.values < c.rows || c.rows == 0 && c.values > 0 { return false }
     if c.nulls is .Some(n) && (n < 0 || n > c.values) { return false }
     let empty: bool = c.values == 0 || c.nulls == .Some(c.values)
     match (c.min, c.max) {

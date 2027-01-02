@@ -52,6 +52,15 @@ test "a malformed version counts as old" {
     for pair in [("2.4.8", "4.1.1"), ("4.1.1", "2.4.8")] { assert is_old([(SPARK_VERSION_KEY, pair.0.clone()), (SPARK_VERSION_KEY, pair.1.clone())]) }
 }
 
+test "a pair that can be read in two ways makes a file old" {
+    assert is_spark_key(std.bytes.of_str(SPARK_VERSION_KEY)) && is_spark_key(std.bytes.of_str(LEGACY_DATETIME_KEY)) && !is_spark_key(std.bytes.of_str("other"))
+    let keys = SparkKeys.new()
+    assert !keys.is_old_calendar()
+    keys.distrust()
+    keys.note(std.bytes.of_str(SPARK_VERSION_KEY), std.bytes.of_str("4.1.1"))
+    assert keys.is_old_calendar()
+}
+
 test "values from the cutoff on are the same in both calendars" {
     assert from_min(DAYS).same_in_both(.Date) && !from_min(DAYS - 1).same_in_both(.Date)
     assert from_min(MICROS).same_in_both(.Timestamp) && !from_min(MICROS - 1).same_in_both(.Timestamp)
@@ -94,8 +103,8 @@ test "missing and contradictory statistics prove nothing" {
         ChunkFacts { rows: 10, values: 10, nulls: .Some(10), min: .Unusable, max: .Unusable },
         ChunkFacts { rows: 0, values: 0, min: .Unusable, max: .Unusable },
         // Values without a row.
-        ChunkFacts { rows: 0, values: 5 },
-        ChunkFacts { rows: 0, values: 5, nulls: .Some(0), min: .At { value: DAYS - 1 }, max: .At { value: 0 } },
+        ChunkFacts { rows: 0, ..good },
+        ChunkFacts { rows: 0, values: 1, nulls: .Some(1) },
         ChunkFacts { rows: 11, ..good },
         ChunkFacts { rows: 10, values: 0 },
         ChunkFacts { rows: 10, values: 0, nulls: .Some(0) },
