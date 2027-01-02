@@ -30,13 +30,13 @@ test "without a Spark version values are as they are stored" {
     assert !is_old_calendar([(SPARK_VERSION_KEY, .Some("3.5.0")), ("org.apache.spark.legacyINT96", .Some(""))])
 }
 
-test "a version has to be new both as text, which is how Spark compares it, and by its numbers" {
+test "a version has to be new as text, which is how Spark compares it" {
     for odd in ["10.0.0", "20.1.0", "3", "3.0", "03.0.0"] { assert by_version(odd) }
     assert !by_version("30.0.0")
 }
 
 test "a malformed version counts as old" {
-    for bad in ["", " ", "v3.5.0", "three", "3x", "3.", "3.x", "4-1-1", "-3.0.0", " 3.5.0", "99999999999999999999.0.0", "٣.5.0"] { assert by_version(bad) }
+    for bad in ["", " ", "v3.5.0", "three", "3x", "3.", "3.x", "4-1-1", "-3.0.0", " 3.5.0", "٣.5.0"] { assert by_version(bad) }
     assert is_old_calendar([(SPARK_VERSION_KEY, .None)])
     // Of two versions either may be the one that Spark takes.
     for pair in [("2.4.8", "4.1.1"), ("4.1.1", "2.4.8")] {

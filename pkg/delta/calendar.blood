@@ -39,17 +39,13 @@ pub fn is_old_calendar(metadata: [(str, Option<str>)]) -> bool {
     versioned && (old || legacy)
 }
 
-/// Whether `v` is 3.0.0 or later both as Spark compares it, which is as text, and by its numbers. As text 10.0.0 comes before 3.0.0, so
-/// Spark 4.1.1 would convert its values, though that version isn't likely to have written old ones. Neither answer is safe then.
+/// Whether `v` starts with a number and a dot, and is 3.0.0 or later as Spark compares it, which is as text. Its number is at least 3 then,
+/// too. As text 10.0.0 comes before 3.0.0, so Spark 4.1.1 would convert its values, though that version isn't likely to have written old
+/// ones. Neither answer is safe, so it counts as old.
 priv fn is_new_version(v: str) -> bool {
-    if v < "3.0.0" { return false }
-    let (i, major): (u64, u64) = (0, 0)
-    while i < v.len() && is_digit(v.byte(i)) {
-        if i == 4 { return false }
-        major = major * 10 + (v.byte(i) - '0').to_u64()
-        i += 1
-    }
-    i > 0 && major >= 3 && i + 1 < v.len() && v.byte(i) == '.' && is_digit(v.byte(i + 1))
+    let i: u64 = 0
+    while i < v.len() && is_digit(v.byte(i)) { i += 1 }
+    v >= "3.0.0" && i + 1 < v.len() && v.byte(i) == '.' && is_digit(v.byte(i + 1))
 }
 
 priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }

@@ -800,9 +800,9 @@ def group_statistics(spark, binary, tmp):
         data = pq.read_table(path).replace_schema_metadata(keys)
         pq.write_table(data, path, write_statistics=kind == "inexact", coerce_timestamps="us")
         if kind == "inexact":
-            # The last fields of a column's statistics, is_max_value_exact and is_min_value_exact, become false.
+            # The last fields of statistics, is_max_value_exact and is_min_value_exact, become false in the footer and in page headers.
             content = path.read_bytes()
-            assert content.count(b"\x11\x11\x00") == len(data.schema)
+            assert content.count(b"\x11\x11\x00") == 2 * len(data.schema)
             path.write_bytes(content.replace(b"\x11\x11\x00", b"\x12\x12\x00"))
         path.with_name(f".{path.name}.crc").unlink()
         rewrite_adds(spark, table, lambda add: [{**add, "size": path.stat().st_size}])
