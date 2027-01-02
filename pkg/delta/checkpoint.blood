@@ -1,38 +1,12 @@
 /// Replay projected checkpoint actions in physical order.
 namespace delta
 
-pub struct CheckpointProtocol {
-    pub reader: i64,
-    pub writer: i64,
-    /// Missing lists and present empty lists have distinct protocol semantics.
-    pub reader_features: Option<Vec<str>> = .None,
-    pub writer_features: Option<Vec<str>> = .None,
-}
-
-pub struct CheckpointMetadata {
-    pub id: str,
-    pub schema: str,
-    pub partition_columns: Vec<str>,
-    pub configuration: Vec<(str, Option<str>)>,
-    pub provider: str,
-    pub format_options: Vec<(str, Option<str>)> = [],
-}
-
-pub struct CheckpointAdd {
-    pub path: str,
-    pub size: i64,
-    pub partition_values: Vec<(str, Option<str>)>,
-    /// Optional JSON statistics text from add.stats.
-    pub stats: Option<str> = .None,
-}
-
 /// Independent columns preserve malformed mixed rows. Map entries preserve duplicate keys.
 pub struct CheckpointRow {
-    pub protocol: Option<CheckpointProtocol> = .None,
-    pub metadata: Option<CheckpointMetadata> = .None,
-    pub add: Option<CheckpointAdd> = .None,
-    pub remove: Option<str> = .None,
-    pub vector: Option<Vector> = .None,
+    pub protocol: Option<Protocol> = .None,
+    pub metadata: Option<Metadata> = .None,
+    pub add: Option<Add> = .None,
+    pub remove: Option<Remove> = .None,
     pub sidecar: Option<Sidecar> = .None,
     pub checkpoint_version: Option<i64> = .None,
     pub checkpoint_tags: Vec<(str, Option<str>)> = [],
@@ -45,17 +19,12 @@ priv fn unique_pairs(pairs: Vec<(str, Option<str>)>, name: str) fails { Error } 
     }
 }
 
-priv fn checkpoint_metadata(m: CheckpointMetadata) -> Metadata fails { Error } {
+priv fn check_metadata(m: Metadata) fails { Error } {
     if m.id.len() == 0 || m.schema.len() == 0 { fail .Corrupt { what: "empty checkpoint table id or schema" } }
     unique_pairs(m.configuration, "configuration")?
-    let mode: str = "none"
-    for (k, v) in m.configuration { if k == "delta.columnMapping.mode" { mode = if v is .Some(text) { text.clone() } else { "" } } }
-    let coordinator: Option<str> = .None
-    for (k, _) in m.configuration { if is_coordinator_property(k) { coordinator = .Some(k.clone()); break } }
     if !std.text.eq_ignore_ascii_case(m.provider, "parquet") { fail .Unsupported { what: "Delta data format ${m.provider}" } }
     unique_pairs(m.format_options, "format.options")?
     if m.format_options.len() > 0 { fail .Unsupported { what: "nonempty format options" } }
-    Metadata { id: m.id.clone(), schema: m.schema.clone(), by: m.partition_columns.clone(), mode: move mode, coordinator: move coordinator }
 }
 
 // Bound speculative allocation even when a caller has only an estimate. Both
@@ -97,8 +66,6 @@ priv fn append_checkpoint(mut image: Image, mut seen: Set<str>, rows: Vec<Result
         if r.sidecar is .Some(_) || r.checkpoint_version is .Some(_) { fail .Unsupported { what: "use incremental replay for a V2 checkpoint" } }
         // The projection may omit unneeded actions. Conflicting actions must still be visible.
         if actions > 1 { fail .Corrupt { what: "multiple actions in one checkpoint row" } }
-        if r.vector is .Some(_) { image.checkpoint_vector = true }
-        if r.vector is .Some(_) && r.add is .None && r.remove is .None { fail .Corrupt { what: "orphan checkpoint vector" } }
         if r.protocol is .Some(p) {
             if image.protocol.reader != 0 { fail .Corrupt { what: "duplicate checkpoint protocol" } }
             readable(p)?
@@ -106,24 +73,27 @@ priv fn append_checkpoint(mut image: Image, mut seen: Set<str>, rows: Vec<Result
         }
         if r.metadata is .Some(m) {
             if image.meta is .Some(_) { fail .Corrupt { what: "duplicate checkpoint metaData" } }
-            image.meta = .Some(checkpoint_metadata(m)?)
+            check_metadata(m)?
+            image.meta = .Some(m.clone())
         }
         if r.add is .Some(a) {
+            if a.vector is .Some(_) { image.checkpoint_vector = true }
             let path: str = file_identity(a.path)?
             if a.size < 0 { fail .Corrupt { what: "negative checkpoint file size" } }
             unique_pairs(a.partition_values, "partitionValues")?
-            let identity = if r.vector is .Some(d) { "$path\0${d.key}" } else { path.clone() }
+            let identity = if a.vector is .Some(d) { "$path\0${d.key}" } else { path.clone() }
             if !seen.insert(move identity) { fail .Corrupt { what: "more than one checkpoint action for the file $path" } }
             if image.live.contains(path) { fail .Corrupt { what: "multiple active vectors on $path" } }
-            if r.vector is .Some(d) { image.vectors.insert(path.clone(), d.clone()) }
+            if a.vector is .Some(d) { image.vectors.insert(path.clone(), d.clone()) }
             image.live.insert(move path, RawFile {
                 size: a.size.to_u64(), partition: a.partition_values.clone(),
                 num_records: if a.stats is .Some(s) { physical_count(s) } else { .None },
             })
         }
-        if r.remove is .Some(raw) {
-            let path: str = file_identity(raw)?
-            let identity = if r.vector is .Some(d) { "$path\0${d.key}" } else { path.clone() }
+        if r.remove is .Some(gone) {
+            if gone.vector is .Some(_) { image.checkpoint_vector = true }
+            let path: str = file_identity(gone.path)?
+            let identity = if gone.vector is .Some(d) { "$path\0${d.key}" } else { path.clone() }
             if !seen.insert(move identity) { fail .Corrupt { what: "more than one checkpoint action for the file $path" } }
         }
     }

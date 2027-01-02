@@ -11,7 +11,7 @@ test "nested array of structs retains nullability and validates duplicate childr
     let mapped: Option<Vec<Field>> = try schema_fields(doc, true)
     assert duplicate is .None && mapped is .None
     let image = seeded()
-    image.meta = .Some(Metadata { id: "test", schema: doc.replace("long", "timestamp_ntz"), by: [] })
+    image.meta = .Some(Metadata { id: "test", schema: doc.replace("long", "timestamp_ntz"), provider: "parquet", partition_columns: [], configuration: [] })
     assert (try check_schema_features(image)) is .Err(.Unsupported { what: "timestamp_ntz without timestampNtz" })
 }
 

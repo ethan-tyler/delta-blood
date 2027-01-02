@@ -59,6 +59,27 @@ def check(binary, table):
     query(binary,f"select count(*) as n from {source(table,1)}",[{"n":9}])
     (log/f"{1:020}.json").unlink()
     query(binary,sql,error="mixed inline")
+    # A file action without its path is refused as that, even if it has a vector. A bad vector is found first.
+    # In a sidecar, the count of file actions is checked before either.
+    maps = pa.map_(pa.string(),pa.string())
+    names = pa.list_(pa.string())
+    whole = pa.schema([("checkpointMetadata",pa.struct([("version",pa.int64())])),
+        ("protocol",pa.struct([("minReaderVersion",pa.int32()),("minWriterVersion",pa.int32()),("readerFeatures",names),("writerFeatures",names)])),
+        ("metaData",pa.struct([("id",pa.string()),("format",pa.struct([("provider",pa.string()),("options",maps)])),("schemaString",pa.string()),
+                               ("partitionColumns",names),("configuration",maps)])), *fields])
+    target.unlink()
+    classic = log/"00000000000000000002.checkpoint.parquet"
+    for kind, action in [("add",add),("remove",{})]:
+        for bad, error in [({},f"missing checkpoint {kind}.path"),(dict(cardinality=None),"missing vector cardinality")]:
+            broken = {kind:dict(action,path=None,deletionVector=dict(vector([0]),**bad))}
+            pq.write_table(pa.Table.from_pylist(top[:3]+[broken],schema=whole),classic)
+            query(binary,sql,error=error)
+            classic.unlink()
+            f = folder/"broken.parquet"
+            pq.write_table(pa.Table.from_pylist([broken],schema=fields),f)
+            write(top[:3]+[dict(sidecar=dict(path=f.name,sizeInBytes=f.stat().st_size,modificationTime=1))])
+            query(binary,sql,error="non-file action in sidecar")
+            target.unlink()
     print("PASS vector sidecars and inline checkpoint")
 
 

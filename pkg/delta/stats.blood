@@ -17,6 +17,19 @@ pub fn Snapshot.pruning_bytes(s: Snapshot) -> u64 {
     bytes
 }
 
+/// About how much memory the protocol and the metadata take.
+pub fn Snapshot.metadata_bytes(s: Snapshot) -> u64 {
+    let m: view Metadata = s.metadata
+    let bytes: u64 = m.id.len() + m.provider.len() + m.schema.len()
+    if m.name is .Value(text) { bytes += text.len() }
+    if m.description is .Value(text) { bytes += text.len() }
+    for name in m.partition_columns { bytes += 32 + name.len() }
+    for (key, value) in m.configuration { bytes += 64 + key.len() + (if value is .Some(text) { text.len() } else { 0 }) }
+    if s.protocol.reader_features is .Some(names) { for name in names { bytes += 32 + name.len() } }
+    if s.protocol.writer_features is .Some(names) { for name in names { bytes += 32 + name.len() } }
+    bytes
+}
+
 pub fn Snapshot.pruning_bounds(s: Snapshot, file: File, columns: Vec<u64>) -> Vec<(u64, i64, i64)> {
     let wanted: Vec<u64> = [i for i in columns if i < s.fields.len() && !s.partition_fields.contains(i) && (s.fields[i].typ is .Int | .Long | .Date)]
     if wanted.len() == 0 { return [] }
