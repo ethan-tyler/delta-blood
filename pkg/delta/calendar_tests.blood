@@ -1,0 +1,87 @@
+/// Which files have dates and times in Spark's old calendar, and which of their row groups it doesn't touch.
+namespace delta
+
+priv fn by_version(version: str) -> bool { is_old_calendar([(SPARK_VERSION_KEY, .Some(version.clone()))]) }
+
+priv const DAYS: i64 = -141_427
+priv const MICROS: i64 = -2_208_988_800_000_000
+
+/// The facts of a group of ten values from `min` to a later one.
+priv fn from_min(min: i64) -> ChunkFacts { ChunkFacts { rows: 10, values: 10, nulls: .Some(0), min: .Some(min), max: .Some(min + 5) } }
+
+test "Spark before 3.0 and its legacy mode write the old calendar" {
+    for old in ["2.4.8", "2.4.0-cdh6.3.2", "1.6.3", "0.9"] { assert by_version(old) }
+    for new in ["3.0.0", "3.0.0-preview2", "3.1.1.3.1.7270.0-253", "3.5.0-amzn-1", "4.1.1", "4.2.0-SNAPSHOT", "3.4"] { assert !by_version(new) }
+    let version: (str, Option<str>) = (SPARK_VERSION_KEY, .Some("4.1.1"))
+    // Spark writes an empty value, and only asks whether the key is there.
+    for value in [Option<str>.Some(""), .Some("false"), .None] {
+        assert is_old_calendar([version.clone(), (LEGACY_DATETIME_KEY, value.clone())])
+        assert is_old_calendar([(LEGACY_DATETIME_KEY, value.clone()), version.clone()])
+    }
+}
+
+test "without a Spark version values are as they are stored" {
+    assert !is_old_calendar([])
+    assert !is_old_calendar([("ARROW:schema", .Some("2.4.8")), ("geo", .None)])
+    // As in Spark, which looks at the other key only where there is a version.
+    assert !is_old_calendar([(LEGACY_DATETIME_KEY, .Some(""))])
+    // Keys count by their exact names. INT96 has a key of its own.
+    assert !is_old_calendar([("ORG.APACHE.SPARK.VERSION", .Some("2.4.8"))])
+    assert !is_old_calendar([(SPARK_VERSION_KEY, .Some("3.5.0")), ("org.apache.spark.legacyINT96", .Some(""))])
+}
+
+test "a version has to be new both as text, which is how Spark compares it, and by its numbers" {
+    for odd in ["10.0.0", "20.1.0", "3", "3.0", "03.0.0"] { assert by_version(odd) }
+    assert !by_version("30.0.0")
+}
+
+test "a malformed version counts as old" {
+    for bad in ["", " ", "v3.5.0", "three", "3x", "3.", "3.x", "4-1-1", "-3.0.0", " 3.5.0", "99999999999999999999.0.0", "٣.5.0"] { assert by_version(bad) }
+    assert is_old_calendar([(SPARK_VERSION_KEY, .None)])
+    // Of two versions either may be the one that Spark takes.
+    for pair in [("2.4.8", "4.1.1"), ("4.1.1", "2.4.8")] {
+        assert is_old_calendar([(SPARK_VERSION_KEY, .Some(pair.0.clone())), (SPARK_VERSION_KEY, .Some(pair.1.clone()))])
+    }
+}
+
+test "values from the cutoff on are the same in both calendars" {
+    assert from_min(DAYS).same_in_both(.Date) && !from_min(DAYS - 1).same_in_both(.Date)
+    assert from_min(MICROS).same_in_both(.Timestamp) && !from_min(MICROS - 1).same_in_both(.Timestamp)
+    // Each kind has its own.
+    assert from_min(0).same_in_both(.Date) && from_min(0).same_in_both(.Timestamp)
+    assert from_min(DAYS - 1).same_in_both(.Timestamp) && !from_min(MICROS).same_in_both(.Date)
+    assert !from_min(std.i64.MIN).same_in_both(.Date) && !from_min(std.i64.MIN).same_in_both(.Timestamp)
+}
+
+test "a group without values needs no minimum" {
+    for m in [Moment.Date, Moment.Timestamp] {
+        assert ChunkFacts { rows: 10, values: 10, nulls: .Some(10) }.same_in_both(m)
+        // An empty list has a place among the values, too.
+        assert ChunkFacts { rows: 10, values: 14, nulls: .Some(14) }.same_in_both(m)
+        assert ChunkFacts { rows: 0, values: 0 }.same_in_both(m)
+    }
+}
+
+test "missing and contradictory statistics prove nothing" {
+    let good: ChunkFacts = from_min(0)
+    assert good.same_in_both(.Date)
+    // The minimum says enough without a count of nulls.
+    assert ChunkFacts { nulls: .None, ..good }.same_in_both(.Date)
+    for bad in [
+        ChunkFacts { rows: 10, values: 10 },
+        ChunkFacts { rows: 10, values: 10, nulls: .Some(0) },
+        ChunkFacts { rows: 10, values: 10, nulls: .Some(9) },
+        ChunkFacts { rows: 10, values: 10, nulls: .Some(11) },
+        ChunkFacts { nulls: .Some(-1), ..good },
+        ChunkFacts { nulls: .Some(11), ..good },
+        ChunkFacts { nulls: .Some(10), ..good },
+        ChunkFacts { min: .None, ..good },
+        ChunkFacts { max: .None, ..good },
+        ChunkFacts { min: .Some(6), ..good },
+        ChunkFacts { rows: 11, ..good },
+        ChunkFacts { rows: 10, values: 0 },
+        ChunkFacts { rows: 10, values: 0, nulls: .Some(0) },
+        ChunkFacts { rows: 0, values: -1 },
+        ChunkFacts { rows: -1, values: 0 },
+    ] { assert !bad.same_in_both(.Date) }
+}

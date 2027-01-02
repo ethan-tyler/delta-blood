@@ -1,0 +1,79 @@
+/// Spark's old calendar. Before 3.0, and since then in its LEGACY mode, Spark stores `date` and INT64 `timestamp` values of the hybrid
+/// calendar: Julian until October 1582, with the local times of `java.util`. Such a file says so in the key-value metadata of its
+/// footer. Read as they are stored, its old values are wrong.
+///
+/// This is the rule of Spark 4.1.1, in `DataSourceUtils.datetimeRebaseSpec` and `RebaseDateTime`, except that a file counts as old, too,
+/// if it isn't clear what its version is. `timestamp_ntz` never was in that calendar, and INT96 has other keys and another version.
+namespace delta
+
+pub const SPARK_VERSION_KEY: str = "org.apache.spark.version"
+/// Its presence counts, whatever the value.
+pub const LEGACY_DATETIME_KEY: str = "org.apache.spark.legacyDateTime"
+
+/// What a column has that depends on the calendar: days, or microseconds of an INT64, since 1970.
+@derive(Copy, Eq, Show)
+pub enum Moment {
+    Date
+    Timestamp
+}
+
+/// The first value from which on both calendars agree: 1582-10-15, or 1900-01-01T00:00:00Z. The latter is the last switch of any time
+/// zone in Spark's tables, so it holds whichever zone the writer had.
+pub fn Moment.agrees_from(m: Moment) -> i64 {
+    match m {
+        .Date => -141_427,
+        .Timestamp => -2_208_988_800_000_000,
+    }
+}
+
+/// Whether a Parquet file with these key-value pairs has its dates and timestamps in the old calendar. Without a Spark version it hasn't,
+/// as by Spark's default.
+pub fn is_old_calendar(metadata: [(str, Option<str>)]) -> bool {
+    let (versioned, old, legacy): (bool, bool, bool) = (false, false, false)
+    for (key, value) in metadata {
+        if key == SPARK_VERSION_KEY {
+            versioned = true
+            if !(value is .Some(v) && is_new_version(v)) { old = true }
+        } else if key == LEGACY_DATETIME_KEY { legacy = true }
+    }
+    versioned && (old || legacy)
+}
+
+/// Whether `v` is 3.0.0 or later both as Spark compares it, which is as text, and by its numbers. As text 10.0.0 comes before 3.0.0, so
+/// Spark 4.1.1 would convert its values, though that version isn't likely to have written old ones. Neither answer is safe then.
+priv fn is_new_version(v: str) -> bool {
+    if v < "3.0.0" { return false }
+    let (i, major): (u64, u64) = (0, 0)
+    while i < v.len() && is_digit(v.byte(i)) {
+        if i == 4 { return false }
+        major = major * 10 + (v.byte(i) - '0').to_u64()
+        i += 1
+    }
+    i > 0 && major >= 3 && i + 1 < v.len() && v.byte(i) == '.' && is_digit(v.byte(i + 1))
+}
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// What a footer says about one column of one row group.
+@derive(Copy, Eq, Show)
+pub struct ChunkFacts {
+    pub rows: i64,
+    /// With nulls and, in lists, with empty ones.
+    pub values: i64,
+    pub nulls: Option<i64> = .None,
+    /// Exact bounds as they are stored.
+    pub min: Option<i64> = .None,
+    pub max: Option<i64> = .None,
+}
+
+/// Whether no value of an old file's chunk needs another calendar. Statistics that are missing or contradict themselves prove nothing.
+pub fn ChunkFacts.same_in_both(c: ChunkFacts, m: Moment) -> bool {
+    if c.rows < 0 || c.values < c.rows { return false }
+    if c.nulls is .Some(n) && (n < 0 || n > c.values) { return false }
+    let empty: bool = c.values == 0 || c.nulls == .Some(c.values)
+    match (c.min, c.max) {
+        (.None, .None) => empty,
+        (.Some(lo), .Some(hi)) => !empty && lo <= hi && lo >= m.agrees_from(),
+        _ => false,
+    }
+}
