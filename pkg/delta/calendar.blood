@@ -26,23 +26,15 @@ pub fn Moment.agrees_from(m: Moment) -> i64 {
     }
 }
 
-/// From which stored day on, up to the next such day, how many days to add: `julianGregDiffSwitchDay` and `julianGregDiffs` of
-/// https://github.com/apache/spark/blob/v4.1.1/sql/api/src/main/scala/org/apache/spark/sql/catalyst/util/RebaseDateTime.scala#L75-L83
-/// The first is 0001-01-01. The others but the last are a 1 March after a 29 February that only the old calendar has.
-priv const SWITCHES: [(i64, i64); 14] = [
-    (-719_164, 2), (-682_945, 1), (-646_420, 0), (-609_895, -1), (-536_845, -2), (-500_320, -3), (-463_795, -4),
-    (-390_745, -5), (-354_220, -6), (-317_695, -7), (-244_645, -8), (-208_120, -9), (-171_595, -10), (-141_427, 0),
-]
-
-/// The day since 1970 of today's calendar with the date that `stored` has in the old one, as by Spark's `rebaseJulianToGregorianDays`. A date
-/// that only the old calendar has, such as 1500-02-29, becomes the next day. There is none for days before year 1, which the table leaves out.
-pub fn gregorian_day(stored: i64) -> Option<i64> {
-    let i: u64 = SWITCHES.len()
-    while i > 0 {
-        i -= 1
-        if stored >= SWITCHES[i].0 { return .Some(stored + SWITCHES[i].1) }
-    }
-    .None
+/// The day since 1970 of today's calendar with the date that `stored`, a number of 32 bits, has in the old one. A date that only the old
+/// calendar has, such as 1500-02-29, becomes the next day. It is as by `rebaseJulianToGregorianDays` of Spark, for years before 1 too:
+/// https://github.com/apache/spark/blob/v4.1.1/sql/api/src/main/scala/org/apache/spark/sql/catalyst/util/RebaseDateTime.scala#L139-L145
+pub fn gregorian_day(stored: i64) -> i64 {
+    if stored >= Moment.Date.agrees_from() { return stored }
+    // Of a year that starts in March, so that a leap day is its last. Every fourth one has that, and year 0 began on day -719,470.
+    let year: i64 = std.i64.div_floor((stored + 719_470) * 4 + 3, 1461)
+    // Today's calendar has no leap day in three of four centuries.
+    stored + 2 - std.i64.div_floor(year, 100) + std.i64.div_floor(year, 400)
 }
 
 /// What the key-value pairs of a footer say about its calendar. It is as small for any footer, so that a footer can be kept with it.

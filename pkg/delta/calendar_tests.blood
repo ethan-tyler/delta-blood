@@ -139,16 +139,23 @@ test "a day of the old calendar becomes the one that Spark 4.1.1 makes of it" {
         (-171_595, [-171_606, -171_605, -171_605, -171_604]),
         (-141_427, [-141_439, -141_438, -141_427, -141_426]),
     ] {
-        for i in 0..4 { assert gregorian_day(switch - 2 + i.to_i64()) == .Some(results[i]) }
+        for i in 0..4 { assert gregorian_day(switch - 2 + i.to_i64()) == results[i] }
     }
     // 1500-01-01, and days from 1582-10-15 on.
-    assert gregorian_day(-171_655) == .Some(-171_664)
-    for day in [DAYS, 0, 20_000, 2_147_483_647] { assert gregorian_day(day) == .Some(day) }
+    assert gregorian_day(-171_655) == -171_664
+    for day in [DAYS, 0, 20_000, 2_147_483_647] { assert gregorian_day(day) == day }
 }
 
-test "a day before year 1 of the old calendar isn't converted" {
-    assert gregorian_day(-719_164) == .Some(-719_162) && gregorian_day(-719_163) == .Some(-719_161)
-    for day in [-719_165i64, -2_147_483_648, std.i64.MIN] { assert gregorian_day(day) == .None }
+test "days before year 1 of the old calendar are converted, too" {
+    for (stored, day) in [
+        // 0001-01-01 and the two days before it.
+        (-719_164i64, -719_162i64), (-719_165, -719_163), (-719_166, -719_164),
+        // Around 29 February of year 0, and of 5 BC, which both calendars have.
+        (-719_470, -719_468), (-719_471, -719_469), (-719_472, -719_470), (-720_931, -720_929), (-720_932, -720_930),
+        // Around that of 101 BC, which only the old one has.
+        (-755_995, -755_993), (-755_996, -755_993), (-755_997, -755_994),
+        (-1_000_000_000, -999_979_479), (-2_147_483_647, -2_147_439_563), (-2_147_483_648, -2_147_439_564),
+    ] { assert gregorian_day(stored) == day }
 }
 
 test "dates are only converted where it is clear that the file is old" {
