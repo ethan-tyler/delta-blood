@@ -18,7 +18,12 @@ test "Delta reader 3 preserves mapped instants, wall times, bytes and real numbe
             assert told_in(d, "select count(*) from $t where payload = ''::blob and wall is null", off)? == ["1"]
             assert told_in(d, "select count(*) from $t where payload is null and instant is null and f is null and g is null", off)? == ["1"]
         }
-        for (typ, physical) in [("timestamp", "b"), ("timestamp_ntz", "a"), ("float", "y"), ("double", "x"), ("binary", "x")] {
+        // As in Spark, either timestamp type reads the other one's file as it is stored.
+        for (typ, physical, stored) in [("timestamp", "b", "timestamptz '2021-11-07 01:30:00.123456+00'"), ("timestamp_ntz", "a", "timestamp '1969-12-31 23:59:59.999999'")] {
+            commit_in(d, 0, [protocol.clone(), mapped_meta([map_field("v", typ, physical, 1)]), mapped_add(d, "data")?])?
+            for off in [0u64, std.u64.MAX] { assert told_in(d, "select count(*) from read_delta('$d') where v = $stored", off)? == ["1"] }
+        }
+        for (typ, physical) in [("timestamp", "y"), ("timestamp_ntz", "x"), ("float", "y"), ("double", "x"), ("binary", "x")] {
             commit_in(d, 0, [protocol.clone(), mapped_meta([map_field("v", typ, physical, 1)]), mapped_add(d, "data")?])?
             assert column_refusal(d, "select v from read_delta('$d')", 0)?.starts_with("v is of another type")
             let field = map_field(physical, typ, physical, 1)
