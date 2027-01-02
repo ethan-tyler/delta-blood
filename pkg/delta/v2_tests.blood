@@ -66,13 +66,13 @@ priv fn counted_checkpoint(json: bool, key: str, value: Option<str>, inline: boo
         let tags: Vec<(str, Option<str>)> = []
         if key != "" { tags.push((key.clone(), value.clone())) }
         state.feed([.Ok(CheckpointRow { checkpoint_version: .Some(1), checkpoint_tags: move tags }),
-            .Ok(CheckpointRow { protocol: .Some(CheckpointProtocol { reader: 3, writer: 7,
+            .Ok(CheckpointRow { protocol: .Some(Protocol { reader: 3, writer: 7,
                 reader_features: .Some(["v2Checkpoint", "deletionVectors"]), writer_features: .Some(["v2Checkpoint", "deletionVectors"]) }) }),
             base_rows()[1].clone()])
         move state
     }
-    let add = CheckpointRow { vector: .Some(vector_descriptor("i", "00000", .None, 4, 1)?), add: .Some(CheckpointAdd { path: "a", size: 1, partition_values: [] }) }
-    let remove = CheckpointRow { remove: .Some("b") }
+    let add = CheckpointRow { add: .Some(Add { path: "a", size: 1, partition_values: [], vector: .Some(vector_descriptor("i", "00000", .None, 4, 1)?) }) }
+    let remove = CheckpointRow { remove: .Some(Remove { path: "b" }) }
     if inline { s.feed([.Ok(move add), .Ok(move remove)]) }
     else {
         let a = Sidecar { path: "a.parquet", size: size, modified: 1 }
@@ -82,7 +82,7 @@ priv fn counted_checkpoint(json: bool, key: str, value: Option<str>, inline: boo
         first.feed([.Ok(move add)])
         s = CheckpointReplay.include(move s, a, move first)?
         let second = begin_checkpoint(base, 0)
-        second.feed([.Ok(CheckpointRow { remove: .Some("a") }), .Ok(move remove)])
+        second.feed([.Ok(CheckpointRow { remove: .Some(Remove { path: "a" }) }), .Ok(move remove)])
         s = CheckpointReplay.include(move s, b, move second)?
     }
     let _ = CheckpointReplay.finish(move s, move plan)?
