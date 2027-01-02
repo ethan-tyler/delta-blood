@@ -8,6 +8,14 @@ priv fn is_old(pairs: [(str, str)]) -> bool {
     keys.is_old_calendar()
 }
 
+priv fn surely(pairs: [(str, str)]) -> bool {
+    let keys = SparkKeys {}
+    for (key, value) in pairs { keys.note(std.bytes.of_str(key), std.bytes.of_str(value)) }
+    // What is surely old counts as old.
+    assert !keys.is_surely_old() || keys.is_old_calendar()
+    keys.is_surely_old()
+}
+
 priv fn by_version(version: str) -> bool { is_old([(SPARK_VERSION_KEY, version.clone())]) }
 
 priv const DAYS: i64 = -141_427
@@ -111,4 +119,78 @@ test "missing and contradictory statistics prove nothing" {
         ChunkFacts { rows: 0, values: -1 },
         ChunkFacts { rows: -1, values: 0 },
     ] { assert !bad.same_in_both(.Date) }
+}
+
+test "a day of the old calendar becomes the one that Spark 4.1.1 makes of it" {
+    // The two days before each switch day, that day and the next one. The day before is a 29 February that only the old calendar has, such as
+    // 1500-02-29, and shares its result with 1 March. Before the last switch it is 1582-10-04.
+    for (switch, results) in [
+        (-682_945i64, [-682_945i64, -682_944, -682_944, -682_943]),
+        (-646_420, [-646_421, -646_420, -646_420, -646_419]),
+        (-609_895, [-609_897, -609_896, -609_896, -609_895]),
+        (-536_845, [-536_848, -536_847, -536_847, -536_846]),
+        (-500_320, [-500_324, -500_323, -500_323, -500_322]),
+        (-463_795, [-463_800, -463_799, -463_799, -463_798]),
+        (-390_745, [-390_751, -390_750, -390_750, -390_749]),
+        (-354_220, [-354_227, -354_226, -354_226, -354_225]),
+        (-317_695, [-317_703, -317_702, -317_702, -317_701]),
+        (-244_645, [-244_654, -244_653, -244_653, -244_652]),
+        (-208_120, [-208_130, -208_129, -208_129, -208_128]),
+        (-171_595, [-171_606, -171_605, -171_605, -171_604]),
+        (-141_427, [-141_439, -141_438, -141_427, -141_426]),
+    ] {
+        for i in 0..4 { assert gregorian_day(switch - 2 + i.to_i64()) == .Some(results[i]) }
+    }
+    // 1500-01-01, and days from 1582-10-15 on.
+    assert gregorian_day(-171_655) == .Some(-171_664)
+    for day in [DAYS, 0, 20_000, 2_147_483_647] { assert gregorian_day(day) == .Some(day) }
+}
+
+test "a day before year 1 of the old calendar isn't converted" {
+    assert gregorian_day(-719_164) == .Some(-719_162) && gregorian_day(-719_163) == .Some(-719_161)
+    for day in [-719_165i64, -2_147_483_648, std.i64.MIN] { assert gregorian_day(day) == .None }
+}
+
+test "dates are only converted where it is clear that the file is old" {
+    for old in ["2.4.8", "2.4.0-cdh6.3.2", "1.6.3", "0.9"] { assert surely([(SPARK_VERSION_KEY, old.clone())]) }
+    // Spark 4.1.1 doesn't convert with `v3.5.0`, `3.x` or `three`, and whatever Spark 10 may write is likely new.
+    for odd in ["", "2", "2.", "2.x", "3", "3.0", "3.x", "v3.5.0", "three", "03.0.0", "10.0.0", "2.4.٨"] { assert by_version(odd) && !surely([(SPARK_VERSION_KEY, odd.clone())]) }
+    for new in ["3.0.0", "4.1.1"] {
+        assert !surely([(SPARK_VERSION_KEY, new.clone())]) && surely([(SPARK_VERSION_KEY, new.clone()), (LEGACY_DATETIME_KEY, "")])
+        // Of two versions either may be the one that Spark takes.
+        assert !surely([(SPARK_VERSION_KEY, "2.4.8"), (SPARK_VERSION_KEY, new.clone())]) && !surely([(SPARK_VERSION_KEY, new.clone()), (SPARK_VERSION_KEY, "2.4.8")])
+    }
+    // Spark asks for a version first, and with the other key it doesn't matter which one that is.
+    assert !surely([]) && !surely([(LEGACY_DATETIME_KEY, "")]) && surely([(LEGACY_DATETIME_KEY, ""), (SPARK_VERSION_KEY, "3.x")])
+    let keys = SparkKeys.new()
+    keys.note(std.bytes.of_str(SPARK_VERSION_KEY), std.bytes.of_str("2.4.8"))
+    keys.note(std.bytes.of_str(LEGACY_DATETIME_KEY), [])
+    keys.distrust()
+    assert keys.is_old_calendar() && !keys.is_surely_old()
+}
+
+test "a null count that can't be right is no ground for reading dates" {
+    let good: ChunkFacts = from_min(DAYS - 1)
+    // Bounds aren't used where dates are converted, so they may be missing or anything else.
+    for sound in [
+        good,
+        ChunkFacts { rows: 10, values: 10 },
+        ChunkFacts { rows: 10, values: 10, nulls: .Some(0) },
+        ChunkFacts { rows: 10, values: 10, nulls: .Some(10) },
+        ChunkFacts { rows: 0, values: 0 },
+        ChunkFacts { nulls: .None, ..good },
+        ChunkFacts { min: .Unusable, max: .Missing, ..good },
+        ChunkFacts { min: .At { value: 6 }, max: .At { value: 5 }, ..good },
+    ] { assert sound.is_sound() }
+    for bad in [
+        ChunkFacts { nulls: .Some(-1), ..good },
+        ChunkFacts { nulls: .Some(11), ..good },
+        ChunkFacts { nulls: .Some(10), ..good },
+        ChunkFacts { rows: 10, values: 10, nulls: .Some(10), min: .Unusable },
+        ChunkFacts { rows: 10, values: 10, nulls: .Some(10), max: .Unusable },
+        ChunkFacts { rows: 0, values: 0, min: .Unusable, max: .Unusable },
+        ChunkFacts { rows: 0, ..good },
+        ChunkFacts { rows: 11, ..good },
+        ChunkFacts { rows: -1, values: 0 },
+    ] { assert !bad.is_sound() && !bad.same_in_both(.Date) }
 }
