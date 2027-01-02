@@ -43,3 +43,50 @@ test "containers nest to 32 levels and a deeper retired type does not block a la
     replay(mut image, mode_meta("none", struct_of(["{\"name\":\"id\",\"type\":\"long\",\"nullable\":true}"])))?
     assert snapshot_of(1, image)?.fields()[0].name == "id"
 }
+
+test "struct fields, array elements and both map branches retain order and nullability" {
+    let pair = struct_of([plain_field("z", "long"), plain_field("a", "string")])
+    let array = "{\"type\":\"array\",\"elementType\":$pair,\"containsNull\":false}"
+    let map = "{\"type\":\"map\",\"keyType\":$pair,\"valueType\":$array,\"valueContainsNull\":true}"
+    let outer = struct_of(["{\"name\":\"m\",\"type\":$map,\"nullable\":false}"])
+    let fields = schema_fields(struct_of(["{\"name\":\"s\",\"type\":$outer,\"nullable\":true}"]))?
+    let expected: FieldType = .Struct { fields: [
+        Field { name: "z", typ: .Long, nullable: true },
+        Field { name: "a", typ: .Text, nullable: true },
+    ] }
+    let value: FieldType = .Array { element: Box.new(expected.clone()), contains_null: false }
+    let mapping: FieldType = .Map { key: Box.new(move expected), value: Box.new(move value), value_contains_null: true }
+    let child = Field { name: "m", typ: move mapping, nullable: false }
+    assert fields == [Field { name: "s", typ: .Struct { fields: [move child] }, nullable: true }]
+}
+
+priv fn schema_refusal(doc: str, mapped: bool = false) -> str fails { Error, std.json.Bad } {
+    let _ = schema_fields(doc, mapped) catch {
+        Error.Unsupported { what } => return what.clone()
+        e => fail e
+    }
+    ""
+}
+
+test "the node budget includes the root and both children of every map" {
+    let map = "{\"type\":\"map\",\"keyType\":\"long\",\"valueType\":\"string\",\"valueContainsNull\":false}"
+    let children = ["{\"name\":\"m$i\",\"type\":$map,\"nullable\":true}" for i in 0..21845]
+    let root = struct_of(children)
+    let fields = schema_fields(struct_of(["{\"name\":\"s\",\"type\":$root,\"nullable\":true}"]))?
+    assert fields.clone() == fields
+    children.push(plain_field("extra", "long"))
+    let over = struct_of(children)
+    let doc = struct_of(["{\"name\":\"s\",\"type\":$over,\"nullable\":true}"])
+    assert schema_refusal(doc)? == "oversized nested Delta type"
+}
+
+test "type and metadata errors keep their precedence at each level" {
+    let bad = "{\"name\":\"x\",\"type\":\"byte\",\"metadata\":{\"delta.typeChanges\":[]}}"
+    let inner = struct_of([bad])
+    let outer = struct_of(["{\"name\":\"y\",\"type\":$inner,\"nullable\":true}"])
+    assert schema_refusal(inner)? == "Delta type byte on x"
+    assert schema_refusal(outer)? == "nested type widening"
+    assert schema_refusal(outer, true)? == "nested mapped Delta column y"
+    let ambiguous = outer.replace("\"x\"", "\"x.y\"")
+    assert schema_refusal(ambiguous)? == "ambiguous nested Delta column x.y"
+}
