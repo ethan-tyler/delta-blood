@@ -248,8 +248,6 @@ test "INT96 becomes the microseconds that Spark 4.1.1 makes of it" {
 test "INT96 that Spark would wrap around is out of range" {
     for (day, nanos) in [
         (EPOCH_DAY + FAR_DAYS, 14_454_775_808_000i64), (EPOCH_DAY - FAR_DAYS, -14_454_775_809_000), (2_147_483_647, 0), (-2_147_483_648, 0),
-        // The engine has these two for infinity.
-        (EPOCH_DAY + FAR_DAYS, 14_454_775_807_000), (EPOCH_DAY - FAR_DAYS, -14_454_775_807_000),
     ] { for old in [false, true] { assert int96_instant(day, nanos, old) == .OutOfRange } }
     // The sum fits, though the days alone don't.
     assert int96_instant(EPOCH_DAY + FAR_DAYS + 1, -86_400_000_000_000, false) == .At { micros: 9_223_372_022_400_000_000 }
@@ -265,9 +263,48 @@ test "old INT96 is read from 1900 on" {
 
 test "milliseconds become microseconds where those fit" {
     for (ms, micros) in [(0i64, 0i64), (1_500, 1_500_000), (-1, -1_000), (9_223_372_036_854_775, 9_223_372_036_854_775_000), (-9_223_372_036_854_775, -9_223_372_036_854_775_000)] {
-        assert millis_instant(ms) == .At { micros: micros }
+        assert millis_instant(ms, false) == .At { micros: micros }
     }
-    for ms in [9_223_372_036_854_776i64, -9_223_372_036_854_776, std.i64.MAX, std.i64.MIN, -std.i64.MAX] { assert millis_instant(ms) == .OutOfRange }
+    for ms in [9_223_372_036_854_776i64, -9_223_372_036_854_776, std.i64.MAX, std.i64.MIN, -std.i64.MAX] { for old in [false, true] { assert millis_instant(ms, old) == .OutOfRange } }
+}
+
+test "the two values that the engine has for infinity are no instants" {
+    for old in [false, true] {
+        for micros in [std.i64.MAX, -std.i64.MAX] { assert micros_instant(micros, old) == .Reserved }
+        for nanos in [14_454_775_807_000i64, -14_454_775_807_000] { assert int96_instant(EPOCH_DAY + (if nanos > 0 { FAR_DAYS } else { -FAR_DAYS }), nanos, old) == .Reserved }
+    }
+    for micros in [std.i64.MAX - 1, 1 - std.i64.MAX, std.i64.MIN, 0, -1] { assert micros_instant(micros, false) == .At { micros: micros } }
+}
+
+test "old INT64 is read from 1900 on" {
+    assert micros_instant(MICROS, true) == .At { micros: MICROS } && micros_instant(MICROS - 1, true) == .OldCalendar && micros_instant(MICROS - 1, false) == .At { micros: MICROS - 1 }
+    assert millis_instant(MICROS / 1_000, true) == .At { micros: MICROS } && millis_instant(MICROS / 1_000 - 1, true) == .OldCalendar
+    assert micros_instant(std.i64.MIN, true) == .OldCalendar
+}
+
+priv fn within(lo: i64, hi: i64) -> ChunkFacts { ChunkFacts { rows: 10, values: 10, nulls: .Some(0), min: .At { value: lo }, max: .At { value: hi } } }
+
+test "only bounds that fit together leave no doubt about timestamps" {
+    for old in [false, true] {
+        assert within(MICROS, std.i64.MAX - 1).doubt(.Timestamp, old) == .None
+        // Either end may be one of the two, or the least number there is, above which one of them is.
+        assert within(MICROS, std.i64.MAX).doubt(.Timestamp, old) == .Reserved
+        assert ChunkFacts { rows: 10, values: 10, nulls: .Some(10) }.doubt(.Timestamp, old) == .None
+    }
+    for lo in [std.i64.MIN, -std.i64.MAX] { assert within(lo, 0).doubt(.Timestamp, false) == .Reserved && within(lo, 0).doubt(.Timestamp, true) == .Old }
+    assert within(1 - std.i64.MAX, 0).doubt(.Timestamp, false) == .None
+    assert within(MICROS - 1, 0).doubt(.Timestamp, false) == .None && within(MICROS - 1, 0).doubt(.Timestamp, true) == .Old
+    assert within(MICROS / 1_000 - 1, 0).doubt(.Millis, true) == .Old && within(MICROS / 1_000, 0).doubt(.Millis, true) == .None
+    let good = within(0, 1)
+    for bad in [
+        ChunkFacts { rows: 10, values: 10 }, ChunkFacts { min: .Missing, ..good }, ChunkFacts { max: .Missing, ..good }, ChunkFacts { min: .Unusable, ..good }, ChunkFacts { max: .Unusable, ..good },
+        within(1, 0), ChunkFacts { nulls: .Some(11), ..good }, ChunkFacts { nulls: .Some(10), ..good }, ChunkFacts { rows: -1, values: 0 },
+    ] { assert bad.doubt(.Timestamp, false) == .Reserved && bad.doubt(.Timestamp, true) == .Old }
+}
+
+test "the greatest doubt of a file's groups counts" {
+    assert Doubt.None.with(.None) == .None && Doubt.None.with(.Reserved) == .Reserved && Doubt.Reserved.with(.None) == .Reserved
+    for other in [Doubt.None, .Reserved, .Old] { assert other.with(.Old) == .Old && Doubt.Old.with(other) == .Old }
 }
 
 test "an instant that can't be read is told apart from any that can" {
@@ -275,8 +312,10 @@ test "an instant that can't be read is told apart from any that can" {
         let (low, high) = Instant.At { micros: micros }.words()
         assert low == micros && high == micros >> 63 && why_unread(high) is .None
     }
-    assert why_unread(Instant.OldCalendar.words().1) is .Some(_) && why_unread(Instant.OutOfRange.words().1) is .Some(_)
-    assert why_unread(Instant.OldCalendar.words().1) != why_unread(Instant.OutOfRange.words().1)
+    let whys: Vec<str> = [why_unread(t.words().1) ?? "" for t in [Instant.OldCalendar, .OutOfRange, .Reserved]]
+    assert !whys.contains("") && whys[0] != whys[1] && whys[1] != whys[2] && whys[0] != whys[2]
+    // Those fit in 64 bits.
+    assert whys[1].contains("don't fit") && !whys[2].contains("fit") && whys[2].contains("infinity")
 }
 
 test "milliseconds have the same cutoff as microseconds" {
@@ -286,9 +325,9 @@ test "milliseconds have the same cutoff as microseconds" {
 
 test "an unread instant may be anything that Spark could make of it" {
     let (_, old) = Instant.OldCalendar.words()
-    let (_, far) = Instant.OutOfRange.words()
+    for far in [Instant.OutOfRange.words().1, Instant.Reserved.words().1] { for lo in [std.i64.MIN, 0, std.i64.MAX] { assert may_reach(far, lo) } }
     // Those of the old calendar stay before 3 January 1900 in any zone.
-    for lo in [std.i64.MIN, 0 - 3_000_000_000_000_000, MICROS, MICROS + 86_400_000_000] { assert may_reach(old, lo) && may_reach(far, lo) }
-    for lo in [MICROS + 2 * 86_400_000_000, 0, std.i64.MAX] { assert !may_reach(old, lo) && may_reach(far, lo) }
+    for lo in [std.i64.MIN, 0 - 3_000_000_000_000_000, MICROS, MICROS + 86_400_000_000] { assert may_reach(old, lo) }
+    for lo in [MICROS + 2 * 86_400_000_000, 0, std.i64.MAX] { assert !may_reach(old, lo) }
     for high in [0i64, -1] { assert !may_reach(high, std.i64.MIN) }
 }

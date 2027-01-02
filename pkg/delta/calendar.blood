@@ -49,8 +49,10 @@ pub enum Instant {
     At { micros: i64 }
     /// It is of the old calendar and from before 1900, where it depends on a time zone what Spark makes of it.
     OldCalendar
-    /// Its microseconds don't fit in 64 bits. Spark lets some of these wrap around. The two that the engine has for infinity are also among them.
+    /// Its microseconds don't fit in 64 bits. Spark lets some of these wrap around.
     OutOfRange
+    /// Its microseconds are one of the two numbers that the engine has for infinity. To Spark they are times like others.
+    Reserved
 }
 
 /// The instant of an INT96 with the Julian day `day`, which has a sign, and `nanos`. It is as by `ParquetRowConverter.binaryToSQLTimestamp`:
@@ -64,19 +66,21 @@ pub fn int96_instant(day: i64, nanos: i64, old: bool) -> Instant {
     let (whole, more): (i64, i64) = if days < 0 { (days + 1, rest - MICROS_OF_DAY) } else { (days, rest) }
     let .Ok(start) = try std.i64.checked_mul(whole, MICROS_OF_DAY) else { return .OutOfRange }
     let .Ok(micros) = try std.i64.checked_add(start, more) else { return .OutOfRange }
-    if is_far(micros) { return .OutOfRange }
-    if old && micros < Moment.Timestamp.agrees_from() { .OldCalendar } else { .At { micros: micros } }
+    micros_instant(micros, old)
 }
 
 priv const MICROS_OF_DAY: i64 = 86_400_000_000
 
-/// The instant of milliseconds since 1970. Spark fails where they don't fit.
-pub fn millis_instant(ms: i64) -> Instant {
-    match try std.i64.checked_mul(ms, 1_000) { .Ok(micros) => .At { micros: micros }, _ => .OutOfRange }
+/// The instant of microseconds since 1970.
+pub fn micros_instant(micros: i64, old: bool) -> Instant {
+    if micros == std.i64.MAX || micros == -std.i64.MAX { return .Reserved }
+    if old && micros < Moment.Timestamp.agrees_from() { .OldCalendar } else { .At { micros: micros } }
 }
 
-/// Whether the engine takes `micros` for infinity.
-priv fn is_far(micros: i64) -> bool { micros == std.i64.MAX || micros == -std.i64.MAX }
+/// The instant of milliseconds since 1970. Spark fails where they don't fit.
+pub fn millis_instant(ms: i64, old: bool) -> Instant {
+    match try std.i64.checked_mul(ms, 1_000) { .Ok(micros) => micros_instant(micros, old), _ => .OutOfRange }
+}
 
 /// The instant as a number of two words, the lower one first. One that can't be read has a second word that no number of 64 bits has,
 /// so that it can go along with its row, which may turn out not to be wanted. [[why_unread]] tells.
@@ -85,6 +89,7 @@ pub fn Instant.words(t: Instant) -> (i64, i64) {
         .At { micros } => (micros, micros >> 63),
         .OldCalendar => (0, std.i64.MIN),
         .OutOfRange => (0, std.i64.MIN + 1),
+        .Reserved => (0, std.i64.MIN + 2),
     }
 }
 
@@ -92,13 +97,14 @@ pub fn Instant.words(t: Instant) -> (i64, i64) {
 pub fn why_unread(high: i64) -> Option<str> {
     if high == Instant.OldCalendar.words().1 { return .Some("is from before 1900 in Spark's old calendar, which isn't converted for timestamps") }
     if high == Instant.OutOfRange.words().1 { return .Some("is a timestamp whose microseconds don't fit in 64 bits") }
+    if high == Instant.Reserved.words().1 { return .Some("is one of the two timestamps whose numbers stand for infinity here") }
     .None
 }
 
 /// Whether an instant with the second word `high` can't be read, but may be `lo` or later. Spark moves those of the old
 /// calendar from just before 1900 by 24.5 hours at most, in the zone Pacific/Kiritimati, and so none to 3 January 1900 or later.
 pub fn may_reach(high: i64, lo: i64) -> bool {
-    high == Instant.OutOfRange.words().1 || high == Instant.OldCalendar.words().1 && lo < Moment.Timestamp.agrees_from() + 2 * MICROS_OF_DAY
+    if high == Instant.OldCalendar.words().1 { lo < Moment.Timestamp.agrees_from() + 2 * MICROS_OF_DAY } else { why_unread(high) is .Some(_) }
 }
 
 /// What the key-value pairs of a footer say about its calendar. It is as small for any footer, so that a footer can be kept with it.
@@ -204,4 +210,28 @@ pub fn ChunkFacts.same_in_both(c: ChunkFacts, m: Moment) -> bool {
         (.At { value: lo }, .At { value: hi }) => lo <= hi && lo >= m.agrees_from(),
         _ => c.is_empty(),
     }
+}
+
+/// What a footer leaves open about the timestamps of a column, the least first.
+@derive(Copy, Eq, Show)
+pub enum Doubt {
+    None
+    /// One may be [[Instant.Reserved]].
+    Reserved
+    /// One may be of the old calendar and from before 1900, or as above.
+    Old
+}
+
+/// The greater one.
+pub fn Doubt.with(a: Doubt, b: Doubt) -> Doubt { if a == .Old || b == .None { a } else { b } }
+
+/// What is open about a chunk of INT64 timestamps, in a file that is `old` or isn't. Bounds count as in [[ChunkFacts.same_in_both]].
+pub fn ChunkFacts.doubt(c: ChunkFacts, m: Moment, old: bool) -> Doubt {
+    if old && !c.same_in_both(m) { return .Old }
+    let sure: bool = c.is_sound() && match (c.min, c.max) {
+        // Milliseconds are looked at one by one, as they may not fit.
+        (.At { value: lo }, .At { value: hi }) => lo <= hi && lo > -std.i64.MAX && hi < std.i64.MAX,
+        _ => c.is_empty(),
+    }
+    if sure { .None } else { .Reserved }
 }

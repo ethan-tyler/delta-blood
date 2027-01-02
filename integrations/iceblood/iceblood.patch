@@ -639,10 +639,43 @@ index ae825c5..552502d 100644
      /// for requests that change nothing.
      pub first_wait_ms: u64 = 0,
 diff --git a/pkg/parquet/cursor.blood b/pkg/parquet/cursor.blood
-index ead1c4a..669ac08 100644
+index ead1c4a..f9bc945 100644
 --- a/pkg/parquet/cursor.blood
 +++ b/pkg/parquet/cursor.blood
-@@ -831,6 +831,8 @@ priv fn cursor_load_dict(mut c: ColumnCursor, file: Source) fails { Error } {
+@@ -176,6 +176,7 @@ pub struct ChunkSpec {
+     /// What a time counts in the file, and what the reader wants it to.
+     pub unit: TimeUnit = .None,
+     pub want: TimeUnit = .None,
++    pub doubt: delta.Doubt = .None,
+     /// As in [[LeafColumn]].
+     pub text: bool = false,
+     pub digits: u32 = 0,
+@@ -378,6 +379,7 @@ pub fn chunk_spec(meta: FileMetaData, rg: u64, col: u64) -> ChunkSpec fails { Er
+         rows: meta.row_groups[rg].num_rows.to_u64(),
+         type_length: if meta.leaves[col].type_length > 0 { meta.leaves[col].type_length.to_u64() } else { 0 },
+         unit: meta.leaves[col].unit,
++        doubt: meta.leaves[col].doubt,
+         text: meta.leaves[col].text,
+         digits: meta.leaves[col].digits,
+         crypto: move cc,
+@@ -403,6 +405,7 @@ pub fn leveled_spec(meta: FileMetaData, rg: u64, col: u64) -> ChunkSpec fails {
+         repeats: leaf.repeats,
+         values: cm.num_values.to_u64(),
+         unit: leaf.unit,
++        doubt: leaf.doubt,
+         text: leaf.text,
+         digits: leaf.digits,
+         crypto: move cc,
+@@ -469,7 +472,7 @@ priv fn cursor_new(spec: ChunkSpec) -> ColumnCursor {
+         stats: CursorStats {},
+     }
+     c.sc.levels = spec.levels
+-    if !c.raw && real_from is .None { c.change = change_of(spec.phys_type, spec.unit, spec.want) }
++    if !c.raw && real_from is .None { c.change = change_of(spec.phys_type, spec.unit, spec.want, spec.doubt) }
+     c
+ }
+ 
+@@ -831,6 +834,8 @@ priv fn cursor_load_dict(mut c: ColumnCursor, file: Source) fails { Error } {
              if !plain_be_words(plain[0..n * w], w, n, mut c.sc.dict_i64.slice_mut(0, n), mut c.dict_high.slice_mut(0, n)) { c.dict_high.clear() }
          } else if c.change is .FromDays { nanos } {
              times_of_days(plain, n, nanos, mut c.sc.dict_i64.slice_mut(0, n))?
@@ -651,34 +684,34 @@ index ead1c4a..669ac08 100644
          } else {
              plain_values(c.pt, w, plain, n, mut c.sc.dict_i64.slice_mut(0, n))?
          }
-@@ -899,7 +901,7 @@ priv fn cursor_load_dict(mut c: ColumnCursor, file: Source) fails { Error } {
+@@ -899,7 +904,7 @@ priv fn cursor_load_dict(mut c: ColumnCursor, file: Source) fails { Error } {
          if c.digits > 0 && c.pt == .Int32 { check_digits_i32(c.name, c.sc.dict_i32[0..c.dict_len], c.digits)? }
          if c.change != .None {
              if c.pt == .Int32 { c.sc.dict_i64 = Vec<i64> { items: [c.sc.dict_i32[i].to_i64() for i in 0..c.dict_len].items } }
 -            if c.change is .Scale(k) { scale_words(k, mut c.sc.dict_i64.slice_mut(0, c.dict_len), mut c.dict_high)? } else { convert_units(c.change, mut c.sc.dict_i64.slice_mut(0, c.dict_len))? }
-+            if c.change is .Scale(k) { scale_words(k, mut c.sc.dict_i64.slice_mut(0, c.dict_len), mut c.dict_high)? } else if c.change is .ToInstants { .. } { instants_of_millis(mut c.sc.dict_i64.slice_mut(0, c.dict_len), mut c.dict_high) } else { convert_units(c.change, mut c.sc.dict_i64.slice_mut(0, c.dict_len))? }
++            if c.change is .Scale(k) { scale_words(k, mut c.sc.dict_i64.slice_mut(0, c.dict_len), mut c.dict_high)? } else if c.change is .ToInstants { of, old } { instants_of_longs(of, old, mut c.sc.dict_i64.slice_mut(0, c.dict_len), mut c.dict_high) } else { convert_units(c.change, mut c.sc.dict_i64.slice_mut(0, c.dict_len))? }
              if c.change == .UnsignLong && any_below_zero(c.sc.dict_i64[0..c.dict_len]) { c.dict_high = Vec<i64> { items: std.buf.filled<i64>(c.dict_len, 0) } }
          }
      }
-@@ -1202,7 +1204,7 @@ priv fn cursor_materialize(mut c: ColumnCursor, file: Source) fails { Error } {
+@@ -1202,7 +1207,7 @@ priv fn cursor_materialize(mut c: ColumnCursor, file: Source) fails { Error } {
              if wide { c.page_high = Vec<i64> { items: std.buf.filled<i64>(pp.non_null, 0) } }
              size_words(mut c.sc.delta_vals, pp.non_null)
              let out: [i64] = c.sc.delta_vals.slice_mut(0, pp.non_null)
 -            if c.change is .FromDays { nanos } { times_of_days(src, pp.non_null, nanos, mut out)? } else if wide {
-+            if c.change is .FromDays { nanos } { times_of_days(src, pp.non_null, nanos, mut out)? } else if c.change is .ToInstants { days: true, old } { instants_of_days(src, pp.non_null, old, mut out, mut c.page_high)? } else if wide {
++            if c.change is .FromDays { nanos } { times_of_days(src, pp.non_null, nanos, mut out)? } else if c.change is .ToInstants { of: .DayAndNanos, old } { instants_of_days(src, pp.non_null, old, mut out, mut c.page_high)? } else if wide {
                  if pp.non_null > src.len() / c.width { fail .Truncated }
                  if !plain_be_words(src, c.width, pp.non_null, mut out, mut c.page_high.slice_mut(0, pp.non_null)) { c.page_high.clear() }
              } else { plain_values(c.pt, plain_width(c.pt, c.width)?, src, pp.non_null, mut out)? }
-@@ -1210,7 +1212,7 @@ priv fn cursor_materialize(mut c: ColumnCursor, file: Source) fails { Error } {
+@@ -1210,7 +1215,7 @@ priv fn cursor_materialize(mut c: ColumnCursor, file: Source) fails { Error } {
              c.val_at = 0
              c.val_end = pp.non_null
          }
 -        if c.change is .Scale(k) { scale_words(k, mut c.sc.delta_vals.slice_mut(0, c.val_end), mut c.page_high)? } else if c.change == .FromSpans { spans_of_words(mut c.sc.delta_vals.slice_mut(0, c.val_end), mut c.page_high) } else { convert_units(c.change, mut c.sc.delta_vals.slice_mut(0, c.val_end))? }
-+        if c.change is .Scale(k) { scale_words(k, mut c.sc.delta_vals.slice_mut(0, c.val_end), mut c.page_high)? } else if c.change is .ToInstants { days, .. } { if !days { instants_of_millis(mut c.sc.delta_vals.slice_mut(0, c.val_end), mut c.page_high) } } else if c.change == .FromSpans { spans_of_words(mut c.sc.delta_vals.slice_mut(0, c.val_end), mut c.page_high) } else { convert_units(c.change, mut c.sc.delta_vals.slice_mut(0, c.val_end))? }
++        if c.change is .Scale(k) { scale_words(k, mut c.sc.delta_vals.slice_mut(0, c.val_end), mut c.page_high)? } else if c.change is .ToInstants { of, old } { if of != .DayAndNanos { instants_of_longs(of, old, mut c.sc.delta_vals.slice_mut(0, c.val_end), mut c.page_high) } } else if c.change == .FromSpans { spans_of_words(mut c.sc.delta_vals.slice_mut(0, c.val_end), mut c.page_high) } else { convert_units(c.change, mut c.sc.delta_vals.slice_mut(0, c.val_end))? }
      }
      if c.page_row > 0 {
          let r: u64 = c.page_row
-@@ -1384,6 +1386,9 @@ priv fn plain_be_words(src: [u8], w: u64, n: u64, mut out: [i64], mut high: [i64
+@@ -1384,6 +1389,9 @@ priv fn plain_be_words(src: [u8], w: u64, n: u64, mut out: [i64], mut high: [i64
  /// them fit in 64 bits.
  pub fn cursor_high(c: ColumnCursor) -> [i64] from { c } { if c.over { c.high } else { c.high[0..0] } }
  
@@ -688,7 +721,7 @@ index ead1c4a..669ac08 100644
  /// Whether a value of the dictionary takes more than 64 bits.
  pub fn cursor_dictionary_wide(c: ColumnCursor) -> bool { c.dict_wide || c.dict_high.len() > 0 }
  
-@@ -1537,7 +1542,7 @@ pub fn cursor_read_some_i64(mut c: ColumnCursor, file: Source, n: u64, mut out:
+@@ -1537,7 +1545,7 @@ pub fn cursor_read_some_i64(mut c: ColumnCursor, file: Source, n: u64, mut out:
      requires n <= BATCH && n <= out.len() && valid.len() >= BATCH_WORDS
  {
      let _ = plain_width(c.pt, c.width)?
@@ -699,10 +732,10 @@ index ead1c4a..669ac08 100644
      while at < n {
 diff --git a/pkg/parquet/instants_tests.blood b/pkg/parquet/instants_tests.blood
 new file mode 100644
-index 0000000..3980f14
+index 0000000..e1dd014
 --- /dev/null
 +++ b/pkg/parquet/instants_tests.blood
-@@ -0,0 +1,45 @@
+@@ -0,0 +1,63 @@
 +/// Timestamps of Delta tables: what can't be read is marked in a second word, and so it only matters where its row is wanted.
 +namespace parquet
 +
@@ -730,26 +763,44 @@ index 0000000..3980f14
 +test "milliseconds are marked only where they don't fit" {
 +    let high: Vec<i64> = []
 +    let xs: [i64; 2] = [-1, 1_500]
-+    instants_of_millis(mut xs, mut high)
++    instants_of_longs(.Millis, false, mut xs, mut high)
 +    assert xs[0] == -1_000 && xs[1] == 1_500_000 && high.len() == 0
 +    let far: [i64; 2] = [-1, std.i64.MAX]
-+    instants_of_millis(mut far, mut high)
++    instants_of_longs(.Millis, false, mut far, mut high)
 +    assert far[0] == -1_000 && high.len() == 2 && high[0] == -1 && delta.why_unread(high[1]) is .Some(_)
++}
++
++test "microseconds are marked where they stand for infinity or are old" {
++    let high: Vec<i64> = []
++    let xs: [i64; 3] = [-1, std.i64.MAX, -std.i64.MAX]
++    instants_of_longs(.Micros, false, mut xs, mut high)
++    assert xs[0] == -1 && xs[1] == 0 && high[0] == -1 && delta.why_unread(high[1]) is .Some(_) && high[1] == high[2]
++    for (of, old) in [(TimeUnit.Micros, -2_208_988_800_000_001i64), (.Millis, -2_208_988_800_001)] {
++        let none: Vec<i64> = []
++        let ys: [i64; 2] = [0, old]
++        instants_of_longs(of, false, mut ys, mut none)
++        assert none.len() == 0
++        let some: Vec<i64> = []
++        let zs: [i64; 2] = [0, old]
++        instants_of_longs(of, true, mut zs, mut some)
++        assert some.len() == 2 && some[0] == 0 && delta.why_unread(some[1]) is .Some(_)
++    }
 +}
 +
 +test "only a source of instants has timestamps marked, and only those with a zone can be old" {
 +    for zoned in [true, false] {
 +        let want: TimeUnit = .Instants { zoned: zoned }
-+        assert change_of(.Int96, .DayAndNanos, want) == .ToInstants { days: true, old: false }
-+        assert change_of(.Int96, .OldDayAndNanos, want) == .ToInstants { days: true, old: zoned }
-+        assert change_of(.Int64, .Millis, want) == .ToInstants { days: false, old: false }
-+        assert change_of(.Int64, .Micros, want) == .None
++        for (pt, unit) in [(PhysicalType.Int96, TimeUnit.DayAndNanos), (.Int64, .Millis), (.Int64, .Micros)] {
++            assert change_of(pt, unit, want) == if unit == .Micros { .None } else { .ToInstants { of: unit, old: false } }
++            assert change_of(pt, unit, want, .Reserved) == .ToInstants { of: unit, old: false }
++            assert change_of(pt, unit, want, .Old) == .ToInstants { of: unit, old: zoned }
++            // Other readers don't see a difference.
++            for other in [TimeUnit.Micros, .Nanos] { assert change_of(pt, unit, other, .Old) == change_of(pt, unit, other) }
++        }
 +    }
-+    // Other readers don't see a difference.
-+    for want in [TimeUnit.Micros, .Nanos] { assert change_of(.Int96, .OldDayAndNanos, want) == change_of(.Int96, .DayAndNanos, want) }
 +}
 diff --git a/pkg/parquet/meta.blood b/pkg/parquet/meta.blood
-index 07932e7..d0ad788 100644
+index 07932e7..1be6365 100644
 --- a/pkg/parquet/meta.blood
 +++ b/pkg/parquet/meta.blood
 @@ -261,6 +261,8 @@ pub struct Statistics {
@@ -761,7 +812,16 @@ index 07932e7..d0ad788 100644
  }
  
  pub fn Statistics.empty() -> Statistics {
-@@ -460,6 +462,8 @@ pub struct FileMetaData {
+@@ -377,6 +379,8 @@ pub struct LeafColumn {
+     pub repeats: u32 = 0,
+     /// What a time counts.
+     pub unit: TimeUnit = .None,
++    /// What is open about its timestamps. That only matters to a reader that wants [[TimeUnit.Instants]].
++    pub doubt: delta.Doubt = .None,
+     /// Whether its values have to be UTF-8.
+     pub text: bool = false,
+     /// How many digits its decimals can have, or 0.
+@@ -460,6 +464,8 @@ pub struct FileMetaData {
      pub bounds: Vec<Bounding> = [],
      /// Encryption parameters when the file uses Parquet Modular Encryption (`PARE`).
      pub crypto: Option<FileCrypto> = .None,
@@ -770,7 +830,7 @@ index 07932e7..d0ad788 100644
  }
  
  /// Parquet `DataPageHeader` (V1).
-@@ -548,6 +552,7 @@ priv fn decode_statistics(data: [u8], mut cur: ThriftCursor, depth: u64, whole:
+@@ -548,6 +554,7 @@ priv fn decode_statistics(data: [u8], mut cur: ThriftCursor, depth: u64, whole:
          if fh.wire_type == CT_STOP {
              return st
          }
@@ -778,7 +838,7 @@ index 07932e7..d0ad788 100644
          if whole && fh.field_id == 1 && fh.wire_type == CT_BINARY {
              st.legacy_max = thrift_read_bytes(data, mut cur)?
              st.has_legacy_max = true
-@@ -600,6 +605,45 @@ priv fn decode_geo_statistics(data: [u8], mut cur: ThriftCursor, depth: u64) ->
+@@ -600,6 +607,45 @@ priv fn decode_geo_statistics(data: [u8], mut cur: ThriftCursor, depth: u64) ->
      .Some((sides[0]?, sides[1]?, sides[2]?, sides[3]?))
  }
  
@@ -824,7 +884,7 @@ index 07932e7..d0ad788 100644
  priv fn decode_key_value(data: [u8], mut cur: ThriftCursor, depth: u64) -> KeyValue fails { Error } {
      if depth > MAX_THRIFT_DEPTH {
          fail .DepthLimit
-@@ -1367,6 +1411,7 @@ priv fn parse_choosing_in(footer_bytes: [u8], extent: Extent, choose: |FileMetaD
+@@ -1367,6 +1413,7 @@ priv fn parse_choosing_in(footer_bytes: [u8], extent: Extent, choose: |FileMetaD
      let has_row_groups: bool = false
      let kv: Vec<KeyValue> = Vec.new()
      let has_kv: bool = false
@@ -832,7 +892,7 @@ index 07932e7..d0ad788 100644
      let col_orders: Vec<bool> = Vec.new()
      let has_col_orders: bool = false
      let created_by: Option<str> = .None
-@@ -1464,6 +1509,8 @@ priv fn parse_choosing_in(footer_bytes: [u8], extent: Extent, choose: |FileMetaD
+@@ -1464,6 +1511,8 @@ priv fn parse_choosing_in(footer_bytes: [u8], extent: Extent, choose: |FileMetaD
              if cnt > MAX_KV_METADATA - kv.len() {
                  fail .SizeLimit { what: "key-value metadata entries", size: cnt, most: MAX_KV_METADATA }
              }
@@ -841,11 +901,16 @@ index 07932e7..d0ad788 100644
              if x.skip_kv {
                  for _ in 0..cnt {
                      let at: ThriftCursor = cur
-@@ -1539,6 +1586,12 @@ priv fn parse_choosing_in(footer_bytes: [u8], extent: Extent, choose: |FileMetaD
+@@ -1539,6 +1588,17 @@ priv fn parse_choosing_in(footer_bytes: [u8], extent: Extent, choose: |FileMetaD
      let bounds: Vec<Bounding> = []
      let fault: str = note_geo(kv, mut schema, mut bounds)
      if shifts_times(created_by ?? "") { drop_time_bounds(schema, mut row_groups) }
-+    if spark_keys.is_old_int96() { for l in mut leaves { if l.unit == .DayAndNanos { l.unit = .OldDayAndNanos } } }
++    for k in 0..leaves.len() {
++        let moment: delta.Moment = if leaves[k].unit == .Millis { .Millis } else { .Timestamp }
++        if leaves[k].unit == .DayAndNanos { if spark_keys.is_old_int96() { leaves[k].doubt = .Old } } else if leaves[k].unit is .Millis | .Micros && leaves[k].phys_type == .Int64 {
++            for g in row_groups { leaves[k].doubt = leaves[k].doubt.with(chunk_facts(g, k).doubt(moment, spark_keys.is_old_calendar())) }
++        }
++    }
 +    if spark_keys.is_old_calendar() {
 +        for k in 0..leaves.len() {
 +            if leaves[k].unit == .Days && !row_groups.all(|g: RowGroup| -> bool { chunk_facts(g, k).same_in_both(.Date) }) { leaves[k].unit = .OldDays }
@@ -854,7 +919,7 @@ index 07932e7..d0ad788 100644
      FileMetaData {
          version: version,
          schema: move schema,
-@@ -1546,6 +1599,7 @@ priv fn parse_choosing_in(footer_bytes: [u8], extent: Extent, choose: |FileMetaD
+@@ -1546,6 +1606,7 @@ priv fn parse_choosing_in(footer_bytes: [u8], extent: Extent, choose: |FileMetaD
          num_rows: num_rows,
          row_groups: move row_groups,
          key_value_metadata: move kv,
@@ -862,7 +927,7 @@ index 07932e7..d0ad788 100644
          geo_fault: move fault,
          bounds: move bounds,
          counts_nulls: counts_nulls(created_by ?? ""),
-@@ -1580,7 +1634,7 @@ priv fn drop_time_bounds(schema: Vec<SchemaElement>, mut row_groups: Vec<RowGrou
+@@ -1580,7 +1641,7 @@ priv fn drop_time_bounds(schema: Vec<SchemaElement>, mut row_groups: Vec<RowGrou
              for g in mut row_groups {
                  if g.columns[leaf].meta_data is .Some(m) && m.statistics is .Some(had) {
                      let kept: ColumnMetaData = m.clone()
@@ -884,15 +949,13 @@ index f858ac2..0494318 100644
      batches: [
          Batch { name: "parquet", include: ["pkg/parquet/*.blood"], exclude: ["pkg/parquet/*_tests.blood"] }
 diff --git a/pkg/parquet/units.blood b/pkg/parquet/units.blood
-index 1434c49..66d0bf9 100644
+index 1434c49..e359c71 100644
 --- a/pkg/parquet/units.blood
 +++ b/pkg/parquet/units.blood
-@@ -12,8 +12,15 @@ pub enum TimeUnit {
+@@ -12,8 +12,13 @@ pub enum TimeUnit {
      Nanos
      /// `INT96`: the nanoseconds of a day, and the day by Julian count.
      DayAndNanos
-+    /// The same, but some may be of Spark's old calendar. That only matters to a reader that wants [[TimeUnit.Instants]] with a zone.
-+    OldDayAndNanos
 +    /// Microseconds since 1970 of a Delta table. Only what a reader wants: those that can't be read have a second word that says why, see
 +    /// [[delta.Instant.words]], and fail where their rows are wanted.
 +    Instants { zoned: bool }
@@ -903,45 +966,56 @@ index 1434c49..66d0bf9 100644
      /// No time, but a number that never is below zero. `INT32` and `INT64` hold it, so to them its upper half
      /// is.
      Unsigned32
-@@ -59,6 +66,9 @@ priv enum UnitChange {
+@@ -59,6 +64,9 @@ priv enum UnitChange {
      /// Down to the unit that the time is in.
      Over(i64)
      FromDays { nanos: bool }
 +    FromOldDays
-+    /// From `INT96`, or else from milliseconds.
-+    ToInstants { days: bool, old: bool }
++    /// From the unit `of`, in a file that may have values of the old calendar if `old`.
++    ToInstants { of: TimeUnit, old: bool }
      /// A number of 32 bits without a sign.
      Unsign
      /// One of 64, whose second word is 0 whatever its first one is.
-@@ -97,10 +107,13 @@ priv fn change_of(pt: PhysicalType, from: TimeUnit, to: TimeUnit) -> UnitChange
+@@ -78,7 +86,7 @@ priv enum UnitChange {
+ /// The most digits that a decimal's scale can grow by: a power of ten has to fit in 64 bits.
+ pub const MOST_DIGITS: u32 = 18
+ 
+-priv fn change_of(pt: PhysicalType, from: TimeUnit, to: TimeUnit) -> UnitChange {
++priv fn change_of(pt: PhysicalType, from: TimeUnit, to: TimeUnit, doubt: delta.Doubt = .None) -> UnitChange {
+     match (from, to) {
+         (.Digits(a), .Digits(b)) => if b > a && b - a <= MOST_DIGITS { .Scale(power_of_ten(b - a)) } else { .None },
+         (.None, .Digits(b)) => if b > 0 && b <= MOST_DIGITS && pt is .Int32 | .Int64 { .Scale(power_of_ten(b)) } else { .None },
+@@ -97,8 +105,11 @@ priv fn change_of(pt: PhysicalType, from: TimeUnit, to: TimeUnit) -> UnitChange
          (.Millis, .Nanos) => .Times(1_000_000),
          (.Micros, .Nanos) => .Times(1_000),
          (.Nanos, .Micros) => .Over(1_000),
 -        (.Days, .Micros) => .Times(86_400_000_000),
 -        (.Days, .Nanos) => .Times(86_400_000_000_000),
--        (.DayAndNanos, .Micros) => .FromDays { nanos: false },
--        (.DayAndNanos, .Nanos) => .FromDays { nanos: true },
 +        (.Days | .OldDays, .Micros) => .Times(86_400_000_000),
 +        (.Days | .OldDays, .Nanos) => .Times(86_400_000_000_000),
 +        (.OldDays, .Days) => .FromOldDays,
-+        (.DayAndNanos | .OldDayAndNanos, .Instants { zoned }) => .ToInstants { days: true, old: zoned && from == .OldDayAndNanos },
-+        (.Millis, .Instants { .. }) => .ToInstants { days: false, old: false },
-+        (.DayAndNanos | .OldDayAndNanos, .Micros) => .FromDays { nanos: false },
-+        (.DayAndNanos | .OldDayAndNanos, .Nanos) => .FromDays { nanos: true },
++        // Microseconds are read as they are where the footer shows that all can be.
++        (.DayAndNanos | .Millis | .Micros, .Instants { zoned }) => if from == .Micros && doubt == .None { .None } else { .ToInstants { of: from, old: zoned && doubt == .Old } },
+         (.DayAndNanos, .Micros) => .FromDays { nanos: false },
+         (.DayAndNanos, .Nanos) => .FromDays { nanos: true },
          _ => .None,
-     }
- }
-@@ -112,6 +125,9 @@ pub fn LeafColumn.converts(leaf: LeafColumn, to: TimeUnit) -> bool { to is .Word
+@@ -107,11 +118,14 @@ priv fn change_of(pt: PhysicalType, from: TimeUnit, to: TimeUnit) -> UnitChange
+ 
+ /// Whether values of `leaf` have to be converted for a reader that wants `to`. Bounds in the file are then in
+ /// the wrong unit too.
+-pub fn LeafColumn.converts(leaf: LeafColumn, to: TimeUnit) -> bool { to is .Words { .. } || !(change_of(leaf.phys_type, leaf.unit, to) is .None | .OfDay { times: 1, over: 1, zoned: false, .. }) }
++pub fn LeafColumn.converts(leaf: LeafColumn, to: TimeUnit) -> bool { to is .Words { .. } || !(change_of(leaf.phys_type, leaf.unit, to, leaf.doubt) is .None | .OfDay { times: 1, over: 1, zoned: false, .. }) }
+ 
  /// Whether a reader that wants `to` takes the number `v` of `leaf`: a time of a day has to be within one.
  pub fn LeafColumn.takes(leaf: LeafColumn, to: TimeUnit, v: i64) -> bool { if change_of(leaf.phys_type, leaf.unit, to) is .OfDay { day, .. } { v >= 0 && v <= day } else { true } }
  
 +/// Whether a reader that wants `to` can find values in the chunk that can't be read.
-+pub fn ChunkSpec.has_marks(s: ChunkSpec, to: TimeUnit) -> bool { change_of(s.phys_type, s.unit, to) is .ToInstants { .. } }
++pub fn ChunkSpec.has_marks(s: ChunkSpec, to: TimeUnit) -> bool { change_of(s.phys_type, s.unit, to, s.doubt) is .ToInstants { .. } }
 +
  /// Whether `leaf` counts what a reader that wants `to` can't have from it: decimals with more digits after the point, or
  /// far fewer.
  pub fn LeafColumn.loses(leaf: LeafColumn, to: TimeUnit) -> bool {
-@@ -191,6 +207,7 @@ priv fn convert_units(how: UnitChange, mut xs: [i64]) fails { Error } {
+@@ -191,6 +205,7 @@ priv fn convert_units(how: UnitChange, mut xs: [i64]) fails { Error } {
              }
          }
          .ToReal => { for x in mut xs { x = std.f64.to_bits(x.to_f64()).to_i64() } }
@@ -949,7 +1023,7 @@ index 1434c49..66d0bf9 100644
          _ => {}
      }
  }
-@@ -267,3 +284,28 @@ priv fn times_of_days(src: [u8], n: u64, nanos: bool, mut out: [i64]) fails { Er
+@@ -267,3 +282,30 @@ priv fn times_of_days(src: [u8], n: u64, nanos: bool, mut out: [i64]) fails { Er
          out[i] = sum ?? (if !nanos { fail .Overflow } else if day < 0 { -std.i64.MAX } else { std.i64.MAX })
      }
  }
@@ -963,8 +1037,10 @@ index 1434c49..66d0bf9 100644
 +    }
 +}
 +
-+/// The same for milliseconds, in place.
-+priv fn instants_of_millis(mut xs: [i64], mut high: Vec<i64>) { for i in 0..xs.len() { put_instant(delta.millis_instant(xs[i]), i, xs.len(), mut xs, mut high) } }
++/// The same for milliseconds or microseconds, in place.
++priv fn instants_of_longs(of: TimeUnit, old: bool, mut xs: [i64], mut high: Vec<i64>) {
++    for i in 0..xs.len() { put_instant(if of == .Millis { delta.millis_instant(xs[i], old) } else { delta.micros_instant(xs[i], old) }, i, xs.len(), mut xs, mut high) }
++}
 +
 +/// Writes value `i` of `n`.
 +@inline
@@ -1128,12 +1204,13 @@ index 22636a7..ee5b73b 100644
  }
 diff --git a/pkg/scan/marks.blood b/pkg/scan/marks.blood
 new file mode 100644
-index 0000000..a6ad1b2
+index 0000000..4355fbe
 --- /dev/null
 +++ b/pkg/scan/marks.blood
-@@ -0,0 +1,53 @@
-+/// Timestamps of a Delta table that can't be read: those of Spark's old calendar in INT96, and those out of range. The decoder marks them
-+/// in their second words. What a filter would say of them isn't known, so it keeps their rows, and a row that all filters leave fails.
+@@ -0,0 +1,54 @@
++/// Timestamps of a Delta table that can't be read: old ones of Spark's old calendar, those out of range, and the two that are infinity here.
++/// The decoder marks them in their second words. What a filter would say of them isn't known, so it keeps their rows, and a row that all
++/// filters leave fails.
 +namespace scan
 +
 +/// Whether a column of `u` that the scan reads can have such values. All its filters then have to be asked before anything else is read.
@@ -1250,10 +1327,10 @@ index a6ca2bf..728457d 100644
          Dep { name: "json", source: .Path { path: "../json" } }
          Dep { name: "csv", source: .Path { path: "../csv" } }
 diff --git a/pkg/scan/parquet_types.blood b/pkg/scan/parquet_types.blood
-index 76500d4..d3d8a22 100644
+index 76500d4..851143d 100644
 --- a/pkg/scan/parquet_types.blood
 +++ b/pkg/scan/parquet_types.blood
-@@ -6,13 +6,31 @@ priv fn accepts_leaf(a: tabular.ParquetType, e: parquet.SchemaElement) -> bool {
+@@ -6,13 +6,29 @@ priv fn accepts_leaf(a: tabular.ParquetType, e: parquet.SchemaElement) -> bool {
      if a.length is .Some(_) && a.length != e.type_length { return false }
      match a.logical {
          .None => e.annotation == 0 && e.converted_type is .None,
@@ -1266,27 +1343,25 @@ index 76500d4..d3d8a22 100644
      }
  }
  
-+/// That the values of column `c` at leaf `k` mean what they say, going by all row groups, whichever a filter leaves, or are dates that the
++/// That the dates of column `c` at leaf `k` mean what they say, going by all row groups, whichever a filter leaves, or are ones that the
 +/// decoder converts.
-+priv fn check_calendar(meta: parquet.FileMetaData, df: DataFile, k: u64, c: Column, m: delta.Moment) fails { ScanError } {
++priv fn check_calendar(meta: parquet.FileMetaData, df: DataFile, k: u64, c: Column) fails { ScanError } {
 +    // The levels of a leaf have no dates.
 +    if c.levels || !meta.spark_keys.is_old_calendar() { return }
-+    let fine: bool = match (m, meta.leaves[k].unit) {
++    let fine: bool = match meta.leaves[k].unit {
 +        // The footer's decoder has looked at all bounds, and only kept this unit where they show that no date is old.
-+        (.Date, .Days) => true,
-+        (.Date, .OldDays) => meta.spark_keys.is_surely_old() && meta.row_groups.all(|g: parquet.RowGroup| -> bool { parquet.chunk_facts(g, k).is_sound() }),
-+        (.Date, _) => false,
-+        _ => meta.row_groups.all(|g: parquet.RowGroup| -> bool { parquet.chunk_facts(g, k).same_in_both(m) }),
++        .Days => true,
++        .OldDays => meta.spark_keys.is_surely_old() && meta.row_groups.all(|g: parquet.RowGroup| -> bool { parquet.chunk_facts(g, k).is_sound() }),
++        _ => false,
 +    }
 +    if fine { return }
-+    let what: str = if m == .Date { "dates from before 1582-10-15" } else { "timestamps from before 1900" }
-+    fail .Column { name: c.name.clone(), why: "may hold $what in Spark's old calendar, which can't be read yet, in ${objstore.shown_url(df.url)}" }
++    fail .Column { name: c.name.clone(), why: "may hold dates from before 1582-10-15 in Spark's old calendar, which can't be read yet, in ${objstore.shown_url(df.url)}" }
 +}
 +
  priv fn check_parquet_types(meta: parquet.FileMetaData, df: DataFile, l: Layout, spec: ScanSpec) fails { ScanError } {
      let leaves: Vec<u64> = [i for i in 0..meta.schema.len() if meta.schema[i].phys_type is .Some(_)]
      for (c, allowed) in spec.parquet_types {
-@@ -20,7 +38,17 @@ priv fn check_parquet_types(meta: parquet.FileMetaData, df: DataFile, l: Layout,
+@@ -20,7 +36,15 @@ priv fn check_parquet_types(meta: parquet.FileMetaData, df: DataFile, l: Layout,
          if is_borrowed(l.nests, spec, c) { continue }
          let col: view Column = spec.columns[c]
          let e: view parquet.SchemaElement = meta.schema[leaves[k]]
@@ -1295,17 +1370,15 @@ index 76500d4..d3d8a22 100644
 +        let compatible: bool = !(e.logical == .Text && !(e.annotation == 1 || e.annotation == 0 && e.converted_type == .Some(0)) ||
 +            e.logical is .Timestamp { .. } && e.converted_type is .Some(marker) && marker != (if e.unit == .Millis { 9 } else { 10 }))
 +        if (!strict || compatible) && allowed.any(|a: tabular.ParquetType| -> bool { accepts_leaf(a, e) }) {
-+            // INT96 has no bounds to go by. The decoder marks its old values.
-+            if e.phys_type != .Some(.Int96) && allowed.any(|a: tabular.ParquetType| -> bool { a.dated }) {
-+                check_calendar(meta, df, k, col, if e.logical == .Date { .Date } else if e.unit == .Millis { .Millis } else { .Timestamp })?
-+            }
++            // The decoder marks old timestamps.
++            if e.logical == .Date && allowed.any(|a: tabular.ParquetType| -> bool { a.dated }) { check_calendar(meta, df, k, col)? }
 +            continue
 +        }
 +        if strict { fail .Column { name: col.name.clone(), why: "is of another type than ${type_name(col.physical_type)} in ${objstore.shown_url(df.url)}" } }
          let detail: str = match e.logical {
              .Decimal => "(${e.precision ?? 0}, ${e.scale ?? 0})",
              .Timestamp { .. } | .Time => " ${e.unit}",
-@@ -55,6 +83,7 @@ priv fn resolve_roots(meta: parquet.FileMetaData, df: DataFile, spec: ScanSpec,
+@@ -55,6 +79,7 @@ priv fn resolve_roots(meta: parquet.FileMetaData, df: DataFile, spec: ScanSpec,
              .Some(.Some(k)) => {
                  if meta.schema[k].phys_type is .None { return .Some((c, "is a group")) }
                  if es[k].rep > 0 { return .Some((c, "is repeated")) }
@@ -1314,7 +1387,7 @@ index 76500d4..d3d8a22 100644
              }
          }
 diff --git a/pkg/scan/parquet_types_tests.blood b/pkg/scan/parquet_types_tests.blood
-index 21075ea..bcee0bf 100644
+index 21075ea..3bb82aa 100644
 --- a/pkg/scan/parquet_types_tests.blood
 +++ b/pkg/scan/parquet_types_tests.blood
 @@ -27,8 +27,11 @@ test "timestamp restrictions distinguish local time, instants and legacy annotat
@@ -1330,7 +1403,7 @@ index 21075ea..bcee0bf 100644
                  assert (try check_source_leaf(t, m)) is .Err(.Column { .. })
              }
          }
-@@ -293,3 +296,43 @@ test "strict primitive roots distinguish absent fields from ambiguous names, gro
+@@ -293,3 +296,45 @@ test "strict primitive roots distinguish absent fields from ambiguous names, gro
          if !ok { assert !e.counted && e.bounds.len() == 0 }
      }
  }
@@ -1372,6 +1445,8 @@ index 21075ea..bcee0bf 100644
 +        // Microseconds are read as they are.
 +        let m = parquet.make_metadata([parquet.schema_group("root", .Required, 1, .None), parquet.schema_leaf("i", .Optional, .Int64, .Micros, .None)])?
 +        assert !m.leaves[0].converts(out.columns[0].unit) && bounds_usable(m.leaves[0], out.columns[0])
++        // Unless the footer leaves it open what they are.
++        for doubt in [delta.Doubt.Reserved, .Old] { assert !bounds_usable(parquet.LeafColumn { doubt: doubt, ..m.leaves[0].clone() }, out.columns[0]) }
 +    }
 +}
 diff --git a/pkg/scan/plain.blood b/pkg/scan/plain.blood
@@ -1578,7 +1653,7 @@ index 7c55a88..8ff4848 100644
      /// Bytes of fetched data that may wait in memory.
      pub memory: u64 = 536_870_912,
 diff --git a/pkg/scan/table.blood b/pkg/scan/table.blood
-index 3ebc9fa..60f186c 100644
+index 3ebc9fa..065e310 100644
 --- a/pkg/scan/table.blood
 +++ b/pkg/scan/table.blood
 @@ -478,6 +478,7 @@ priv fn bind(move given: ScanSpec, t: tabular.Table) -> ScanSpec fails { ScanErr
@@ -1589,7 +1664,7 @@ index 3ebc9fa..60f186c 100644
      out.parquet_types = []
      if t.parquet_types.len() > 0 {
          let rules: Map<i32, u64> = Map.new()
-@@ -493,6 +494,13 @@ priv fn bind(move given: ScanSpec, t: tabular.Table) -> ScanSpec fails { ScanErr
+@@ -493,6 +494,12 @@ priv fn bind(move given: ScanSpec, t: tabular.Table) -> ScanSpec fails { ScanErr
                      fail .Column { name: col.name.clone(), why: "needs a plain top-level field without aliases for strict root matching" }
                  }
                  out.parquet_types.push((c, t.parquet_types[i].1.clone()))
@@ -1597,9 +1672,8 @@ index 3ebc9fa..60f186c 100644
 +                let days: bool = dated && col.physical_type == .Date
 +                // Bounds don't tell which groups are complete before the calendar is checked.
 +                if dated && out.parted == .Some(c) { out.parted = .None }
-+                // Plain files have no such units, so theirs stay as they are stored. Only a source that takes INT96 has instants.
-+                if days { out.columns[c].unit = .Days }
-+                if t.parquet_types[i].1.any(|a: tabular.ParquetType| -> bool { a.physical == .Int96 }) { out.columns[c].unit = .Instants { zoned: zoned } }
++                // Plain files have no such units, so theirs stay as they are stored. Only a source that takes INT96 or has old timestamps has instants.
++                if days { out.columns[c].unit = .Days } else if dated || t.parquet_types[i].1.any(|a: tabular.ParquetType| -> bool { a.physical == .Int96 }) { out.columns[c].unit = .Instants { zoned: zoned } }
              }
          }
      }
