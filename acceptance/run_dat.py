@@ -347,7 +347,25 @@ def logged_count(table, rows):
     return count
 
 
+def check_nested(binary, folder, sql, mode, count):
+    # CLI JSON renders containers as strings. COPY preserves types, parent validity and map entries.
+    expected = pa.concat_tables([expected_table(f) for f in sorted(folder.glob("*.parquet"))])
+    same("row count in the corpus", count, len(expected))
+    with TemporaryDirectory() as tmp:
+        dest = Path(tmp) / "result.parquet"
+        path = str(dest).replace("'", "''")
+        done = run(binary, f"COPY ({sql}) TO '{path}'", mode)
+        same("COPY exit code", 0, done.returncode, done.stderr)
+        actual = pq.read_table(dest)
+    same("nested schema", expected.schema, actual.schema, sql)
+    same("nested rows", bag(expected.to_pylist()), bag(actual.to_pylist()), sql)
+    result = answer(binary, f"SELECT count(*) AS n FROM ({sql}) AS t", mode, ["n"])
+    same("count", json.dumps([[count]]), json.dumps(result), sql)
+
+
 def check_read(binary, spec, folder, sql, mode, case, table):
+    if case["spec"] == "types_nested_types/types_nested_types_read_all":
+        return check_nested(binary, folder / "expected_data", sql, mode, spec["expected"]["rowCount"])
     columns, rows = expected_rows(folder / "expected_data")
     same("row count in the corpus", spec["expected"]["rowCount"], len(rows))
     # A declared false count is confined to the trusted count query. Schema and rows still come from DAT.

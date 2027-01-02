@@ -1,0 +1,42 @@
+namespace delta
+
+test "nested array of structs retains nullability and validates duplicate children" {
+    let x = "{\"name\":\"x\",\"type\":\"long\",\"nullable\":true}"
+    let doc = "{\"type\":\"struct\",\"fields\":[{\"name\":\"items\",\"nullable\":false,\"type\":{\"type\":\"array\",\"containsNull\":false,\"elementType\":{\"type\":\"struct\",\"fields\":[$x]}}}]}"
+    let f = schema_fields(doc)?
+    assert f.len() == 1 && f[0].typ == .Nested && f[0].parts.len() == 3
+    assert f[0].parts[0].size == 3 && f[0].parts[1].size == 2
+    assert !f[0].parts[1].nullable && f[0].parts[2].nullable
+    let duplicate: Option<Vec<Field>> = try schema_fields(doc.replace(x, "$x,$x"))
+    let mapped: Option<Vec<Field>> = try schema_fields(doc, true)
+    assert duplicate is .None && mapped is .None
+    let image = seeded()
+    image.meta = .Some(Metadata { id: "test", schema: doc.replace("long", "timestamp_ntz"), by: [] })
+    assert (try check_schema_features(image)) is .Err(.Unsupported { what: "timestamp_ntz without timestampNtz" })
+}
+
+test "a retired nested type does not constrain a later projection" {
+    let old = struct_of(["{\"name\":\"old\",\"type\":{\"type\":\"struct\",\"fields\":[{\"name\":\"x\",\"type\":\"byte\",\"nullable\":true}]},\"nullable\":true}"])
+    let current = struct_of(["{\"name\":\"id\",\"type\":\"long\",\"nullable\":true}"])
+    let image = seeded()
+    replay(mut image, mode_meta("none", old))?
+    assert (try snapshot_of(0, image)) is .Err(.Unsupported { .. })
+    replay(mut image, mode_meta("none", current))?
+    assert snapshot_of(1, image)?.fields()[0].name == "id"
+}
+
+test "containers nest to 32 levels and a deeper retired type does not block a later snapshot" {
+    let typ: str = "\"long\""
+    for _ in 0..32 { typ = "{\"type\":\"array\",\"containsNull\":true,\"elementType\":$typ}" }
+    let fields = schema_fields(struct_of(["{\"name\":\"a\",\"type\":$typ,\"nullable\":true}"]))?
+    assert fields[0].parts.len() == 33
+    let deeper = "{\"type\":\"array\",\"containsNull\":true,\"elementType\":$typ}"
+    let over = struct_of(["{\"name\":\"a\",\"type\":$deeper,\"nullable\":true}"])
+    let refused: Option<Vec<Field>> = try schema_fields(over)
+    assert refused is .None
+    let image = seeded()
+    replay(mut image, mode_meta("none", over))?
+    assert (try snapshot_of(0, image)) is .Err(.Unsupported { what: "oversized nested Delta type" })
+    replay(mut image, mode_meta("none", struct_of(["{\"name\":\"id\",\"type\":\"long\",\"nullable\":true}"])))?
+    assert snapshot_of(1, image)?.fields()[0].name == "id"
+}

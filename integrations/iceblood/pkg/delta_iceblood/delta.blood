@@ -133,7 +133,7 @@ pub fn Delta.list(d: Delta, t: tabular.Table, want: scan.Demand, _pool: objstore
 
 priv fn scan_type(typ: delta.FieldType) -> tabular.Type {
     match typ {
-        .Int => .Int, .Long => .Long, .Text => .Text, .Bool => .Bool, .Date => .Date,
+        .Nested => .Other, .Int => .Int, .Long => .Long, .Text => .Text, .Bool => .Bool, .Date => .Date,
         .Timestamp => .TimestampTz, .TimestampNtz => .Timestamp,
         .Binary => .Binary, .Float => .Float, .Double => .Double,
         .Decimal { precision, scale } => .Decimal { precision: precision, scale: scale },
@@ -182,9 +182,19 @@ priv fn scan_snapshot(root: str, move snapshot: delta.Snapshot, trust_requested:
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { scan.ScanError } {
     let logical: Vec<delta.Field> = snapshot.fields()
     let fields: Vec<tabular.Field> = []
+    let next = tabular.PLAIN_ID - logical.len().to_i32()
+    let nested = logical.any(|field: delta.Field| -> bool { field.typ == .Nested })
     for i in 0..logical.len() {
         let f: view delta.Field = logical[i]
+        let parts: Vec<tabular.Part> = []
+        for part in f.parts {
+            if next == std.i32.MIN { fail unsupported(root, "too many nested fields") }
+            let form: tabular.Form = match part.form { .Struct => .Struct, .Map => .Map, .List => .List, .Value => .Value }
+            parts.push(tabular.Part { name: part.name.clone(), form: form, required: !part.nullable, typ: scan_type(part.typ), size: part.size, id: next })
+            next -= 1
+        }
         fields.push(tabular.Field {
+            nested: move parts,
             name: f.name.clone(), id: tabular.PLAIN_ID - i.to_i32(), typ: scan_type(f.typ),
             initial: .Null, required: !f.nullable,
         })
@@ -193,7 +203,13 @@ priv fn scan_snapshot(root: str, move snapshot: delta.Snapshot, trust_requested:
     let names: Vec<(i32, str)> = []
     let bytes: u64 = 0
     for i in 0..logical.len() {
-        if logical[i].mapping is .Some(m) {
+        if nested {
+            names.push((fields[i].id, fields[i].name.clone()))
+            for p in fields[i].nested {
+                names.push((p.id, p.name.clone()))
+                bytes += 192 + p.name.len()
+            }
+        } else if logical[i].mapping is .Some(m) {
             names.push((fields[i].id, m.physical_name.clone()))
             bytes += 32 + m.physical_name.len()
         }
@@ -202,8 +218,19 @@ priv fn scan_snapshot(root: str, move snapshot: delta.Snapshot, trust_requested:
     if mapped { fields = scan.exact_names(move fields, names)? }
     let t: tabular.Table = scan.source_table(root, fields, [], ids)
     t.strict_roots = !mapped
+    // Unmapped names are logical ones, which Delta resolves without regard to case, as [[tabular.Table.strict_roots]] does.
+    t.fold_names = nested
     for f in fields {
         if !mapped && !(f.typ is .Decimal { .. } | .Timestamp | .TimestampTz | .Binary | .Float | .Double) { continue }
+        if f.nested.len() > 0 {
+            for p in f.nested {
+                if p.form != .Value { continue }
+                let rules = representations(p.typ)
+                bytes += 32 + 64 * rules.len()
+                t.parquet_types.push((p.id, move rules))
+            }
+            continue
+        }
         let allowed = representations(f.typ)
         bytes += 32 + 64 * allowed.len()
         t.parquet_types.push((f.id, move allowed))
