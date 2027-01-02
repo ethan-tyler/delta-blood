@@ -14,7 +14,7 @@ priv fn lists_refusal(reads: Vec<str>, writes: Vec<str>, reader: i64 = 3) -> str
 priv fn checkpoint_lists_refusal(reads: Vec<str>, writes: Vec<str>, name: str, v2: bool) -> str fails { Error } {
     let rows = coordinated_rows([], [], v2, false)
     let at: u64 = if v2 { 1 } else { 0 }
-    rows[at] = .Ok(CheckpointRow { protocol: .Some(CheckpointProtocol { reader: 3, writer: 7, reader_features: .Some(reads.clone()), writer_features: .Some(writes.clone()) }) })
+    rows[at] = .Ok(CheckpointRow { protocol: .Some(Protocol { reader: 3, writer: 7, reader_features: .Some(reads.clone()), writer_features: .Some(writes.clone()) }) })
     based_refusal(name, rows, "", [])?
 }
 

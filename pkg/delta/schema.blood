@@ -67,18 +67,21 @@ pub struct File {
     pub vector: Option<Vector> = .None,
 }
 
-/// The validated state at a numeric log version. Accessors return values owned by the caller.
+/// The validated state at a numeric log version. Accessors return values owned by the caller, and only [[Snapshot.files]] copies the files.
 pub struct Snapshot {
-    priv table_id: str,
     priv version: i64,
+    priv protocol: Protocol,
+    priv metadata: Metadata,
     priv fields: Vec<Field>,
     /// Indexes into fields, in metadata order.
     priv partition_fields: Vec<u64>,
     priv files: Vec<File>,
 }
 
-pub fn Snapshot.table_id(s: Snapshot) -> str { s.table_id.clone() }
+pub fn Snapshot.table_id(s: Snapshot) -> str { s.metadata.id.clone() }
 pub fn Snapshot.version(s: Snapshot) -> i64 { s.version }
+pub fn Snapshot.protocol(s: Snapshot) -> Protocol { s.protocol.clone() }
+pub fn Snapshot.metadata(s: Snapshot) -> Metadata { s.metadata.clone() }
 pub fn Snapshot.fields(s: Snapshot) -> Vec<Field> { s.fields.clone() }
 pub fn Snapshot.partition_fields(s: Snapshot) -> Vec<u64> { s.partition_fields.clone() }
 pub fn Snapshot.files(s: Snapshot) -> Vec<File> { s.files.clone() }
@@ -109,13 +112,13 @@ priv fn schema_fields(schema: str, mapped: bool = false) -> Vec<Field> fails { s
         let kind: std.json.Cursor = f.field("type")?
         let parts: Vec<Part> = []
         let typ: FieldType = if kind.kind()? == .Str { scalar_type(kind.as_str()?, name)? } else {
-            if mapped { fail Error.Unsupported { what: "nested mapped Delta column $name" } }
+            if mapped { fail refused(MAPPING, "nested mapped Delta column $name") }
             parse_part(mut parts, kind, name, f.field("nullable")?.as_bool()?, 0)?
             .Nested
         }
         if fields.len() >= 65536 { fail Error.Unsupported { what: "over 65536 Delta fields" } }
         if f.get_field("metadata")? is .Some(meta) && meta.get_field("delta.typeChanges")? is .Some(_) {
-            fail Error.Unsupported { what: "Delta type widening on $name" }
+            fail refused("typeWidening", "Delta type widening on $name")
         }
         let mapping: Option<Mapping> = if mapped { .Some(mapping_of(f, name)?) } else { .None }
         fields.push(Field { name: move name, typ: typ, parts: move parts, nullable: f.field("nullable")?.as_bool()?, mapping: move mapping })
@@ -183,7 +186,7 @@ priv fn check_no_ntz(schema: str) fails { std.json.Bad, Error } {
 priv fn check_nested_ntz(node: std.json.Cursor, depth: u64) fails { std.json.Bad, Error } {
     if depth > 32 { return }
     if node.kind()? == .Str {
-        if node.as_str()? == "timestamp_ntz" { fail Error.Unsupported { what: "timestamp_ntz without timestampNtz" } }
+        if node.as_str()? == "timestamp_ntz" { fail refused("timestampNtz", "timestamp_ntz without timestampNtz") }
         return
     }
     let tag = node.field("type")?.as_str()?
@@ -201,7 +204,7 @@ priv fn check_nested_ntz(node: std.json.Cursor, depth: u64) fails { std.json.Bad
 /// Checks the columns of a schema that a commit or a checkpoint has brought against those before it, and keeps them.
 priv fn note_columns(mut image: Image) fails { Error } {
     let .Some(meta) = image.meta else { return }
-    let (schema, mapped): (str, bool) = (meta.schema.clone(), meta.mode == "name")
+    let (schema, mapped): (str, bool) = (meta.schema.clone(), mapping_mode(meta) == "name")
     if !mapped {
         image.owners.unmapped.push(move schema)
         return
@@ -235,7 +238,7 @@ priv fn Owners.note_mapped(mut o: Owners, schema: str) fails { std.json.Bad, Err
         if !ids.insert(m.id) { fail Error.Corrupt { what: "repeated Delta column mapping id ${m.id}" } }
         if o.lost.contains(physical) {
             if !last.contains(physical) { fail Error.Corrupt { what: "the Delta physical name $physical of a column from before the table mapped columns" } }
-            if name != physical { fail Error.Unsupported { what: "the name $name for the column $physical in the commit that starts to map columns" } }
+            if name != physical { fail refused(MAPPING, "the name $name for the column $physical in the commit that starts to map columns") }
             let _ = o.lost.remove(physical)
         }
         if o.ids.lookup(physical) is .Some(id) && id != m.id { fail Error.Corrupt { what: "the Delta physical name $physical for the column mapping ids $id and ${m.id}" } }
@@ -288,12 +291,12 @@ priv fn parse_partition(s: str, typ: FieldType) -> Option<PartitionValue> {
 priv fn snapshot_of(version: i64, image: Image) -> Snapshot fails { Error } {
     let .Some(meta) = image.meta else { fail .Corrupt { what: "missing Delta metadata" } }
     check_mode(image)?
-    let fields: Vec<Field> = schema_fields(meta.schema, meta.mode == "name") catch {
+    let fields: Vec<Field> = schema_fields(meta.schema, mapping_mode(meta) == "name") catch {
         std.json.Bad { at, .. } => fail Error.Corrupt { what: "invalid Delta schema near byte $at" }
         e => fail e
     }
     let cols: Vec<u64> = []
-    for name in meta.by {
+    for name in meta.partition_columns {
         for i in 0..fields.len() {
             if fields[i].name != name { continue }
             if cols.contains(i) { fail .Corrupt { what: "repeated Delta partition column $name" } }
@@ -305,7 +308,7 @@ priv fn snapshot_of(version: i64, image: Image) -> Snapshot fails { Error } {
             cols.push(i)
         }
     }
-    if cols.len() != meta.by.len() { fail .Corrupt { what: "a partition column absent from the schema" } }
+    if cols.len() != meta.partition_columns.len() { fail .Corrupt { what: "a partition column absent from the schema" } }
     let files: Vec<File> = Vec.with_capacity(image.live.len())
     // Both views use the same dense entry order, including after swap-removals.
     let paths = image.live.keys_view()
@@ -314,5 +317,5 @@ priv fn snapshot_of(version: i64, image: Image) -> Snapshot fails { Error } {
         let f: view RawFile = values[i]
         files.push(File { path: paths[i].clone(), size: f.size, num_records: f.num_records, pruning_stats: f.pruning_stats.clone(), partition: partition_of(paths[i], f, fields, cols)?, vector: image.vectors.lookup(paths[i]) })
     }
-    Snapshot { table_id: meta.id.clone(), version: version, fields: move fields, partition_fields: move cols, files: move files }
+    Snapshot { version: version, protocol: image.protocol.clone(), metadata: meta.clone(), fields: move fields, partition_fields: move cols, files: move files }
 }

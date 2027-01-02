@@ -44,10 +44,10 @@ pub fn vector_descriptor(kind: str, value: str, offset: Option<i64>, size: i64, 
     if kind == "u" {
         if value.len() < 20 { fail .Corrupt { what: "short Delta vector UUID" } }
         let cut = value.len() - 20
-        for b in std.bytes.of_str(value) { if b >= 128 { fail .Unsupported { what: "non-ASCII vector prefix" } } }
+        for b in std.bytes.of_str(value) { if b >= 128 { fail refused("deletionVectors", "non-ASCII vector prefix") } }
         if cut > 0 {
             let prefix = file_identity(value[0..cut])?
-            if prefix.contains("/") || prefix.contains("?") || prefix.contains("#") { fail .Unsupported { what: "Delta vector prefix" } }
+            if prefix.contains("/") || prefix.contains("?") || prefix.contains("#") { fail refused("deletionVectors", "Delta vector prefix") }
             path = "$prefix/"
         }
         let hex = std.enc.hex_str(unbase85(value[cut..value.len()], 16)?)
@@ -55,7 +55,7 @@ pub fn vector_descriptor(kind: str, value: str, offset: Option<i64>, size: i64, 
     } else if kind == "i" {
         if offset is .Some(_) { fail .Corrupt { what: "inline vector offset" } }
         bytes = unbase85(value, size.to_u64())?
-    } else { fail .Unsupported { what: "Delta vector storage $kind" } }
+    } else { fail refused("deletionVectors", "Delta vector storage $kind") }
     Vector { key: move key, path: move path, offset: at.to_u64(), size: size.to_u64(), count: count.to_u64(), inline: move bytes }
 }
 

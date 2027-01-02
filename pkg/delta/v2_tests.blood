@@ -26,7 +26,7 @@ test "sidecar aliases, traversal and mixed file actions are refused" {
         assert (try s.sidecars()) is .Err(_)
     }
     let s = begin_checkpoint(base, 0)
-    s.feed([.Ok(CheckpointRow { remove: .Some("x") }), .Ok(CheckpointRow { sidecar: .Some(Sidecar { path: "a.parquet", size: 2, modified: 1 }) })])
+    s.feed([.Ok(CheckpointRow { remove: .Some(Remove { path: "x" }) }), .Ok(CheckpointRow { sidecar: .Some(Sidecar { path: "a.parquet", size: 2, modified: 1 }) })])
     assert (try s.sidecars()) is .Err(.Unsupported { what: "mixed inline and sidecar actions" })
 }
 

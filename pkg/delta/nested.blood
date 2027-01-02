@@ -50,7 +50,7 @@ priv fn parse_part(mut parts: Vec<Part>, node: std.json.Cursor, name: str, nulla
             unique_keys(f)?
             let child = f.field("name")?.as_str()?
             if child.len() == 0 || child.contains(".") || !names.insert(std.text.lower(child)) { fail Error.Unsupported { what: "ambiguous nested Delta column $child" } }
-            if f.get_field("metadata")? is .Some(meta) && meta.get_field("delta.typeChanges")? is .Some(_) { fail Error.Unsupported { what: "nested type widening" } }
+            if f.get_field("metadata")? is .Some(meta) && meta.get_field("delta.typeChanges")? is .Some(_) { fail refused("typeWidening", "nested type widening") }
             parse_part(mut parts, f.field("type")?, child, f.field("nullable")?.as_bool()?, depth + 1)?
         }
         if names.len() == 0 { fail Error.Unsupported { what: "empty nested Delta struct" } }

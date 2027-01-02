@@ -28,7 +28,7 @@ priv fn project_v2(mut s: CheckpointReplay, r: CheckpointRow) fails { Error } {
         return
     }
     if r.add is .Some(_) || r.remove is .Some(_) || r.protocol is .Some(_) || r.metadata is .Some(_) ||
-        r.vector is .Some(_) || (r.sidecar is .Some(_) && r.checkpoint_version is .Some(_)) {
+        (r.sidecar is .Some(_) && r.checkpoint_version is .Some(_)) {
         fail .Corrupt { what: "mixed V2 action" }
     }
     if r.checkpoint_version is .Some(v) {
@@ -105,10 +105,10 @@ priv fn json_checkpoint_action(mut s: CheckpointReplay, mut seen: CommitState, l
                 let value: Option<str> = if f.value.kind()? == .Null { .None } else { .Some(f.value.as_str()?) }
                 pairs.push((f.key_str()?, move value))
             }
-            project_v2(mut s, CheckpointRow { vector: move vector, add: .Some(CheckpointAdd {
-                path: move path, size: v.field("size")?.as_i64()?, partition_values: move pairs, stats: optional_stats(v),
+            project_v2(mut s, CheckpointRow { add: .Some(Add {
+                path: move path, size: v.field("size")?.as_i64()?, partition_values: move pairs, stats: optional_stats(v), vector: move vector,
             }) })?
-        } else { project_v2(mut s, CheckpointRow { vector: move vector, remove: .Some(move path) })? }
+        } else { project_v2(mut s, CheckpointRow { remove: .Some(Remove { path: move path, vector: move vector }) })? }
     } else {
         apply_action(mut s.image, mut seen, line)?
         return

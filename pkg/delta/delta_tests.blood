@@ -47,7 +47,7 @@ test "a gap after a Delta checkpoint fails, and one before it doesn't matter" {
 }
 
 priv fn seeded() -> Image {
-    Image { protocol: CheckpointProtocol { reader: 1, writer: 2 }, meta: .Some(Metadata { id: "id", schema: CONTRACT_SCHEMA.clone(), by: [] }), live: Map.new() }
+    Image { protocol: Protocol { reader: 1, writer: 2 }, meta: .Some(Metadata { id: "id", schema: CONTRACT_SCHEMA.clone(), provider: "parquet", partition_columns: [], configuration: [] }), live: Map.new() }
 }
 
 test "dataChange false replaces files regardless of action order" {
@@ -178,8 +178,8 @@ priv fn contract_meta() -> str {
 
 priv fn base_rows() -> Vec<Result<CheckpointRow, Error>> {
     [
-        .Ok(CheckpointRow { protocol: .Some(CheckpointProtocol { reader: 1, writer: 2 }) }),
-        .Ok(CheckpointRow { metadata: .Some(CheckpointMetadata {
+        .Ok(CheckpointRow { protocol: .Some(Protocol { reader: 1, writer: 2 }) }),
+        .Ok(CheckpointRow { metadata: .Some(Metadata {
             id: "table", schema: CONTRACT_SCHEMA, partition_columns: ["city", "ok", "big", "day", "n"],
             provider: "parquet", configuration: [],
         }) }),
@@ -203,12 +203,12 @@ test "the published Delta snapshot agrees for JSON history and a projected check
     let .Some(base) = plan.checkpoint() else { assert false; return }
     let rows = base_rows()
     for path in ["city=Z%C3%BCrich/old", "city=Zürich/kept%2520file"] {
-        rows.push(.Ok(CheckpointRow { add: .Some(CheckpointAdd { path: path.clone(), size: 23, partition_values: [
+        rows.push(.Ok(CheckpointRow { add: .Some(Add { path: path.clone(), size: 23, partition_values: [
             ("city", .None), ("big", .Some("-9223372036854775808")), ("day", .Some("1969-12-31")),
             ("ok", .Some("TrUe")), ("n", .Some("-2147483648")),
         ] }) }))
     }
-    rows.push(.Ok(CheckpointRow { remove: .Some("old%2Etombstone") }))
+    rows.push(.Ok(CheckpointRow { remove: .Some(Remove { path: "old%2Etombstone" }) }))
     rows.push(.Ok(CheckpointRow {}))
     let commits = plan.commits()
     let state = start_replay(move plan, .Some((base, rows)))?
@@ -268,12 +268,12 @@ priv fn checkpoint_refusal(extra: CheckpointRow) -> Replay fails { Error } {
 }
 
 test "projected Delta rows retain mixed actions, duplicate keys and refusal markers" {
-    let mixed = CheckpointRow { add: .Some(CheckpointAdd { path: "x", size: 0, partition_values: [] }), remove: .Some("y") }
+    let mixed = CheckpointRow { add: .Some(Add { path: "x", size: 0, partition_values: [] }), remove: .Some(Remove { path: "y" }) }
     assert (try checkpoint_refusal(mixed)) is .Err(.Corrupt { what: "multiple actions in one checkpoint row" })
     let sidecar = CheckpointRow { sidecar: .Some(Sidecar { path: "a.parquet", size: 1, modified: 1 }) }
     assert (try checkpoint_refusal(sidecar)) is .Err(.Unsupported { what: "use incremental replay for a V2 checkpoint" })
     assert (try checkpoint_refusal(CheckpointRow { checkpoint_version: .Some(0) })) is .Err(.Unsupported { what: "use incremental replay for a V2 checkpoint" })
-    let dup = CheckpointRow { add: .Some(CheckpointAdd { path: "p", size: 1, partition_values: [("n", .Some("5")), ("n", .None)] }) }
+    let dup = CheckpointRow { add: .Some(Add { path: "p", size: 1, partition_values: [("n", .Some("5")), ("n", .None)] }) }
     assert (try checkpoint_refusal(dup)) is .Err(.Corrupt { what: "duplicate key in checkpoint partitionValues" })
 }
 
@@ -332,14 +332,14 @@ test "physical row counts follow the winning add at a canonical path" {
 test "Delta pruning endpoints use the requested schema and the winning add" {
     let image = seeded()
     let schema: str = "{\"type\":\"struct\",\"fields\":[{\"name\":\"v\",\"type\":\"long\",\"nullable\":true},{\"name\":\"day\",\"type\":\"date\",\"nullable\":true},{\"name\":\"p\",\"type\":\"integer\",\"nullable\":true}]}"
-    image.meta = .Some(Metadata { id: "id", schema: schema.clone(), by: ["p"] })
+    image.meta = .Some(Metadata { id: "id", schema: schema.clone(), provider: "parquet", partition_columns: ["p"], configuration: [] })
     let add: str = "{\"path\":\"one\",\"partitionValues\":{\"p\":\"7\"},\"size\":4,\"modificationTime\":1,\"dataChange\":true"
     let stats: str = "\"stats\":\"{\\\"minValues\\\":{\\\"v\\\":-9223372036854775808,\\\"day\\\":\\\"1969-12-31\\\",\\\"p\\\":9},\\\"maxValues\\\":{\\\"v\\\":9223372036854775807,\\\"day\\\":\\\"1970-01-01\\\",\\\"p\\\":9}}\""
     replay(mut image, "{\"add\":${add},$stats}}")?
     let wide = snapshot_of(0, image)?
     assert wide.pruning_bounds(wide.files()[0], [0, 1, 2]) == [(0, std.i64.MIN, std.i64.MAX), (1, -1, 0)]
     assert wide.pruning_bounds(wide.files()[0], [2]) == []
-    image.meta = .Some(Metadata { id: "id", schema: schema.replace("long", "integer"), by: ["p"] })
+    image.meta = .Some(Metadata { id: "id", schema: schema.replace("long", "integer"), provider: "parquet", partition_columns: ["p"], configuration: [] })
     let narrow = snapshot_of(1, image)?
     assert narrow.pruning_bounds(narrow.files()[0], [0, 1]) == [(1, -1, 0)]
     replay(mut image, "{\"remove\":{\"path\":\"one\",\"dataChange\":true}}")?
@@ -526,10 +526,10 @@ test "partition values and bounds of a mapped Delta table are found by physical 
 }
 
 /// The state from a checkpoint whose actions come in an unusual order.
-priv fn seeded_image(schema: str, protocol: CheckpointProtocol, mode: Option<str>) -> Image fails { Error } {
+priv fn seeded_image(schema: str, protocol: Protocol, mode: Option<str>) -> Image fails { Error } {
     let rows: Vec<Result<CheckpointRow, Error>> = [
-        .Ok(CheckpointRow { add: .Some(CheckpointAdd { path: "a", size: 4, partition_values: [("c2", .Some("k"))] }) }),
-        .Ok(CheckpointRow { metadata: .Some(CheckpointMetadata {
+        .Ok(CheckpointRow { add: .Some(Add { path: "a", size: 4, partition_values: [("c2", .Some("k"))] }) }),
+        .Ok(CheckpointRow { metadata: .Some(Metadata {
             id: "table", schema: schema.clone(), partition_columns: ["part"], provider: "parquet", configuration: [("delta.columnMapping.mode", mode.clone())],
         }) }),
         .Ok(CheckpointRow { protocol: .Some(protocol.clone()) }),
@@ -537,9 +537,9 @@ priv fn seeded_image(schema: str, protocol: CheckpointProtocol, mode: Option<str
     seed_checkpoint(rows)?
 }
 
-priv fn seeded_from(schema: str, protocol: CheckpointProtocol, mode: Option<str>) -> Snapshot fails { Error } { snapshot_of(0, seeded_image(schema, protocol, mode)?)? }
+priv fn seeded_from(schema: str, protocol: Protocol, mode: Option<str>) -> Snapshot fails { Error } { snapshot_of(0, seeded_image(schema, protocol, mode)?)? }
 
-priv fn seed_refusal(schema: str, protocol: CheckpointProtocol, mode: Option<str>) -> str {
+priv fn seed_refusal(schema: str, protocol: Protocol, mode: Option<str>) -> str {
     let _ = seeded_from(schema, protocol, mode) catch { e => return why_refused(e) }
     "nothing"
 }
@@ -549,20 +549,20 @@ test "a checkpoint of a mapped Delta table gives the snapshot of its commits, an
     let add: str = "{\"add\":{\"path\":\"a\",\"partitionValues\":{\"c2\":\"k\"},\"size\":4,\"modificationTime\":1,\"dataChange\":true}}"
     let json = published("${named(schema, "[\"part\"]")}\n$add")?
     for p in [
-        CheckpointProtocol { reader: 2, writer: 5 }, CheckpointProtocol { reader: 2, writer: 6 },
-        CheckpointProtocol { reader: 2, writer: 7, writer_features: .Some(["columnMapping", "appendOnly"]) },
+        Protocol { reader: 2, writer: 5 }, Protocol { reader: 2, writer: 6 },
+        Protocol { reader: 2, writer: 7, writer_features: .Some(["columnMapping", "appendOnly"]) },
     ] {
         let s = seeded_from(schema, p, .Some("name"))?
         assert s.fields() == json.fields() && s.files() == json.files() && s.partition_fields() == json.partition_fields()
     }
-    assert seed_refusal(schema, CheckpointProtocol { reader: 2, writer: 5, writer_features: .Some([]) }, .Some("name")) == "corrupt: writerFeatures with minWriterVersion 5"
-    assert seed_refusal(schema, CheckpointProtocol { reader: 2, writer: 7 }, .Some("name")) == "corrupt: no writerFeatures with minWriterVersion 7"
-    assert seed_refusal(schema, CheckpointProtocol { reader: 2, writer: 7, writer_features: .Some([]) }, .Some("name")) == "unsupported: Delta column mapping without its writer feature"
-    assert seed_refusal(schema, CheckpointProtocol { reader: 2, writer: 5, reader_features: .Some([]) }, .Some("name")) == "unsupported: readerFeatures"
-    assert seed_refusal(schema, CheckpointProtocol { reader: 2, writer: 5 }, .Some("id")) == "unsupported: Delta column mapping mode id"
-    assert seed_refusal(schema, CheckpointProtocol { reader: 2, writer: 5 }, .Some("none")) == "unsupported: minReaderVersion 2"
-    assert seed_refusal(schema, CheckpointProtocol { reader: 1, writer: 2 }, .Some("name")) == "unsupported: Delta column mapping"
-    assert seed_refusal(schema, CheckpointProtocol { reader: 1, writer: 2 }, .None) == "unsupported: Delta column mapping"
+    assert seed_refusal(schema, Protocol { reader: 2, writer: 5, writer_features: .Some([]) }, .Some("name")) == "corrupt: writerFeatures with minWriterVersion 5"
+    assert seed_refusal(schema, Protocol { reader: 2, writer: 7 }, .Some("name")) == "corrupt: no writerFeatures with minWriterVersion 7"
+    assert seed_refusal(schema, Protocol { reader: 2, writer: 7, writer_features: .Some([]) }, .Some("name")) == "unsupported: Delta column mapping without its writer feature"
+    assert seed_refusal(schema, Protocol { reader: 2, writer: 5, reader_features: .Some([]) }, .Some("name")) == "unsupported: readerFeatures"
+    assert seed_refusal(schema, Protocol { reader: 2, writer: 5 }, .Some("id")) == "unsupported: Delta column mapping mode id"
+    assert seed_refusal(schema, Protocol { reader: 2, writer: 5 }, .Some("none")) == "unsupported: minReaderVersion 2"
+    assert seed_refusal(schema, Protocol { reader: 1, writer: 2 }, .Some("name")) == "unsupported: Delta column mapping"
+    assert seed_refusal(schema, Protocol { reader: 1, writer: 2 }, .None) == "unsupported: Delta column mapping"
 }
 
 /// Commits to a table that maps its columns `id` and `x`: a file with values under `p`, then the schemas `later`.
@@ -649,7 +649,7 @@ test "names from before a Delta table mapped columns stay with the columns that 
 
 test "a Delta checkpoint's columns keep their physical names in the commits after it" {
     let (x, part): (str, str) = (mapped_field("x", "long", "p", "2"), mapped_field("part", "string", "c2", "9"))
-    let five = CheckpointProtocol { reader: 2, writer: 5 }
+    let five = Protocol { reader: 2, writer: 5 }
     let taken: str = mode_meta("name", struct_of([part.clone(), mapped_field("x", "long", "p", "3")]), "[\"part\"]")
     let dropped: str = mode_meta("name", struct_of([part.clone()]), "[\"part\"]")
     let renamed: str = mode_meta("name", struct_of([part.clone(), mapped_field("y", "long", "p", "2")]), "[\"part\"]")
@@ -663,7 +663,7 @@ test "a Delta checkpoint's columns keep their physical names in the commits afte
     // A checkpoint from after the drop no longer says whose name it was. That writers don't use it again is then a matter of trust.
     assert tail_refusal(struct_of([part.clone()]), five, .Some("name"), [taken.clone()]) == "nothing"
     // The checkpoint may be from before the mapping.
-    let first = CheckpointProtocol { reader: 1, writer: 2 }
+    let first = Protocol { reader: 1, writer: 2 }
     let upgrade: str = "${protocol_line(TWO_FIVE)}\n${mode_meta("name", struct_of([mapped_field("part", "string", "c2", "9")]), "[\"part\"]")}"
     let again: str = mode_meta("name", struct_of([part.clone(), mapped_field("x", "long", "x", "3")]), "[\"part\"]")
     assert tail_refusal(with_x, first, .Some("none"), [upgrade.clone()]) == "nothing"
@@ -671,7 +671,7 @@ test "a Delta checkpoint's columns keep their physical names in the commits afte
 }
 
 /// Why the commits `tail` after a checkpoint are refused, or "nothing".
-priv fn tail_refusal(schema: str, protocol: CheckpointProtocol, mode: Option<str>, tail: Vec<str>) -> str {
+priv fn tail_refusal(schema: str, protocol: Protocol, mode: Option<str>, tail: Vec<str>) -> str {
     let _ = replayed(seeded_image(schema, protocol, mode) catch { e => return "seed ${why_refused(e)}" }, tail) catch { e => return why_refused(e) }
     "nothing"
 }
@@ -741,7 +741,7 @@ test "Delta NTZ requires a feature through upgrades and checkpoint tails" {
     let p = three(names, names)
     let old = three("\"columnMapping\"", "\"columnMapping\"")
     let why: str = "unsupported: timestamp_ntz without timestampNtz"
-    let seed = CheckpointProtocol { reader: 3, writer: 7, reader_features: .Some(["timestampNtz", "columnMapping"]), writer_features: .Some(["columnMapping", "timestampNtz", "appendOnly"]) }
+    let seed = Protocol { reader: 3, writer: 7, reader_features: .Some(["timestampNtz", "columnMapping"]), writer_features: .Some(["columnMapping", "timestampNtz", "appendOnly"]) }
     let expected = seeded_from(schema, seed, .Some("name"))?
     assert expected.fields()[0].typ == .TimestampNtz
     for doc in ["$meta\n$p", "$p\n$meta"] {
@@ -750,7 +750,7 @@ test "Delta NTZ requires a feature through upgrades and checkpoint tails" {
         assert history_refusal([doc.clone(), old.clone(), p.clone()]) == why
     }
     assert first_refusal("$old\n$meta") == why
-    assert seed_refusal(schema, CheckpointProtocol { reader: 3, writer: 7, reader_features: .Some(["columnMapping"]), writer_features: .Some(["columnMapping"]) }, .Some("name")) == why
+    assert seed_refusal(schema, Protocol { reader: 3, writer: 7, reader_features: .Some(["columnMapping"]), writer_features: .Some(["columnMapping"]) }, .Some("name")) == why
     assert tail_refusal(schema, seed, .Some("name"), [old.clone()]) == why
 }
 
@@ -762,18 +762,18 @@ test "checkpoint reservations are bounded and do not limit replay across batches
     let seen: Set<str> = Set.with_capacity(1)
     append_checkpoint(mut image, mut seen, base_rows())?
     for i in 0..64 {
-        append_checkpoint(mut image, mut seen, [.Ok(CheckpointRow { add: .Some(CheckpointAdd {
+        append_checkpoint(mut image, mut seen, [.Ok(CheckpointRow { add: .Some(Add {
             path: "p$i", size: i.to_i64(), partition_values: [],
         }) })])?
     }
     assert image.live.len() == 64 && seen.len() == 64
-    assert (try append_checkpoint(mut image, mut seen, [.Ok(CheckpointRow { remove: .Some("p%30") })])) is .Err(.Corrupt { what: "more than one checkpoint action for the file p0" })
+    assert (try append_checkpoint(mut image, mut seen, [.Ok(CheckpointRow { remove: .Some(Remove { path: "p%30" }) })])) is .Err(.Corrupt { what: "more than one checkpoint action for the file p0" })
 }
 
 test "snapshot pairs canonical keys and values after a swap removal and replacement" {
     let image = seeded()
     let schema: str = "{\"type\":\"struct\",\"fields\":[{\"name\":\"p\",\"type\":\"integer\",\"nullable\":true}]}"
-    image.meta = .Some(Metadata { id: "table", schema: schema, by: ["p"] })
+    image.meta = .Some(Metadata { id: "table", schema: schema, provider: "parquet", partition_columns: ["p"], configuration: [] })
     for i in 1..5 {
         replay(mut image, "{\"add\":{\"path\":\"p%20$i\",\"partitionValues\":{\"p\":\"$i\"},\"size\":$i,\"modificationTime\":1,\"dataChange\":true}}")?
     }
@@ -816,8 +816,8 @@ test "checkpoint batch boundaries preserve first failure and canonical duplicate
     let .Some(base) = plan.checkpoint() else { assert false; return }
     let s = begin_checkpoint(base, 1)
     s.feed(base_rows())
-    s.feed([.Ok(CheckpointRow { remove: .Some("a%20b") })])
-    s.feed([.Ok(CheckpointRow { add: .Some(CheckpointAdd { path: "a b", size: 1, partition_values: [] }) })])
+    s.feed([.Ok(CheckpointRow { remove: .Some(Remove { path: "a%20b" }) })])
+    s.feed([.Ok(CheckpointRow { add: .Some(Add { path: "a b", size: 1, partition_values: [] }) })])
     s.feed([.Err(.Corrupt { what: "later" })])
     assert (try CheckpointReplay.finish(move s, plan_log(names, .None)?)) is .Err(.Corrupt { what: "more than one checkpoint action for the file a b" })
     let s = begin_checkpoint(base, 0)
