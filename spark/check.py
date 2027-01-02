@@ -13,6 +13,11 @@ import pyarrow.parquet as pq
 from pyspark.sql import SparkSession
 
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "fixtures"))
+from check_iceblood import query
+from check_nested import required_children
+
+
 def actions(log, version, key):
     lines = (log / f"{version:020}.json").read_text().splitlines()
     return [row[key] for row in map(json.loads, lines) if key in row]
@@ -66,6 +71,113 @@ def changes(spark, name, log, policy):
         ]
         assert len(live) >= 2, live
         print(policy, "sidecars with adds:", len(live), flush=True)
+    else:
+        assert (log / f"{2:020}.checkpoint.parquet").is_file()
+    return 3
+
+
+def projections(spark, binary, table, kind, manifest):
+    spark.conf.set("spark.databricks.delta.checkpointV2.topLevelFileFormat", manifest)
+    spark.conf.set("spark.databricks.delta.checkpoint.partSize", "1" if manifest == "parquet" else "10000")
+    name = f"delta.`{str(table).replace('`', '``')}`"
+    vectors = kind in ("dv", "both")
+    v2 = kind in ("v2", "both")
+    nested = kind == "nested"
+    cols = ("id, named_struct('x', id + 3) as info, array(id, cast(null as bigint)) as items, "
+            "map('k',id) as labels") if nested else "id"
+    spark.sql(f"""CREATE TABLE {name} USING DELTA TBLPROPERTIES (
+        'delta.enableDeletionVectors'='{str(vectors).lower()}',
+        'delta.checkpointPolicy'='{"v2" if v2 else "classic"}',
+        'delta.checkpointInterval'='2') AS SELECT {cols} FROM range(100)""")
+    if vectors:
+        spark.sql(f"DELETE FROM {name} WHERE id % 7 = 0")
+    else:
+        spark.sql(f"INSERT INTO {name} SELECT {cols} FROM range(100, 110)")
+    for lo, hi in [(110, 120), (120, 125)]:
+        spark.sql(f"INSERT INTO {name} SELECT {cols} FROM range({lo}, {hi})")
+
+    log = table / "_delta_log"
+    if vectors:
+        feature(log, "deletionVectors")
+        assert any(a.get("deletionVector") for a in actions(log, 1, "add"))
+    if nested:
+        (meta,) = actions(log, 0, "metaData")
+        fields = json.loads(meta["schemaString"])["fields"]
+        assert [f["type"]["type"] for f in fields[1:]] == ["struct", "array", "map"]
+    if v2:
+        feature(log, "v2Checkpoint")
+        assert list(log.glob(f"{2:020}.checkpoint.*.{manifest}"))
+        assert list((log / "_sidecars").glob("*.parquet"))
+    else:
+        assert (log / f"{2:020}.checkpoint.parquet").is_file()
+
+    for version in range(4):
+        columns = "id, info.x as x, items[0] as a, labels['k'] as b" if nested else "id"
+        sql = f"SELECT {columns} FROM {name} VERSION AS OF {version} ORDER BY id"
+        expected = [row.asDict() for row in spark.sql(sql).collect()]
+        columns = columns.replace("items[0]", "items[1]")
+        for trust, without in [(False, False), (False, True), (True, False)]:
+            source = scan(table, version, trust)
+            query(binary, f"SELECT {columns} FROM {source} ORDER BY id", expected, without=without)
+            query(binary, f"SELECT count(*) AS n, sum(id) AS s FROM {source}",
+                  [dict(n=len(expected), s=sum(row["id"] for row in expected))], without=without)
+            query(binary, f"SELECT {columns} FROM {source} WHERE id >= 40 ORDER BY id LIMIT 15",
+                  [row for row in expected if row["id"] >= 40][:15], without=without)
+    print("PASS", kind, manifest if v2 else "classic", "36 comparisons", flush=True)
+
+
+def required_nested(spark, binary, table):
+    name = f"delta.`{table}`"
+    log = table / "_delta_log"
+    required_children(table)
+    (meta,) = actions(log, 0, "metaData")
+    child = json.loads(meta["schemaString"])["fields"][1]["type"]["fields"][0]
+    assert child["name"] == "x" and not child["nullable"]
+    assert "x" not in pq.read_schema(log.parent / "1.parquet").field("info").type.names
+    cols = "id, info IS NULL AS absent, info.x AS x, info.y AS y"
+    rows = spark.sql(f"SELECT {cols} FROM {name} VERSION AS OF 0 ORDER BY id").collect()
+    assert [tuple(r) for r in rows] == [(1, False, 7, 8), (2, True, None, None), (3, False, None, None)]
+    try:
+        spark.sql(f"SELECT info.x FROM {name}").collect()
+    except Exception as exc:
+        assert "Required column is missing in data file" in str(exc), exc
+    else:
+        raise AssertionError("Spark accepted a missing required child")
+    for trust in (False, True):
+        query(binary, f"SELECT {cols} FROM {scan(table, 0, trust)} ORDER BY id", [r.asDict() for r in rows])
+        query(binary, f"SELECT info.x FROM {scan(table, 'latest', trust)}", error="missing required nested field x")
+    print("PASS required nested children, 2 answers and 2 refusals", flush=True)
+
+
+def nested(spark, name, log):
+    policy = log.parent.name.split("-")[1]
+    v2 = policy != "classic"
+    spark.conf.set("spark.databricks.delta.checkpointV2.topLevelFileFormat", policy if v2 else "json")
+    spark.conf.set("spark.databricks.delta.checkpoint.partSize", "1" if v2 else "10000")
+    cols = """id, IF(id = 1, NULL, named_struct('x', IF(id = 2, NULL, id + 3))) AS info,
+        CASE id WHEN 1 THEN NULL WHEN 2 THEN array() ELSE array(id, CAST(NULL AS BIGINT)) END AS items,
+        map('k',id, 'missing', CAST(NULL AS BIGINT)) AS labels,
+        array(named_struct('x',id), NULL) AS records,
+        map(id, named_struct('y', array(id)), -1L, NULL) AS lookup"""
+    spark.sql(f"""CREATE TABLE {name} USING DELTA TBLPROPERTIES (
+        'delta.enableDeletionVectors'='true',
+        'delta.checkpointPolicy'='{"v2" if v2 else "classic"}',
+        'delta.checkpointInterval'='2') AS SELECT {cols} FROM range(100)""")
+    spark.sql(f"DELETE FROM {name} WHERE id % 7 = 0")
+    spark.sql(f"ALTER TABLE {name} ADD COLUMNS (info.later STRING)")
+    evolved = cols.replace("id + 3)", "id + 3), 'later', 'added'")
+    spark.sql(f"INSERT INTO {name} SELECT {evolved} FROM range(110, 125)")
+    feature(log, "deletionVectors")
+    assert sum(a["deletionVector"]["cardinality"] for a in actions(log, 1, "add")) == 15
+    for version, names in [(0, ["x"]), (2, ["x", "later"])]:
+        (meta,) = actions(log, version, "metaData")
+        fields = json.loads(meta["schemaString"])["fields"]
+        assert [f["name"] for f in fields[1]["type"]["fields"]] == names
+        assert [f["type"]["type"] for f in fields[1:]] == ["struct", "array", "map", "array", "map"]
+    if v2:
+        feature(log, "v2Checkpoint")
+        assert list(log.glob(f"{2:020}.checkpoint.*.{policy}"))
+        assert list((log / "_sidecars").glob("*.parquet"))
     else:
         assert (log / f"{2:020}.checkpoint.parquet").is_file()
     return 3
@@ -246,7 +358,10 @@ def multiset(table):
         # so the original stored payload cannot be established through this interface.
         if pa.types.is_floating(col.type):
             col = col.combine_chunks().view(pa.binary(col.type.byte_width))
-        columns.append(col.to_pylist())
+        values = col.to_pylist()
+        if pa.types.is_nested(col.type):
+            values = [json.dumps(v) for v in values]
+        columns.append(values)
     return Counter(zip(*columns))
 
 
@@ -371,7 +486,7 @@ def exercise(spark, binary, table, writer, failures):
                 assert len(expected) == (1 if predicate.startswith("d =") else 3)
             answers.append((version, where, expected))
     for version, where, expected in answers:
-        if writer is None and version == 2:
+        if writer in (None, nested) and version == 2:
             require_checkpoint(binary, table)
         verify(binary, table, version, where, expected, failures)
         if writer is vacuum and version == 1:
@@ -480,7 +595,19 @@ def run(binary):
     logger = logging.getLogger(__name__)
     try:
         with TemporaryDirectory() as tmp:
+            required_nested(spark, binary, Path(tmp).resolve() / "required_nested")
+            for fmt, cases in [("json", ["dv", "nested", "v2", "both"]), ("parquet", ["v2", "both"])]:
+                for case in cases:
+                    table = Path(tmp).resolve() / f"projections-{case}-{fmt}"
+                    try:
+                        projections(spark, binary, table, case, fmt)
+                    except Exception:
+                        logger.exception("FAIL %s", table.name)
+                        failures.append(table.name)
+            spark.conf.set("spark.databricks.delta.checkpoint.partSize", "10000")
+            spark.conf.set("spark.databricks.delta.checkpointV2.topLevelFileFormat", "json")
             writers = {f.__name__: f for f in (required, dense, pruning, scalars, mapping, partitions)}
+            writers.update({f"nested-{policy}": nested for policy in ("classic", "json", "parquet")})
             for case in (*writers, "classic", "json", "parquet"):
                 table = Path(tmp).resolve() / case
                 try:

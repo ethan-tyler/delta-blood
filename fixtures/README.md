@@ -116,3 +116,7 @@ python3 fixtures/check_streaming.py /path/to/iceblood --remote
 ```
 
 The test writes 50,000 unrelated tombstones into a copy of the orders checkpoint. It checks the checkpoint version, the JSON tail, and which failure wins when a duplicate path and a second protocol appear in different row groups.
+
+### Nested columns
+
+Run `python3 fixtures/check_nested.py /path/to/iceblood` with the fixture requirements. The [Spark differential suite](../spark/check.py) also uses its required-child fixture and compares nested tables across deletion vectors, schema evolution and classic and V2 checkpoints. See the [Spark workflow](../.github/workflows/spark.yml) for pinned dependencies and the launch command.
