@@ -39,5 +39,6 @@ pub fn Replay.finish(move s: Replay) -> Snapshot fails { Error } {
         let version: i64 = s.segment.commits[s.next].version
         fail .Corrupt { what: "missing planned Delta commit $version" }
     }
+    check_coordinator(s.image)?
     snapshot_of(s.segment.version, s.image)?
 }

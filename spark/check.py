@@ -296,6 +296,22 @@ def required(spark, name, log):
     return 1
 
 
+def vacuum(spark, name, log):
+    spark.conf.set("spark.databricks.delta.checkpoint.partSize", "10000")
+    spark.sql(f"""CREATE TABLE {name} USING DELTA TBLPROPERTIES (
+        'delta.feature.vacuumProtocolCheck'='supported', 'delta.checkpointInterval'='2')
+        AS SELECT id, CAST(id AS STRING) AS label FROM range(0, 20, 1, 2)""")
+    spark.sql(f"INSERT INTO {name} VALUES (20, NULL), (21, 'added')")
+    spark.sql(f"DELETE FROM {name} WHERE id % 5 = 0")
+    spark.sql(f"INSERT INTO {name} VALUES (22, 'last')")
+    feature(log, "vacuumProtocolCheck")
+    rows = pq.read_table(log / f"{2:020}.checkpoint.parquet", columns=["protocol"]).to_pylist()
+    (protocol,) = [r["protocol"] for r in rows if r["protocol"]]
+    assert "vacuumProtocolCheck" in protocol["readerFeatures"]
+    assert "vacuumProtocolCheck" in protocol["writerFeatures"]
+    return 3
+
+
 def dense(spark, name, log):
     spark.sql(f"""CREATE TABLE {name} USING DELTA TBLPROPERTIES ('delta.enableDeletionVectors'='true')
                   AS SELECT id FROM range(0, 16384, 1, 1)""")
@@ -473,8 +489,88 @@ def exercise(spark, binary, table, writer, failures):
         if writer in (None, nested) and version == 2:
             require_checkpoint(binary, table)
         verify(binary, table, version, where, expected, failures)
+        if writer is vacuum and version == 1:
+            # From here on, no JSON history can stand in for the checkpoint with the feature.
+            require_checkpoint(binary, table)
         if writer is scalars and version == 0:
             changed_row(binary, table, expected)
+
+
+def refuse_coordinator(binary, table, version):
+    for trust in (False, True):
+        sql = f"SELECT count(*) FROM {scan(table, version, trust)}"
+        result = subprocess.run(
+            [binary, "--no-init", "--mode", "json", sql],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert result.returncode == 1 and not result.stdout, result
+        assert "a Delta table with a commit coordinator" in result.stderr, result.stderr
+        print(f"PASS {table.name} version={version} trust_log_stats={trust} refused", flush=True)
+
+
+def in_memory_coordinator(spark, tmp):
+    """Register the coordinator that Delta Spark ships for tests. It publishes every tenth commit."""
+    jvm = spark._jvm
+    package = jvm.org.apache.spark.sql.delta.coordinatedcommits
+    builder = package.InMemoryCommitCoordinatorBuilder(10)
+    # The registry also constructs Delta's DynamoDB coordinator, whose signatures name one class of an AWS SDK that
+    # Delta leaves to its users. An empty stand-in lets that class load. Nothing here calls it.
+    source = tmp / "AmazonDynamoDB.java"
+    source.write_text("package com.amazonaws.services.dynamodbv2; public interface AmazonDynamoDB {}")
+    classes = tmp / "classes"
+    javac = Path(jvm.java.lang.System.getProperty("java.home")) / "bin" / "javac"
+    subprocess.run([javac, "-d", classes, source], check=True, timeout=60)
+    builder.getClass().getClassLoader().addURL(jvm.java.io.File(str(classes)).toURI().toURL())
+    package.CommitCoordinatorProvider.registerBuilder(builder)
+
+
+def coordinated(spark, binary, table, failures):
+    """A table before, under and after a commit coordinator."""
+    name = f"delta.`{table}`"
+    log = table / "_delta_log"
+    feature_name = "coordinatedCommits-preview"
+    prefix = "delta.coordinatedCommits."
+    in_memory_coordinator(spark, table.parent)
+
+    def published():
+        return sorted(int(p.stem) for p in log.glob("*.json") if p.stem.isdigit())
+
+    def verify_version(version):
+        snapshot = name if version == "latest" else f"{name} VERSION AS OF {version}"
+        verify(binary, table, version, "", spark.sql(f"SELECT * FROM {snapshot}").toArrow(), failures)
+
+    spark.sql(f"CREATE TABLE {name} USING DELTA AS SELECT 1L AS id, 'before' AS label")
+    spark.sql(f"""ALTER TABLE {name} SET TBLPROPERTIES (
+        '{prefix}commitCoordinator-preview'='in-memory', '{prefix}commitCoordinatorConf-preview'='{{}}')""")
+    spark.sql(f"INSERT INTO {name} VALUES (2, 'under')")
+    (protocol,) = actions(log, 1, "protocol")
+    (meta,) = actions(log, 1, "metaData")
+    assert feature_name in protocol["writerFeatures"] and feature_name not in protocol["readerFeatures"]
+    assert "vacuumProtocolCheck" in protocol["readerFeatures"]
+    assert meta["configuration"][f"{prefix}commitCoordinator-preview"] == "in-memory"
+    # Spark sees the commit that only the coordinator knows. The log alone would give a stale answer.
+    assert published() == [0, 1] and list(log.glob(f"_staged_commits/{2:020}.*.json"))
+    assert spark.sql(f"SELECT count(*) FROM {name}").collect()[0][0] == 2
+    for version in (1, "latest"):
+        refuse_coordinator(binary, table, version)
+    verify_version(0)
+
+    spark.sql(f"ALTER TABLE {name} DROP FEATURE '{feature_name}'")
+    spark.sql(f"INSERT INTO {name} VALUES (3, 'after')")
+    # The first commit removes the properties and the second one the feature.
+    assert published() == [0, 1, 2, 3, 4, 5]
+    (meta,) = actions(log, 3, "metaData")
+    assert not [key for key in meta["configuration"] if key.startswith(prefix)]
+    assert not actions(log, 3, "protocol")
+    (protocol,) = actions(log, 4, "protocol")
+    assert feature_name not in protocol["writerFeatures"]
+    for version in (1, 2, 3):
+        refuse_coordinator(binary, table, version)
+    for version in (0, 4, "latest"):
+        verify_version(version)
 
 
 def run(binary):
@@ -516,6 +612,17 @@ def run(binary):
                 table = Path(tmp).resolve() / case
                 try:
                     exercise(spark, binary, table, writers.get(case), failures)
+                except Exception:
+                    logger.exception("FAIL %s", case)
+                    failures.append(case)
+            # The coordinator stays registered in this session, so its case is the last one.
+            for case in ("vacuum", "coordinated"):
+                table = Path(tmp).resolve() / case
+                try:
+                    if case == "vacuum":
+                        exercise(spark, binary, table, vacuum, failures)
+                    else:
+                        coordinated(spark, binary, table, failures)
                 except Exception:
                     logger.exception("FAIL %s", case)
                     failures.append(case)
