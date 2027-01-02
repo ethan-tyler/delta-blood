@@ -34,6 +34,7 @@ priv fn project_v2(mut s: CheckpointReplay, r: CheckpointRow) fails { Error } {
     if r.checkpoint_version is .Some(v) {
         if v != s.entry.version || s.metadata_seen { fail .Corrupt { what: "invalid checkpointMetadata version" } }
         s.metadata_seen = true
+        s.checkpoint_tags = r.checkpoint_tags.clone()
     }
     if r.sidecar is .Some(d) {
         if s.seen.len() > 0 || s.consumed > 0 { fail .Unsupported { what: "mixed inline and sidecar actions" } }
@@ -46,6 +47,34 @@ priv fn project_v2(mut s: CheckpointReplay, r: CheckpointRow) fails { Error } {
 
 priv fn validate_v2(s: CheckpointReplay) fails { Error } {
     if !s.metadata_seen || !declared(s.image.protocol, "v2Checkpoint") { fail .Corrupt { what: "missing V2 metadata or protocol" } }
+}
+
+/// Projection can skip the value bytes for every other checkpoint tag.
+pub fn is_checkpoint_count(key: str) -> bool {
+    key == "sidecarNumActions" || key == "sidecarSizeInBytes" || key == "numOfAddFiles"
+}
+
+// Only a finished replay has all the file identities, including DV tombstones.
+priv fn validate_counts(tags: Vec<(str, Option<str>)>, refs: Vec<Sidecar>, actions: u64, adds: u64) fails { Error } {
+    let checked: Set<str> = Set.new()
+    for (key, value) in tags {
+        if !is_checkpoint_count(key) { continue }
+        if !checked.insert(key.clone()) { fail .Corrupt { what: "duplicate checkpoint tag $key" } }
+        let .Some(raw) = value else { fail .Corrupt { what: "invalid checkpoint tag $key" } }
+        let recorded = std.text.parse_i64(raw) catch { _ => fail .Corrupt { what: "invalid checkpoint tag $key" } }
+        if recorded < 0 { fail .Corrupt { what: "negative checkpoint tag $key" } }
+        let actual: u64 = 0
+        if key == "numOfAddFiles" { actual = adds }
+        else if key == "sidecarNumActions" {
+            if refs.len() > 0 { actual = actions }
+        } else {
+            for ref in refs {
+                if actual > std.i64.MAX.to_u64() - ref.size.to_u64() { fail .Corrupt { what: "sidecarSizeInBytes sum overflow" } }
+                actual += ref.size.to_u64()
+            }
+        }
+        if recorded.to_u64() != actual { fail .Corrupt { what: "checkpoint $key recorded $recorded, actual $actual" } }
+    }
 }
 
 pub fn CheckpointReplay.sidecars(s: CheckpointReplay) -> Vec<Sidecar> fails { Error } {
@@ -87,7 +116,17 @@ priv fn json_checkpoint_action(mut s: CheckpointReplay, mut seen: CommitState, l
     let v = action.value
     if action.key_eq("checkpointMetadata") {
         unique_keys(v)?
-        project_v2(mut s, CheckpointRow { checkpoint_version: .Some(v.field("version")?.as_i64()?) })?
+        let tags: Vec<(str, Option<str>)> = []
+        if v.get_field("tags")? is .Some(map) && map.kind()? == .Object {
+            let fields = map
+            while fields.next_field()? is .Some(f) {
+                let key = f.key_str()?
+                if !is_checkpoint_count(key) { continue }
+                let value: Option<str> = if f.value.kind()? == .Str { .Some(f.value.as_str()?) } else { .None }
+                tags.push((move key, move value))
+            }
+        }
+        project_v2(mut s, CheckpointRow { checkpoint_version: .Some(v.field("version")?.as_i64()?), checkpoint_tags: move tags })?
     } else if action.key_eq("sidecar") {
         unique_keys(v)?
         project_v2(mut s, CheckpointRow { sidecar: .Some(Sidecar {

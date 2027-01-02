@@ -9,6 +9,7 @@ pub struct CheckpointRow {
     pub remove: Option<Remove> = .None,
     pub sidecar: Option<Sidecar> = .None,
     pub checkpoint_version: Option<i64> = .None,
+    pub checkpoint_tags: Vec<(str, Option<str>)> = [],
 }
 
 priv fn unique_pairs(pairs: Vec<(str, Option<str>)>, name: str) fails { Error } {
@@ -113,6 +114,7 @@ pub struct CheckpointReplay {
     priv root: str,
     priv entry: LogEntry,
     priv metadata_seen: bool = false,
+    priv checkpoint_tags: Vec<(str, Option<str>)> = [],
     priv references: Vec<Sidecar> = [],
     priv names: Set<str> = Set.new(),
     priv consumed: u64 = 0,
@@ -154,7 +156,9 @@ pub fn CheckpointReplay.finish(move s: CheckpointReplay, move segment: Segment) 
     if segment.uuid && !s.metadata_seen { fail .Corrupt { what: "missing checkpointMetadata" } }
     if s.references.len() != s.consumed { fail .Corrupt { what: "unread checkpoint sidecar" } }
     if s.metadata_seen || s.references.len() > 0 { validate_v2(s)? }
+    let actions = s.file_actions()
     s.seen = Set.new()
     let image = finish_checkpoint(move s.image)?
+    validate_counts(s.checkpoint_tags, s.references, actions, image.live.len())?
     Replay { segment: move segment, image: move image }
 }
