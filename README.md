@@ -33,9 +33,10 @@ Iceblood also accepts `read_delta` with the same options. Use `delta_scan` for S
 - Nonpartition `timestamp` (UTC instant) and `timestamp_ntz` (wall time) require Parquet INT64 with a logical TIMESTAMP MICROS annotation and the corresponding UTC adjustment flag. Only `timestamp_ntz` requires the `timestampNtz` feature. INT96 and legacy-only annotations are unsupported.
 - Nonpartition `binary`, `float` and `double` require unannotated BYTE_ARRAY, FLOAT and DOUBLE respectively. The reader ignores Delta log bounds for these types and both timestamp types.
 - Experimental S3, R2 and Microsoft Fabric OneLake reads require `immutable => true` and credentials scoped to the table root. Keep referenced objects under immutable keys and use a new root when rebuilding a table. The bundled tests exercise all three on loopback.
+- Experimental unmapped structs, arrays and maps with scalar leaves. Nested partition columns, name mapping on nested tables and nested type widening are refused. Containers are limited to 32 levels and 65,536 parts per column. As on flat tables, a name in a data file may differ from the schema's in case, and the exact name wins. As in Spark, a missing required struct child in a present struct column fails the read. An explicit null in a physically present child reads as null. Map keys must be required. Iceblood can display required fields as nullable.
 - Experimental portable deletion vectors, inline (`i`) or stored under the table root by UUID (`u`). Absolute paths and legacy bitmap formats are unsupported. The adapter validates vector counts and positions and disables trusted statistics for snapshots with active vectors. Standalone callers must apply each `File.vector` to that file's physical rows before filtering or counting.
 
-`id` mapping, nested schemas, timestamp travel, and multipart V1 checkpoints are outside the supported scope.
+`id` mapping, timestamp travel, and multipart V1 checkpoints are outside the supported scope.
 
 Counts and pruning bounds from the Delta log are off by default. Set `trust_log_stats => true` only when you trust the publisher’s counts and bounds. Inaccurate statistics can change query results.
 

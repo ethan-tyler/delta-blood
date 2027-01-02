@@ -36,9 +36,9 @@ DAT's repository and archive state no license. So no table, file, row or value o
 
 Each case is one spec of DAT, named `workload/spec`. It runs with Iceblood's defaults, with `trust_log_stats => true`, and with that same opt-in plus `--without counts,skip`.
 
-- **A read** has to give DAT's columns, in name, type and order, and exactly its rows, each as often as DAT has it, in any order. Decimals are compared by their digits, floats and doubles by their exact value and the sign of zero, and timestamps to the microsecond. Every row has to have exactly those columns, in that order, and `count(*)` has to be exactly that integer except in the documented trusted-mode case below. PyArrow reads the expected rows, not Iceblood. Filters and projections are those of the spec.
+- **A read** has to give DAT's columns, in name, type and order, and exactly its rows, each as often as DAT has it, in any order. Decimals are compared by their digits, floats and doubles by their exact value and the sign of zero, and timestamps to the microsecond. Every row has to have exactly those columns, in that order, and `count(*)` has to be exactly that integer except in the documented trusted-mode case below. PyArrow reads the expected rows. For the nested read it also reads the CLI’s Parquet export so that containers are compared as typed values, including nulls and map entries. Filters and projections are those of the spec.
 - **A snapshot** has to give the column names, types and order of DAT's schema at that version. SQL doesn't show the protocol, nullability, partition columns or table properties, so they aren't compared.
-- **A refusal** has to end the statement with exit code 1, no output and exactly the diagnostic in `dat.json`, in which `{table}` stands for the table's path and `{data file}` for one of its live data files, which the runner takes from the commits. For 15 broken tables DAT expects an error, too. 10 others are valid, but need what this reader doesn't have.
+- **A refusal** has to end the statement with exit code 1, no output and exactly the diagnostic in `dat.json`, in which `{table}` stands for the table's path and `{data file}` for one of its live data files, which the runner takes from the commits. For 15 broken tables DAT expects an error, too. 9 others are valid, but need what this reader doesn't have.
 
 For the two cases with a missing data file and a missing log, `dat.json` has `absent`. The runner then checks first that exactly that is missing, and takes the path for the diagnostic from there.
 
@@ -50,16 +50,16 @@ Each spec of the archive has to be accounted for. Those that aren't cases or dif
 | unknown fields, actions and writer features | 14 |
 | checkpoints | 56 |
 | versions and schemas | 51 |
-| values and partitions | 49 |
+| values and partitions | 50 |
 | filters and statistics | 32 |
 | column mapping by name | 52 |
 | decimals | 23 |
 | deletion vectors | 2 |
 | broken tables, refused | 15 |
-| features beyond this reader, refused | 10 |
+| features beyond this reader, refused | 9 |
 | **Total**, of 113 workloads | **336** |
 
-The valid tables that are refused need type widening (two cases), column mapping by id (two), timestamps stored as INT96 (two), variants, nested columns, a decimal partition column, or a column name with a dot in it.
+The valid tables that are refused need type widening (two cases), column mapping by id (two), timestamps stored as INT96 (two), variants, a decimal partition column, or a column name with a dot in it.
 
 ## Where this reader differs from Spark
 

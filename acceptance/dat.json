@@ -339,7 +339,7 @@
     {"spec": "write_column_mapping_special_character_column_names/write_column_mapping_special_character_column_names_read_all", "area": "features beyond this reader", "refused": "{table}: not supported yet: ambiguous Delta column addr.city", "dat_error": false},
     {"spec": "type_widening_int_to_long/type_widening_int_to_long_read_all", "area": "features beyond this reader", "refused": "{table}/_delta_log/00000000000000000000.json: not supported yet: Delta line 3: Delta reader feature typeWidening", "dat_error": false},
     {"spec": "variant_basic/variant_basic_read_all", "area": "features beyond this reader", "refused": "{table}/_delta_log/00000000000000000000.json: not supported yet: Delta line 3: Delta reader feature variantType", "dat_error": false},
-    {"spec": "types_nested_types/types_nested_types_read_all", "area": "features beyond this reader", "refused": "{table}: not supported yet: nested Delta column info", "dat_error": false},
+    {"spec": "types_nested_types/types_nested_types_read_all", "area": "values and partitions"},
     {"spec": "types_all_primitive_types/types_all_primitive_types_read_all", "area": "features beyond this reader", "refused": "column ts_col: is of another type than TIMESTAMPTZ in {table}/{data file}", "dat_error": false},
     {"spec": "reads_multiple_types/reads_multiple_types_read_all", "area": "features beyond this reader", "refused": "column updated: is of another type than TIMESTAMPTZ in {table}/{data file}", "dat_error": false},
     {"spec": "write_partitioning_decimal_partition_column/write_partitioning_decimal_partition_column_read_all", "area": "features beyond this reader", "refused": "{table}: not supported yet: the Delta partition column p of a decimal type", "dat_error": false},
