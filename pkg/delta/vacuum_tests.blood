@@ -1,0 +1,49 @@
+/// `vacuumProtocolCheck` only binds who runs VACUUM, so a reader accepts it, under the rules for every reader feature.
+namespace delta
+
+priv fn quoted(names: Vec<str>) -> str { std.text.join(["\"$n\"" for n in names], ",") }
+
+/// Why a table with these lists of features in its first commit is refused, or "nothing".
+priv fn lists_refusal(reads: Vec<str>, writes: Vec<str>, reader: i64 = 3) -> str {
+    let list: str = if reader == 3 { ",\"readerFeatures\":[${quoted(reads)}]" } else { "" }
+    let line: str = "{\"protocol\":{\"minReaderVersion\":$reader,\"minWriterVersion\":7$list,\"writerFeatures\":[${quoted(writes)}]}}"
+    let meta: str = if reader == 2 { mode_meta("name", struct_of([mapped_field("x", "long", "p", "1")])) } else { contract_meta() }
+    commits_refusal(["$line\n$meta"]).replace("Delta line 1: ", "")
+}
+
+priv fn checkpoint_lists_refusal(reads: Vec<str>, writes: Vec<str>, name: str, v2: bool) -> str fails { Error } {
+    let rows = coordinated_rows([], [], v2, false)
+    let at: u64 = if v2 { 1 } else { 0 }
+    rows[at] = .Ok(CheckpointRow { protocol: .Some(CheckpointProtocol { reader: 3, writer: 7, reader_features: .Some(reads.clone()), writer_features: .Some(writes.clone()) }) })
+    based_refusal(name, rows, "", [])?
+}
+
+test "vacuumProtocolCheck is accepted in both lists, alone and with other features" {
+    let v: str = "vacuumProtocolCheck"
+    assert lists_refusal([v.clone()], [v.clone()]) == "nothing"
+    assert lists_refusal(["timestampNtz", v.clone(), "deletionVectors"], ["inCommitTimestamp", "deletionVectors", v.clone(), "timestampNtz"]) == "nothing"
+    assert checkpoint_lists_refusal([v.clone()], [v.clone()], CLASSIC, false)? == "nothing"
+    for name in [CLASSIC, UUID_JSON.replace(".json", ".parquet")] {
+        assert checkpoint_lists_refusal(["v2Checkpoint", v.clone()], [v.clone(), "v2Checkpoint"], name, true)? == "nothing"
+    }
+    let doc: str = "{\"checkpointMetadata\":{\"version\":1}}\n{\"protocol\":{\"minReaderVersion\":3,\"minWriterVersion\":7,\"readerFeatures\":[\"$v\",\"v2Checkpoint\"],\"writerFeatures\":[\"v2Checkpoint\",\"$v\"]}}\n${contract_meta()}\n"
+    assert based_refusal(UUID_JSON, [], doc, [])? == "nothing"
+}
+
+test "vacuumProtocolCheck follows the rules for reader features and brings no other feature with it" {
+    let v: str = "vacuumProtocolCheck"
+    assert lists_refusal([v.clone()], []) == "corrupt: missing writer feature $v"
+    assert lists_refusal([], [v.clone()]) == "unsupported: missing reader feature $v"
+    assert lists_refusal([v.clone(), v.clone()], [v.clone()]) == "corrupt: repeated reader feature $v"
+    assert lists_refusal([v.clone()], [v.clone(), v.clone()]) == "corrupt: repeated writer feature $v"
+    assert lists_refusal([], ["columnMapping", v.clone()], 2) == "unsupported: the feature $v with minReaderVersion 2"
+    assert lists_refusal(["VacuumProtocolCheck"], ["VacuumProtocolCheck"]) == "unsupported: Delta reader feature VacuumProtocolCheck"
+    for managed in ["catalogManaged", "catalogOwned-preview"] {
+        assert lists_refusal([v.clone(), managed.clone()], [v.clone(), managed.clone()]) == "unsupported: a catalog-managed Delta table"
+    }
+    for other in ["future", "typeWidening", "variantType"] {
+        assert lists_refusal([v.clone(), other.clone()], [v.clone(), other.clone()]) == "unsupported: Delta reader feature $other"
+    }
+    // What a table with a legacy coordinator really declares.
+    assert lists_refusal([v.clone()], [v.clone(), "inCommitTimestamp", COORDINATED]) == by_feature()
+}

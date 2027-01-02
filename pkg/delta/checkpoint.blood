@@ -49,10 +49,12 @@ priv fn checkpoint_metadata(m: CheckpointMetadata) -> Metadata fails { Error } {
     unique_pairs(m.configuration, "configuration")?
     let mode: str = "none"
     for (k, v) in m.configuration { if k == "delta.columnMapping.mode" { mode = if v is .Some(text) { text.clone() } else { "" } } }
+    let coordinator: Option<str> = .None
+    for (k, _) in m.configuration { if is_coordinator_property(k) { coordinator = .Some(k.clone()); break } }
     if !std.text.eq_ignore_ascii_case(m.provider, "parquet") { fail .Unsupported { what: "Delta data format ${m.provider}" } }
     unique_pairs(m.format_options, "format.options")?
     if m.format_options.len() > 0 { fail .Unsupported { what: "nonempty format options" } }
-    Metadata { id: m.id.clone(), schema: m.schema.clone(), by: m.partition_columns.clone(), mode: move mode }
+    Metadata { id: m.id.clone(), schema: m.schema.clone(), by: m.partition_columns.clone(), mode: move mode, coordinator: move coordinator }
 }
 
 // Bound speculative allocation even when a caller has only an estimate. Both

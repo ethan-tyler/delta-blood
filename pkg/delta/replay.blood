@@ -7,6 +7,8 @@ priv struct Metadata {
     priv by: Vec<str>,
     /// `delta.columnMapping.mode`, or "none" without one.
     priv mode: str = "none",
+    /// The first property that is about a commit coordinator, whatever its value.
+    priv coordinator: Option<str> = .None,
 }
 
 /// The live map key already owns the canonical [[file_identity]].
@@ -111,6 +113,35 @@ priv fn check_mode(image: Image) fails { Error } {
     if !seen.contains("columnMapping") { fail .Unsupported { what: "Delta column mapping without its writer feature" } }
 }
 
+/// Whether a writer feature is the one of legacy coordinated commits, in any case, as Delta Spark looks features up.
+/// The first four are what it called the feature. Then come the name in its RFC and the last one without the suffix.
+priv fn is_coordinated(name: str) -> bool {
+    match std.text.ascii_lower_str(name) {
+        "managed-commit-dev" | "managed-commit-preview" | "managedcommit-preview" | "coordinatedcommits-preview" => true,
+        "managedcommit" | "coordinatedcommits" => true,
+        _ => false,
+    }
+}
+
+/// Whether a table property is about a coordinator: its name, its configuration, the table's or anything else there.
+priv fn is_coordinator_property(key: str) -> bool {
+    let low: str = std.text.ascii_lower_str(key)
+    low.starts_with("delta.managedcommits.") || low.starts_with("delta.managedcommit.") || low.starts_with("delta.coordinatedcommits.")
+}
+
+/// Refuse a version in which a coordinator is in charge: it may have commits that are not in `_delta_log` yet, and only
+/// it knows them. Either action is enough, as a downgrade removes the properties before the feature, and a table with
+/// just one of them is in between or invalid. This is about the published version alone. Earlier ones don't matter, as a
+/// coordinator is installed by a commit in the log, and has put all of its own there before the one that removes it.
+/// [[Replay.finish]] asks, and not the replay of a checkpoint, whose refusal would only make the adapter pass it over.
+priv fn check_coordinator(image: Image) fails { Error } {
+    let mark: Option<str> = if image.meta is .Some(m) { m.coordinator.clone() } else { .None }
+    if image.protocol.writer_features is .Some(names) {
+        for name in names { if is_coordinated(name) { mark = .Some("the feature $name"); break } }
+    }
+    if mark is .Some(what) { fail .Unsupported { what: "a Delta table with a commit coordinator ($what), which may hold commits that are not in the log" } }
+}
+
 /// Whether readers have to know the feature, too, so that it needs reader version 3. Column mapping doesn't.
 priv fn is_for_readers(feature: str) -> bool {
     match feature {
@@ -143,7 +174,7 @@ priv fn readable(p: CheckpointProtocol) fails { Error } {
     let readers: Set<str> = Set.new()
     for name in reads {
         if !readers.insert(name.clone()) { fail .Corrupt { what: "repeated reader feature $name" } }
-        if name != "timestampNtz" && name != "columnMapping" && name != "deletionVectors" && name != "v2Checkpoint" { fail .Unsupported { what: "Delta reader feature $name" } }
+        if name != "timestampNtz" && name != "columnMapping" && name != "deletionVectors" && name != "v2Checkpoint" && name != "vacuumProtocolCheck" { fail .Unsupported { what: "Delta reader feature $name" } }
         if !writes.contains(name) { fail .Corrupt { what: "missing writer feature $name" } }
     }
     let writers: Set<str> = Set.new()
@@ -213,6 +244,11 @@ priv fn read_metadata(v: std.json.Cursor) -> Metadata fails { std.json.Bad, Erro
     let config: std.json.Cursor = v.field("configuration")?
     unique_keys(config)?
     let mode: str = if config.get_field("delta.columnMapping.mode")? is .Some(m) { m.as_str()? } else { "none" }
+    let coordinator: Option<str> = .None
+    while coordinator is .None && config.next_field()? is .Some(f) {
+        let key: str = f.key_str()?
+        if is_coordinator_property(key) { coordinator = .Some(move key) }
+    }
     let id: str = v.field("id")?.as_str()?
     if id.len() == 0 { fail Error.Corrupt { what: "empty table id" } }
     let schema: str = v.field("schemaString")?.as_str()?
@@ -227,7 +263,7 @@ priv fn read_metadata(v: std.json.Cursor) -> Metadata fails { std.json.Bad, Erro
         if by.contains(name) { fail Error.Corrupt { what: "repeated partition column" } }
         by.push(move name)
     }
-    Metadata { id: move id, schema: move schema, by: move by, mode: move mode }
+    Metadata { id: move id, schema: move schema, by: move by, mode: move mode, coordinator: move coordinator }
 }
 
 priv fn apply_file(mut image: Image, mut seen: CommitState, v: std.json.Cursor, add: bool) fails { std.json.Bad, Error } {

@@ -2,7 +2,7 @@
 import json
 import sys
 from pathlib import Path
-from shutil import copytree
+from shutil import copy, copytree
 from tempfile import TemporaryDirectory
 
 import pyarrow as pa
@@ -46,10 +46,41 @@ def run(binary, parent, suffix):
     sql = f"select sum(amount) as total from {source(table)}"
     query(binary,sql,[{"total":330}])
     query(binary,f"select sum(amount) as total from {source(table,1)}",[{"total":350}])
+    # A coordinator that only the checkpoint names is refused, though all commits are there and say nothing of it.
+    first = Path(copy(ROOT / "orders" / "_delta_log" / f"{0:020}.json", log))
+    marked = dict(protocol, writerFeatures=["v2Checkpoint","coordinatedCommits-preview"])
+    config = {"delta.coordinatedCommits.commitCoordinator-preview":"in-memory"}
+    owned = dict(meta, configuration=config if suffix.endswith("json") else list(config.items()))
+    for actions in [[top[0],{"protocol":marked},*top[2:]], [*top[:2],{"metaData":owned},*top[3:]]]:
+        write(actions)
+        query(binary,sql,error="a commit coordinator")
+    write(top)
+    query(binary,sql,[{"total":330}])
+    first.unlink()
     qualified = {"sidecar":dict(top[-1]["sidecar"],path=file.as_uri())}
     write(top[:-1]+[qualified])
     query(binary,sql,[{"total":330}])
     foreign = {"sidecar":dict(top[-1]["sidecar"],path=(parent/file.name).as_uri())}
+    # A checkpoint that is passed over for its sidecar leaves it to the commits, which name the same coordinator.
+    # Commit 1 replaces the metadata of commit 0, so both have to have the configuration.
+    second = log / f"{1:020}.json"
+    originals = {path:path.read_text() for path in (ROOT / "orders" / "_delta_log" / first.name, second)}
+    for p, added, error in [(marked,{},"a commit coordinator"),(protocol,config,"a commit coordinator"),(protocol,{},None)]:
+        for path, text in originals.items():
+            actions = [json.loads(line) for line in text.splitlines()]
+            for action in actions:
+                if "protocol" in action:
+                    action["protocol"] = p
+                if "metaData" in action:
+                    action["metaData"]["configuration"].update(added)
+            (log / path.name).write_text("".join(json.dumps(a)+"\n" for a in actions))
+        merged = {**meta["configuration"], **added}
+        owned = dict(meta, configuration=merged if suffix.endswith("json") else list(merged.items()))
+        write([top[0],{"protocol":p},{"metaData":owned},*top[3:-1],foreign])
+        query(binary,sql,None if error else [{"total":330}],error=error)
+    first.unlink()
+    second.write_text(originals[second])
+    query(binary,sql,error="non-local sidecar name")
     for broken in [top+[qualified],top[:-1]+[foreign],top[1:],top+[top[-1]],top+[top[0]],[{"checkpointMetadata":{"version":0}}]+top[1:],
                    top[:-1]+[{"sidecar":dict(top[-1]["sidecar"],path="%2e%2e%2fx.parquet")}],
                    top[:-1]+[{"sidecar":dict(top[-1]["sidecar"],sizeInBytes=10)}]]:

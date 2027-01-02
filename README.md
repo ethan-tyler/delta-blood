@@ -28,7 +28,7 @@ Iceblood also accepts `read_delta` with the same options. Use `delta_scan` for S
 ## Supported tables
 
 - Local tables with immutable files, JSON commits, classic Parquet checkpoints and V2 checkpoints.
-- Delta reader 1, reader 2 with flat `name` mapping, and reader 3 with writer 7. Reader 3 requires both feature arrays. The supported reader features are `columnMapping`, `timestampNtz`, `deletionVectors` and `v2Checkpoint`. Both arrays may be empty. Each reader feature must also appear in the writer list.
+- Delta reader 1, reader 2 with flat `name` mapping, and reader 3 with writer 7. Reader 3 requires both feature arrays. The supported reader features are `columnMapping`, `timestampNtz`, `deletionVectors`, `v2Checkpoint` and `vacuumProtocolCheck`, which only binds `VACUUM`. Both arrays may be empty. Each reader feature must also appear in the writer list.
 - Flat `long`, `integer`, `string`, `boolean`, `date`, and `decimal(p,s)` columns. Decimal data requires matching Parquet precision and scale, up to 38 digits. Iceblood returns `DOUBLE` for `AVG` and division.
 - Nonpartition `timestamp` (UTC instant) and `timestamp_ntz` (wall time) require Parquet INT64 with a logical TIMESTAMP MICROS annotation and the corresponding UTC adjustment flag. Only `timestamp_ntz` requires the `timestampNtz` feature. INT96 and legacy-only annotations are unsupported.
 - Nonpartition `binary`, `float` and `double` require unannotated BYTE_ARRAY, FLOAT and DOUBLE respectively. The reader ignores Delta log bounds for these types and both timestamp types.
@@ -37,6 +37,8 @@ Iceblood also accepts `read_delta` with the same options. Use `delta_scan` for S
 - Experimental portable deletion vectors, inline (`i`) or stored under the table root by UUID (`u`). Absolute paths and legacy bitmap formats are unsupported. The adapter validates vector counts and positions and disables trusted statistics for snapshots with active vectors. Standalone callers must apply each `File.vector` to that file's physical rows before filtering or counting.
 
 `id` mapping, timestamp travel, and multipart V1 checkpoints are outside the supported scope.
+
+Tables whose commits go through a catalog or a coordinator are refused, as the log may lack their latest commits. That is any version with the feature `catalogManaged` or `catalogOwned-preview`, or with the feature or a property of legacy coordinated commits, such as `coordinatedCommits-preview` or `delta.coordinatedCommits.commitCoordinator-preview`. Versions from before a coordinator, or after a downgrade that removed both its feature and its properties, can be read. The exception is `managed-commit-dev`, which Delta Spark 3.2 listed as a reader feature, too: a version stays refused, even after a downgrade, while reading it takes a commit or checkpoint with that protocol.
 
 Counts and pruning bounds from the Delta log are off by default. Set `trust_log_stats => true` only when you trust the publisher’s counts and bounds. Inaccurate statistics can change query results.
 
