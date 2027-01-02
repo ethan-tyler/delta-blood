@@ -133,7 +133,8 @@ pub fn Delta.list(d: Delta, t: tabular.Table, want: scan.Demand, _pool: objstore
 
 priv fn scan_type(typ: delta.FieldType) -> tabular.Type {
     match typ {
-        .Nested => .Other, .Int => .Int, .Long => .Long, .Text => .Text, .Bool => .Bool, .Date => .Date,
+        .Struct { .. } | .Array { .. } | .Map { .. } => .Other,
+        .Int => .Int, .Long => .Long, .Text => .Text, .Bool => .Bool, .Date => .Date,
         .Timestamp => .TimestampTz, .TimestampNtz => .Timestamp,
         .Binary => .Binary, .Float => .Float, .Double => .Double,
         .Decimal { precision, scale } => .Decimal { precision: precision, scale: scale },
@@ -178,24 +179,45 @@ priv fn representations(typ: tabular.Type) -> Vec<tabular.ParquetType> {
     }
 }
 
+priv fn flatten(root: str, mut parts: Vec<tabular.Part>, mut next: i32, name: str, typ: delta.FieldType, required: bool) fails { scan.ScanError } {
+    if next == std.i32.MIN { fail unsupported(root, "too many nested fields") }
+    let at = parts.len()
+    let form: tabular.Form = match typ {
+        .Struct { .. } => .Struct, .Array { .. } => .List, .Map { .. } => .Map, _ => .Value,
+    }
+    parts.push(tabular.Part { name: name.clone(), form: form, required: required, typ: scan_type(typ), id: next })
+    next -= 1
+    match typ {
+        .Struct { fields } => {
+            for f in fields { flatten(root, mut parts, mut next, f.name, f.typ, !f.nullable)? }
+        },
+        .Array { element, contains_null } => flatten(root, mut parts, mut next, "element", element.view(), !contains_null)?,
+        .Map { key, value, value_contains_null } => {
+            flatten(root, mut parts, mut next, "key", key.view(), true)?
+            flatten(root, mut parts, mut next, "value", value.view(), !value_contains_null)?
+        },
+        _ => {},
+    }
+    parts[at].size = parts.len() - at
+}
+
 priv fn scan_snapshot(root: str, move snapshot: delta.Snapshot, trust_requested: bool, pool: objstore.Pool) -> scan.OpenTable<Delta>
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { scan.ScanError } {
     let logical: Vec<delta.Field> = snapshot.fields()
     let fields: Vec<tabular.Field> = []
     let next = tabular.PLAIN_ID - logical.len().to_i32()
-    let nested = logical.any(|field: delta.Field| -> bool { field.typ == .Nested })
+    let nested = false
     for i in 0..logical.len() {
         let f: view delta.Field = logical[i]
         let parts: Vec<tabular.Part> = []
-        for part in f.parts {
-            if next == std.i32.MIN { fail unsupported(root, "too many nested fields") }
-            let form: tabular.Form = match part.form { .Struct => .Struct, .Map => .Map, .List => .List, .Value => .Value }
-            parts.push(tabular.Part { name: part.name.clone(), form: form, required: !part.nullable, typ: scan_type(part.typ), size: part.size, id: next })
-            next -= 1
+        let typ = scan_type(f.typ)
+        if typ is .Other {
+            nested = true
+            flatten(root, mut parts, mut next, f.name, f.typ, !f.nullable)?
         }
         fields.push(tabular.Field {
             nested: move parts,
-            name: f.name.clone(), id: tabular.PLAIN_ID - i.to_i32(), typ: scan_type(f.typ),
+            name: f.name.clone(), id: tabular.PLAIN_ID - i.to_i32(), typ: typ,
             initial: .Null, required: !f.nullable,
         })
     }

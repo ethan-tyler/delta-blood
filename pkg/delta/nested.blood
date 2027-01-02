@@ -1,22 +1,4 @@
-/// Preorder schema. A part's size includes itself and all descendants.
 namespace delta
-
-@derive(Copy, Eq, Show)
-pub enum Form {
-    Struct
-    List
-    Map
-    Value
-}
-
-@derive(Eq, Show)
-pub struct Part {
-    pub name: str,
-    pub nullable: bool,
-    pub form: Form,
-    pub typ: FieldType = .Nested,
-    pub size: u64 = 1,
-}
 
 priv fn scalar_type(label: str, name: str) -> FieldType fails { Error } {
     match label {
@@ -27,38 +9,64 @@ priv fn scalar_type(label: str, name: str) -> FieldType fails { Error } {
     }
 }
 
-priv fn parse_part(mut parts: Vec<Part>, node: std.json.Cursor, name: str, nullable: bool, depth: u64) fails { Error, std.json.Bad } {
-    if depth > 32 || parts.len() >= 65536 { fail Error.Unsupported { what: "oversized nested Delta type" } }
-    let at = parts.len()
-    if node.kind()? == .Str {
-        parts.push(Part { name: name.clone(), nullable: nullable, form: .Value, typ: scalar_type(node.as_str()?, name)? })
-        return
+priv fn check_widening(f: std.json.Cursor, name: str, nested: bool) fails { Error, std.json.Bad } {
+    if f.get_field("metadata")? is .Some(meta) && meta.get_field("delta.typeChanges")? is .Some(_) {
+        fail refused("typeWidening", if nested { "nested type widening" } else { "Delta type widening on $name" })
     }
-    // A container at depth 32 would be the 33rd level.
+}
+
+priv fn parse_fields(move it: std.json.Cursor, mapped: bool, depth: u64, mut count: u64) -> Vec<Field> fails { Error, std.json.Bad } {
+    let fields: Vec<Field> = []
+    let names: Set<str> = Set.new()
+    let nested = depth > 0
+    while it.next_elem()? is .Some(f) {
+        unique_keys(f)?
+        let name = f.field("name")?.as_str()?
+        if name.len() == 0 || name.contains(".") || !names.insert(std.text.lower(name)) {
+            fail Error.Unsupported { what: if nested { "ambiguous nested Delta column $name" } else { "ambiguous Delta column $name" } }
+        }
+        // Nested fields check metadata and nullability before decoding their type.
+        if nested { check_widening(f, name, true)? }
+        let kind = f.field("type")?
+        let nullable = false
+        let typ = if !nested && kind.kind()? == .Str { scalar_type(kind.as_str()?, name)? } else {
+            if mapped { fail refused(MAPPING, "nested mapped Delta column $name") }
+            if !nested { count = 0 }
+            nullable = f.field("nullable")?.as_bool()?
+            parse_type(kind, name, depth, mut count)?
+        }
+        if !nested {
+            if fields.len() >= 65536 { fail Error.Unsupported { what: "over 65536 Delta fields" } }
+            check_widening(f, name, false)?
+        }
+        let mapping: Option<Mapping> = if mapped { .Some(mapping_of(f, name)?) } else { .None }
+        if !nested { nullable = f.field("nullable")?.as_bool()? }
+        fields.push(Field { name: move name, typ: move typ, nullable: nullable, mapping: move mapping })
+    }
+    if fields.len() == 0 { fail Error.Unsupported { what: if nested { "empty nested Delta struct" } else { "an empty Delta schema" } } }
+    fields
+}
+
+priv fn parse_type(node: std.json.Cursor, name: str, depth: u64, mut count: u64) -> FieldType fails { Error, std.json.Bad } {
+    if count >= 65536 { fail Error.Unsupported { what: "oversized nested Delta type" } }
+    count += 1
+    if node.kind()? == .Str { return scalar_type(node.as_str()?, name)? }
     if depth >= 32 { fail Error.Unsupported { what: "oversized nested Delta type" } }
     unique_keys(node)?
     let tag = node.field("type")?.as_str()?
-    let form: Form = match tag {
-        "struct" => .Struct, "array" => .List, "map" => .Map,
+    match tag {
+        "struct" => .Struct { fields: parse_fields(node.field("fields")?, false, depth + 1, mut count)? },
+        "array" => {
+            let element = node.field("elementType")?
+            let nullable = node.field("containsNull")?.as_bool()?
+            .Array { element: Box.new(parse_type(element, "element", depth + 1, mut count)?), contains_null: nullable }
+        },
+        "map" => {
+            let key = parse_type(node.field("keyType")?, "key", depth + 1, mut count)?
+            let value = node.field("valueType")?
+            let nullable = node.field("valueContainsNull")?.as_bool()?
+            .Map { key: Box.new(move key), value: Box.new(parse_type(value, "value", depth + 1, mut count)?), value_contains_null: nullable }
+        },
         _ => fail Error.Unsupported { what: "nested Delta type $tag" },
     }
-    parts.push(Part { name: name.clone(), nullable: nullable, form: form })
-    if form == .Struct {
-        let fields = node.field("fields")?
-        let names: Set<str> = Set.new()
-        while fields.next_elem()? is .Some(f) {
-            unique_keys(f)?
-            let child = f.field("name")?.as_str()?
-            if child.len() == 0 || child.contains(".") || !names.insert(std.text.lower(child)) { fail Error.Unsupported { what: "ambiguous nested Delta column $child" } }
-            if f.get_field("metadata")? is .Some(meta) && meta.get_field("delta.typeChanges")? is .Some(_) { fail refused("typeWidening", "nested type widening") }
-            parse_part(mut parts, f.field("type")?, child, f.field("nullable")?.as_bool()?, depth + 1)?
-        }
-        if names.len() == 0 { fail Error.Unsupported { what: "empty nested Delta struct" } }
-    } else if form == .List {
-        parse_part(mut parts, node.field("elementType")?, "element", node.field("containsNull")?.as_bool()?, depth + 1)?
-    } else {
-        parse_part(mut parts, node.field("keyType")?, "key", false, depth + 1)?
-        parse_part(mut parts, node.field("valueType")?, "value", node.field("valueContainsNull")?.as_bool()?, depth + 1)?
-    }
-    parts[at].size = parts.len() - at
 }

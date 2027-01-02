@@ -1,9 +1,11 @@
 /// Validate a Delta schema, its column mapping by name and its typed partition constants.
 namespace delta
 
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub enum FieldType {
-    Nested
+    Struct { fields: Vec<Field> }
+    Array { element: Box<FieldType>, contains_null: bool }
+    Map { key: Box<FieldType>, value: Box<FieldType>, value_contains_null: bool }
     Long
     Int
     Text
@@ -23,7 +25,6 @@ pub enum FieldType {
 pub struct Field {
     pub name: str,
     pub typ: FieldType,
-    pub parts: Vec<Part> = [],
     pub nullable: bool,
     /// Set exactly if the snapshot maps columns by name.
     pub mapping: Option<Mapping> = .None,
@@ -100,31 +101,8 @@ priv fn fields_in(schema: str) -> std.json.Cursor fails { std.json.Bad, Error } 
 /// `mapped` says that columns are mapped by name. Otherwise what fields say about a mapping has no meaning and isn't checked.
 /// That a mapping's names and ids are distinct is up to [[note_columns]], which has seen every schema before this does.
 priv fn schema_fields(schema: str, mapped: bool = false) -> Vec<Field> fails { std.json.Bad, Error } {
-    let it: std.json.Cursor = fields_in(schema)?
-    let fields: Vec<Field> = []
-    let names: Set<str> = Set.new()
-    while it.next_elem()? is .Some(f) {
-        unique_keys(f)?
-        let name: str = f.field("name")?.as_str()?
-        if name.len() == 0 || name.contains(".") || !names.insert(std.text.lower(name)) {
-            fail Error.Unsupported { what: "ambiguous Delta column $name" }
-        }
-        let kind: std.json.Cursor = f.field("type")?
-        let parts: Vec<Part> = []
-        let typ: FieldType = if kind.kind()? == .Str { scalar_type(kind.as_str()?, name)? } else {
-            if mapped { fail refused(MAPPING, "nested mapped Delta column $name") }
-            parse_part(mut parts, kind, name, f.field("nullable")?.as_bool()?, 0)?
-            .Nested
-        }
-        if fields.len() >= 65536 { fail Error.Unsupported { what: "over 65536 Delta fields" } }
-        if f.get_field("metadata")? is .Some(meta) && meta.get_field("delta.typeChanges")? is .Some(_) {
-            fail refused("typeWidening", "Delta type widening on $name")
-        }
-        let mapping: Option<Mapping> = if mapped { .Some(mapping_of(f, name)?) } else { .None }
-        fields.push(Field { name: move name, typ: typ, parts: move parts, nullable: f.field("nullable")?.as_bool()?, mapping: move mapping })
-    }
-    if fields.len() == 0 { fail Error.Unsupported { what: "an empty Delta schema" } }
-    fields
+    let count: u64 = 0
+    parse_fields(fields_in(schema)?, mapped, 0, mut count)?
 }
 
 /// The type `decimal(p,s)`, written as Spark does. Anything else, such as another spelling of it, is none.
@@ -182,7 +160,7 @@ priv fn check_no_ntz(schema: str) fails { std.json.Bad, Error } {
 
 /// Only enforce protocol requirements during replay. A later schema can drop
 /// fields whose storage type the reader cannot project. That includes a type that is
-/// nested too deeply: [[parse_part]] refuses it in the schema of the snapshot that is read.
+/// nested too deeply: [[parse_type]] refuses it in the schema of the snapshot that is read.
 priv fn check_nested_ntz(node: std.json.Cursor, depth: u64) fails { std.json.Bad, Error } {
     if depth > 32 { return }
     if node.kind()? == .Str {
@@ -284,7 +262,7 @@ priv fn parse_partition(s: str, typ: FieldType) -> Option<PartitionValue> {
         .Long => .Some(.Long((try std.text.parse_i64(s)).ok()?)),
         .Date => .Some(.Date(std.time.days_from_civil((try std.time.parse_date(s)).ok()?))),
         // [[snapshot_of]] refuses such a partition column.
-        .Decimal { .. } | .Timestamp | .TimestampNtz | .Binary | .Float | .Double | .Nested => .None,
+        .Decimal { .. } | .Timestamp | .TimestampNtz | .Binary | .Float | .Double | .Struct { .. } | .Array { .. } | .Map { .. } => .None,
     }
 }
 
@@ -302,7 +280,10 @@ priv fn snapshot_of(version: i64, image: Image) -> Snapshot fails { Error } {
             if cols.contains(i) { fail .Corrupt { what: "repeated Delta partition column $name" } }
             // Its values are text in the log, and nothing here has proved an exact reading of them.
             if fields[i].typ is .Decimal { .. } { fail .Unsupported { what: "the Delta partition column $name of a decimal type" } }
-            if fields[i].typ is .Timestamp | .TimestampNtz | .Binary | .Float | .Double | .Nested {
+            if fields[i].typ is .Struct { .. } | .Array { .. } | .Map { .. } {
+                fail .Unsupported { what: "the Delta partition column $name of type FieldType.Nested" }
+            }
+            if fields[i].typ is .Timestamp | .TimestampNtz | .Binary | .Float | .Double {
                 fail .Unsupported { what: "the Delta partition column $name of type ${fields[i].typ}" }
             }
             cols.push(i)
