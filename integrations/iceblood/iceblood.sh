@@ -222,6 +222,8 @@ run_tests() {
         say blood test -k delta.
         # The patch touches the transport.
         say blood test pkg/objstore/faults_tests.blood
+        # And what a scan does with restricted Parquet types.
+        say blood test pkg/scan/parquet_types_tests.blood
     fi
     for engine in engine-1 engine-2; do
         if in_part "$engine"; then engine_tests "$engine"; fi

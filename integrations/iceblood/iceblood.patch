@@ -10,7 +10,7 @@ index bf5a038..e4c61ce 100644
 +    lake.list_sources(b, tables, pool, j.limits.scan.takes(.Skip)) catch { e => fail located(j.text, e) }
      (Prepared { statement: move b, tables: move tables, remotes: move remotes }, move m)
  }
- 
+
 diff --git a/pkg/engine/attached.blood b/pkg/engine/attached.blood
 index 2597220..d486560 100644
 --- a/pkg/engine/attached.blood
@@ -41,7 +41,7 @@ index b187bcc..a7f7e23 100644
 +    lake.list_sources(p.statement, p.tables, pool, j.limits.scan.takes(.Skip)) catch { e => fail located(j.text, e) }
      p
  }
- 
+
 diff --git a/pkg/engine/constraints.blood b/pkg/engine/constraints.blood
 index 1b0c85f..e3a762d 100644
 --- a/pkg/engine/constraints.blood
@@ -100,7 +100,7 @@ index bc7a9fb..bdf22bf 100644
      }
 -    lake.list_sources(p.statement, p.tables, pool) catch { e => fail located(j.text, e) }
 +    lake.list_sources(p.statement, p.tables, pool, j.limits.scan.takes(.Skip)) catch { e => fail located(j.text, e) }
- 
+
      // Stream rows to new Parquet files under `--memory`.
      let shape: Layout = layout_of(storage)?
 diff --git a/pkg/engine/package.blood b/pkg/engine/package.blood
@@ -140,7 +140,7 @@ index a00d494..481e373 100644
 +    if resolve { lake.list_sources(p.statement, p.tables, pool, opt.takes(.Skip)) catch { e => fail located(text, e) } }
      p
  }
- 
+
 @@ -1025,7 +1025,7 @@ priv fn Prepared.run_heeding(p: Prepared, mut cache: Option<Box<JoinCache>>, poo
      defer pool.trace.end(run)
      let from: Since = if measure || run > 0 { Since { ns: profile_now(), net: pool.stats() } } else { Since {} }
@@ -161,7 +161,7 @@ index 0593986..bd36018 100644
 +    Delta(delta_iceblood.Delta)
      DuckLake(ducklake.DuckLake)
  }
- 
+
 @@ -17,6 +18,7 @@ pub enum Source {
  @derive(Copy, Eq)
  priv enum SourceKind {
@@ -169,7 +169,7 @@ index 0593986..bd36018 100644
 +    Delta
      DuckLake
  }
- 
+
 @@ -24,7 +26,7 @@ priv enum SourceKind {
  /// catalog.
  priv fn has_folders(kind: SourceKind) -> bool {
@@ -250,7 +250,7 @@ index 0593986..bd36018 100644
  }
 @@ -267,9 +281,9 @@ priv fn KeptSources.drop(mut k: KeptSources, i: u64) {
  }
- 
+
  /// What the scans of table `t`, which isn't an Iceberg table, need from its source, and the name under which its files are kept.
 -priv fn source_demand(t: TableInfo, r: SourceRef, w: Wants) -> (scan.Demand, iceberg.ListingKey) {
 +priv fn source_demand(t: TableInfo, r: SourceRef, w: Wants, skip: bool) -> (scan.Demand, iceberg.ListingKey) {
@@ -261,7 +261,7 @@ index 0593986..bd36018 100644
      for ps in scans { for p in ps { for id in p.fields() { if !ids.contains(id) { ids.push(id) } } } }
      let key: iceberg.ListingKey = iceberg.ListingKey.numbered(t.table, r.number, ids, scans)
 @@ -278,7 +292,7 @@ priv fn source_demand(t: TableInfo, r: SourceRef, w: Wants) -> (scan.Demand, ice
- 
+
  /// Lists the files of the tables of `s` that aren't Iceberg tables, for [[source_stats]] to find in [[objstore.Pool.listings]]. Those that
  /// an earlier statement listed for the same filters are there already.
 -pub fn Lake.list_sources(lake: Lake, s: Statement, tables: Vec<TableInfo>, pool: objstore.Pool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
@@ -280,7 +280,7 @@ index 0593986..bd36018 100644
              if x.number != r.number { continue }
 @@ -311,8 +325,8 @@ priv fn listed_again(t: tabular.Table, r: SourceRef, want: scan.Demand, pool: ob
  }
- 
+
  /// The files of table `t`, which isn't an Iceberg table, for the scans of `w`, see [[file_stats]].
 -priv fn source_stats(t: TableInfo, r: SourceRef, w: Wants, told: Telling, pool: objstore.Pool) -> TableStats needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
 -    let (want, key) = source_demand(t, r, w)
@@ -316,7 +316,7 @@ index c8de5ff..9e33b16 100644
 --- a/pkg/iceberg/listings.blood
 +++ b/pkg/iceberg/listings.blood
 @@ -226,7 +226,7 @@ pub fn Listings.give(l: Listings, move key: ListingKey, move files: Vec<tabular.
- 
+
  /// About what an entry takes in memory.
  priv fn room_of(e: tabular.Entry) -> u64 {
 -    let n: u64 = 384 + e.url.len() + 40 * e.partition.len() + 16 * e.sizes.len()
@@ -336,7 +336,7 @@ index c4118fe..537aa89 100644
 +    Misplace
 +    AwsChunked
  }
- 
+
  priv struct Ask {
 @@ -181,7 +184,9 @@ priv fn Fake.answer(mut s: Fake, i: u64, text: str, now: u64) -> bool needs { st
      let h: str = "HTTP/1.1 $status Whatever\r\nContent-Length: ${body.len()}\r\n"
@@ -465,7 +465,7 @@ index c42c789..9259078 100644
      priv gzip: bool,
 +    priv aws_chunked: bool = false,
  }
- 
+
  priv const NO_LENGTH: u64 = 0xffff_ffff_ffff_ffff
 @@ -151,10 +152,10 @@ priv fn parse_head(rx: [u8]) -> Option<Head> fails { BadHead } {
              h.chunked = true
@@ -498,7 +498,7 @@ index fc5a07b..5f058ac 100644
 @@ -207,6 +207,18 @@ pub fn Pool.shelf(p: Pool, at: str, beside: bool = false) -> Shelf needs { objst
      Shelf { base: if azure { base[0..base.len() - 1].clone() } else { move base }, ask: move ask, azure: azure }
  }
- 
+
 +/// A bounded Blob GET with the same grant and endpoint as the object's listing.
 +/// Azure's HEAD has no bytes, and a Delta commit needs the response ETag as well as its body.
 +pub fn Pool.blob_get(p: Pool, at: str, most: u64) -> Request needs { objstore.Host, std.sys.Fs } fails { StoreError } {
@@ -540,7 +540,7 @@ index f4b0cdf..fb9d372 100644
 @@ -1980,9 +1983,21 @@ priv fn calling(l: Loop, c: u64) -> bool {
      match l.conns[c].job { .Some(p) => p.want == .Call, .None => false }
  }
- 
+
 +/// The longest body that the call on `c` takes.
 +priv fn most_of(l: Loop, c: u64) -> u64 {
 +    match l.conns[c].job { .Some(p) => (match l.groups[p.group] { .Some(g) => (match g.call { .Some(r) => if r.most > 0 { r.most } else { NO_LENGTH }, .None => NO_LENGTH }), .None => NO_LENGTH }), .None => NO_LENGTH }
@@ -571,7 +571,7 @@ index f4b0cdf..fb9d372 100644
 @@ -2055,6 +2070,18 @@ priv fn total_of(raw: [u8], head: Head) -> Option<u64> {
      (try std.text.parse_u64(said[slash + 1..said.len()])).ok()
  }
- 
+
 +/// Whether an answer to a request for the end of an object says that it has just that, up to the last byte, or all of it.
 +priv fn is_end(raw: [u8], head: Head) -> bool {
 +    let .Some(total) = total_of(raw, head) else { return false }
@@ -607,7 +607,7 @@ index ff150ab..96b1a36 100644
 @@ -39,8 +39,9 @@ priv fn physical_name(names: Map<i32, str>, id: i32, field: str) -> str fails {
      name
  }
- 
+
 -/// Raw names, before plain files disambiguate duplicates or fold case.
 -priv fn exact_index(schema: Vec<parquet.SchemaElement>, es: Vec<Element>) -> Map<str, Option<u64>> {
 +/// Raw names, before plain files disambiguate duplicates or fold case. With `fold`, also the names in lower case
@@ -629,7 +629,7 @@ index ff150ab..96b1a36 100644
          }
      }
 @@ -56,7 +62,12 @@ priv fn exact_index(schema: Vec<parquet.SchemaElement>, es: Vec<Element>) -> Map
- 
+
  priv fn exact_child(index: Map<str, Option<u64>>, parent: u64, name: str) -> Result<Option<u64>, str> {
      match index.lookup("$parent:$name") {
 -        .None => .Ok(.None),
@@ -664,7 +664,7 @@ index b7b35a6..0d60a8f 100644
 --- a/pkg/scan/nested.blood
 +++ b/pkg/scan/nested.blood
 @@ -169,10 +169,19 @@ priv fn children_of(es: Vec<Element>, i: u64) -> Vec<u64> {
- 
+
  /// The child of element `e` that is part `p`, by id, or by name in a file without ids.
  priv fn child_named(schema: Vec<parquet.SchemaElement>, es: Vec<Element>, e: u64, p: tabular.Part, ids: bool) -> Option<u64> {
 -    for k in children_of(es, e) {
@@ -684,7 +684,7 @@ index b7b35a6..0d60a8f 100644
 +    if !p.mapped && p.id <= tabular.PLAIN_ID { for k in children { if std.text.eq_ignore_ascii_case(schema[k].name, p.name) { return .Some(k) } } }
      .None
  }
- 
+
 @@ -250,6 +259,7 @@ priv fn place_part(
      let p: view tabular.Part = parts[i]
      if n.exact && p.form == .Value && found is .Some(k) && schema[k].logical == .Null { n.nulls.push(n.from + n.before[i]) }
@@ -704,26 +704,30 @@ index b7b35a6..0d60a8f 100644
              for part in tabular.parts_of(parts, i) {
                  place_part(schema, es, parts, part, if k < kids.len() { .Some(kids[k]) } else { .None }, r, ids, mut n, mut leaves, index)
 diff --git a/pkg/scan/parquet_types.blood b/pkg/scan/parquet_types.blood
-index 76500d4..7c470c8 100644
+index 76500d4..0a88d07 100644
 --- a/pkg/scan/parquet_types.blood
 +++ b/pkg/scan/parquet_types.blood
-@@ -13,6 +13,27 @@ priv fn accepts_leaf(a: tabular.ParquetType, e: parquet.SchemaElement) -> bool {
+@@ -13,6 +13,31 @@ priv fn accepts_leaf(a: tabular.ParquetType, e: parquet.SchemaElement) -> bool {
      }
  }
- 
-+/// That the values of column `c` at leaf `k` mean what they say, going by all row groups, whichever a filter leaves. See [[delta.is_old_calendar]].
+
++/// A bound as the footer has it, which `st` may not have kept.
++priv fn stored_bound(st: parquet.Statistics, kept: bool, exact: Option<bool>, bytes: [u8], t: parquet.PhysicalType) -> delta.Bound {
++    if !st.bounded { return .Missing }
++    if kept && exact != .Some(false) && parquet.int_bound(bytes, t) is .Some(v) { .At { value: v } } else { .Unusable }
++}
++
++/// That the values of column `c` at leaf `k` mean what they say, going by all row groups, whichever a filter leaves.
 +priv fn check_calendar(meta: parquet.FileMetaData, df: DataFile, k: u64, c: Column, m: delta.Moment) fails { ScanError } {
 +    // The levels of a leaf have no dates.
-+    if c.levels || !delta.is_old_calendar([(e.key.clone(), e.value.clone()) for e in meta.key_value_metadata if e.key == delta.SPARK_VERSION_KEY || e.key == delta.LEGACY_DATETIME_KEY]) { return }
++    if c.levels || !meta.spark_keys.is_old_calendar() { return }
 +    let safe: bool = meta.row_groups.all(|g: parquet.RowGroup| -> bool {
-+        let facts = delta.ChunkFacts { rows: g.num_rows, values: -1 }
-+        if g.columns[k].meta_data is .Some(chunk) {
-+            facts.values = chunk.num_values
-+            if chunk.statistics is .Some(st) {
-+                facts.nulls = st.null_count
-+                if st.has_min_value && st.is_min_value_exact != .Some(false) { facts.min = parquet.int_bound(st.min_value, chunk.phys_type) }
-+                if st.has_max_value && st.is_max_value_exact != .Some(false) { facts.max = parquet.int_bound(st.max_value, chunk.phys_type) }
-+            }
++        let .Some(chunk) = g.columns[k].meta_data else { return false }
++        let facts = delta.ChunkFacts { rows: g.num_rows, values: chunk.num_values }
++        if chunk.statistics is .Some(st) {
++            facts.nulls = st.null_count
++            facts.min = stored_bound(st, st.has_min_value, st.is_min_value_exact, st.min_value, chunk.phys_type)
++            facts.max = stored_bound(st, st.has_max_value, st.is_max_value_exact, st.max_value, chunk.phys_type)
 +        }
 +        facts.same_in_both(m)
 +    })
@@ -735,7 +739,7 @@ index 76500d4..7c470c8 100644
  priv fn check_parquet_types(meta: parquet.FileMetaData, df: DataFile, l: Layout, spec: ScanSpec) fails { ScanError } {
      let leaves: Vec<u64> = [i for i in 0..meta.schema.len() if meta.schema[i].phys_type is .Some(_)]
      for (c, allowed) in spec.parquet_types {
-@@ -20,7 +41,14 @@ priv fn check_parquet_types(meta: parquet.FileMetaData, df: DataFile, l: Layout,
+@@ -20,7 +45,14 @@ priv fn check_parquet_types(meta: parquet.FileMetaData, df: DataFile, l: Layout,
          if is_borrowed(l.nests, spec, c) { continue }
          let col: view Column = spec.columns[c]
          let e: view parquet.SchemaElement = meta.schema[leaves[k]]
@@ -751,7 +755,7 @@ index 76500d4..7c470c8 100644
          let detail: str = match e.logical {
              .Decimal => "(${e.precision ?? 0}, ${e.scale ?? 0})",
              .Timestamp { .. } | .Time => " ${e.unit}",
-@@ -55,6 +83,7 @@ priv fn resolve_roots(meta: parquet.FileMetaData, df: DataFile, spec: ScanSpec,
+@@ -55,6 +87,7 @@ priv fn resolve_roots(meta: parquet.FileMetaData, df: DataFile, spec: ScanSpec,
              .Some(.Some(k)) => {
                  if meta.schema[k].phys_type is .None { return .Some((c, "is a group")) }
                  if es[k].rep > 0 { return .Some((c, "is repeated")) }
@@ -1005,7 +1009,7 @@ index 7c55a88..8ff4848 100644
      pub ranges: Vec<IntRange>,
      pub members: Vec<Members> = [],
 @@ -843,6 +845,8 @@ priv const TAIL: u64 = 262_144
- 
+
  @derive(Copy, Eq)
  pub struct ScanOptions {
 +    /// Single-file metadata replay needs one sink and one unit in flight, even on a shared pool.
@@ -1014,7 +1018,7 @@ index 7c55a88..8ff4848 100644
      /// Bytes of fetched data that may wait in memory.
      pub memory: u64 = 536_870_912,
 diff --git a/pkg/scan/table.blood b/pkg/scan/table.blood
-index 3ebc9fa..bd0dd27 100644
+index 3ebc9fa..eb40d1b 100644
 --- a/pkg/scan/table.blood
 +++ b/pkg/scan/table.blood
 @@ -478,6 +478,7 @@ priv fn bind(move given: ScanSpec, t: tabular.Table) -> ScanSpec fails { ScanErr
@@ -1025,6 +1029,15 @@ index 3ebc9fa..bd0dd27 100644
      out.parquet_types = []
      if t.parquet_types.len() > 0 {
          let rules: Map<i32, u64> = Map.new()
+@@ -493,6 +494,8 @@ priv fn bind(move given: ScanSpec, t: tabular.Table) -> ScanSpec fails { ScanErr
+                     fail .Column { name: col.name.clone(), why: "needs a plain top-level field without aliases for strict root matching" }
+                 }
+                 out.parquet_types.push((c, t.parquet_types[i].1.clone()))
++                // Bounds don't tell which groups are complete before the calendar is checked.
++                if out.parted == .Some(c) && t.is_dated(col.field_id) { out.parted = .None }
+             }
+         }
+     }
 diff --git a/pkg/scan/unit.blood b/pkg/scan/unit.blood
 index 84a35e1..674299b 100644
 --- a/pkg/scan/unit.blood
@@ -1051,56 +1064,126 @@ index e024e45..9f79df4 100644
      /// What iceblood holds its own writes to: keys and conditions.
      pub rules: Vec<Rule> = [],
      /// Indexes for lookups by value, in the order of their names.
+diff --git a/pkg/engine/one_scan.blood b/pkg/engine/one_scan.blood
+index 5f8ae29..45dbc66 100644
+--- a/pkg/engine/one_scan.blood
++++ b/pkg/engine/one_scan.blood
+@@ -217,7 +217,7 @@ priv fn rows_with_key(r: Runner, p: Plan, pool: objstore.Pool) -> Option<u64> ne
+     let d: ScanDraft = draft_scan(t, table, ids, fields, extra, filter, r.columns, mut rest)
+     let at: u64 = scan_col_for(d, agg.keys[0].1.v.to_u64())?
+     let c: view scan.Column = d.spec.columns[at]
+-    if c.kind != .Int || c.wide || d.spec.is_made(at) || c.nested.len() > 0 { return .None }
++    if c.kind != .Int || c.wide || d.spec.is_made(at) || c.nested.len() > 0 || t.is_dated(c.field_id) { return .None }
+     let files: Vec<tabular.Entry> = scan.files_for(t, d.spec, r.stats[table].files, r.stats[table].scans)
+     if files.len() == 0 || files.len() > MOST_LOOKED_AT { return .None }
+     // What is wrong with a file comes up when it is read.
 diff --git a/pkg/engine/sort_elim.blood b/pkg/engine/sort_elim.blood
-index d6ed795..728e21e 100644
+index d6ed795..c089545 100644
 --- a/pkg/engine/sort_elim.blood
 +++ b/pkg/engine/sort_elim.blood
-@@ -80,6 +80,8 @@ priv fn in_file_order(mut r: Runner, p: Pipe, ids: Vec<u64>, asked: Vec<exec.Sor
+@@ -80,6 +80,7 @@ priv fn in_file_order(mut r: Runner, p: Pipe, ids: Vec<u64>, asked: Vec<exec.Sor
          let .Some(fi) = field_index_by_id(t, sc.field_id) else { return .None }
          let f: tabular.Field = t.fields[fi].clone()
          if f.physical.len() > 0 || !sortable_field_type(f.typ) { return .None }
-+        // The order of stored dates says nothing until the scan has checked their calendar.
-+        if t.parquet_types.any(|r: (i32, Vec<tabular.ParquetType>)| -> bool { r.0 == f.id && r.1.any(|a: tabular.ParquetType| -> bool { a.dated }) }) { return .None }
++        if t.is_dated(f.id) { return .None }
          key_cols.push(ci)
          key_fields.push(f.clone())
          let kc: scan.Column = move sc
 diff --git a/pkg/parquet/meta.blood b/pkg/parquet/meta.blood
-index 07932e7..398f2af 100644
+index 07932e7..a03c413 100644
 --- a/pkg/parquet/meta.blood
 +++ b/pkg/parquet/meta.blood
-@@ -600,6 +600,15 @@ priv fn decode_geo_statistics(data: [u8], mut cur: ThriftCursor, depth: u64) ->
+@@ -261,6 +261,8 @@ pub struct Statistics {
+     pub is_max_value_exact: Option<bool>,
+     /// How many values are NaN, which bounds leave out. Only recent writers say.
+     pub nan_count: Option<i64> = .None,
++    /// Whether the file has any bound, even one that isn't kept here.
++    pub bounded: bool = false,
+ }
+
+ pub fn Statistics.empty() -> Statistics {
+@@ -460,6 +462,8 @@ pub struct FileMetaData {
+     pub bounds: Vec<Bounding> = [],
+     /// Encryption parameters when the file uses Parquet Modular Encryption (`PARE`).
+     pub crypto: Option<FileCrypto> = .None,
++    /// What its key-value metadata says about the calendar of dates, also where the pairs themselves are left out.
++    pub spark_keys: delta.SparkKeys = delta.SparkKeys {},
+ }
+
+ /// Parquet `DataPageHeader` (V1).
+@@ -548,6 +552,7 @@ priv fn decode_statistics(data: [u8], mut cur: ThriftCursor, depth: u64, whole:
+         if fh.wire_type == CT_STOP {
+             return st
+         }
++        if fh.field_id == 1 || fh.field_id == 2 || fh.field_id == 5 || fh.field_id == 6 { st.bounded = true }
+         if whole && fh.field_id == 1 && fh.wire_type == CT_BINARY {
+             st.legacy_max = thrift_read_bytes(data, mut cur)?
+             st.has_legacy_max = true
+@@ -600,6 +605,18 @@ priv fn decode_geo_statistics(data: [u8], mut cur: ThriftCursor, depth: u64) ->
      .Some((sides[0]?, sides[1]?, sides[2]?, sides[3]?))
  }
- 
-+/// The key of an entry that says which calendar Spark wrote dates in, see [[delta.is_old_calendar]]. A string in field 1 comes first.
-+priv fn spark_key(entry: [u8]) -> Option<str> {
-+    for key in ["org.apache.spark.version", "org.apache.spark.legacyDateTime"] {
-+        let n: u64 = key.len()
-+        if entry.len() > n + 2 && entry[0] == 0x18 && entry[1].to_u64() == n && std.bytes.eq(entry[2..n + 2], std.bytes.of_str(key)) { return .Some(key.clone()) }
+
++/// Tells `to` of the key-value pair at `cur`. It goes by field ids, as a writer may put the value first or spell the ids out.
++priv fn note_spark_keys(data: [u8], mut cur: ThriftCursor, mut to: delta.SparkKeys) fails { Error } {
++    let (key, value): ((u64, u64), (u64, u64)) = ((0, 0), (0, 0))
++    let last_id: i16 = 0
++    loop {
++        let fh = thrift_read_field_header(data, mut cur, mut last_id)?
++        if fh.wire_type == CT_STOP { break }
++        if fh.field_id == 1 && fh.wire_type == CT_BINARY { key = thrift_read_binary_range(data, mut cur)? } else if fh.field_id == 2 && fh.wire_type == CT_BINARY { value = thrift_read_binary_range(data, mut cur)? } else { thrift_skip_field(data, mut cur, fh.wire_type, 2)? }
 +    }
-+    .None
++    to.note(data[key.0..key.0 + key.1], data[value.0..value.0 + value.1])
 +}
 +
  priv fn decode_key_value(data: [u8], mut cur: ThriftCursor, depth: u64) -> KeyValue fails { Error } {
      if depth > MAX_THRIFT_DEPTH {
          fail .DepthLimit
-@@ -1286,7 +1295,7 @@ priv struct Extent {
-     priv whole: bool = false,
-     /// Whether to ask which columns are wanted once the schema is known.
-     priv chooses: bool = false,
--    /// Whether to leave the key-value metadata out, except GeoParquet's.
-+    /// Whether to leave the key-value metadata out, except GeoParquet's and [[spark_key]]'s.
-     priv skip_kv: bool = false,
- }
- 
-@@ -1469,6 +1478,7 @@ priv fn parse_choosing_in(footer_bytes: [u8], extent: Extent, choose: |FileMetaD
-                     let at: ThriftCursor = cur
-                     thrift_skip_struct(footer_bytes, mut cur, 1)?
-                     if cur.pos - at.pos > 5 && std.bytes.eq(footer_bytes[at.pos..at.pos + 5], GEO_ENTRY) { kv.push(decode_key_value(footer_bytes, mut at, 1)?) }
-+                    if spark_key(footer_bytes[at.pos..cur.pos]) is .Some(key) { kv.push((try decode_key_value(footer_bytes, mut at, 1)).ok() ?? KeyValue { key: move key, value: .None }) }
-                 }
-                 continue
+@@ -1367,6 +1384,7 @@ priv fn parse_choosing_in(footer_bytes: [u8], extent: Extent, choose: |FileMetaD
+     let has_row_groups: bool = false
+     let kv: Vec<KeyValue> = Vec.new()
+     let has_kv: bool = false
++    let spark_keys = delta.SparkKeys {}
+     let col_orders: Vec<bool> = Vec.new()
+     let has_col_orders: bool = false
+     let created_by: Option<str> = .None
+@@ -1464,6 +1482,8 @@ priv fn parse_choosing_in(footer_bytes: [u8], extent: Extent, choose: |FileMetaD
+             if cnt > MAX_KV_METADATA - kv.len() {
+                 fail .SizeLimit { what: "key-value metadata entries", size: cnt, most: MAX_KV_METADATA }
              }
++            let pairs: ThriftCursor = cur
++            for _ in 0..cnt { note_spark_keys(footer_bytes, mut pairs, mut spark_keys)? }
+             if x.skip_kv {
+                 for _ in 0..cnt {
+                     let at: ThriftCursor = cur
+@@ -1546,6 +1566,7 @@ priv fn parse_choosing_in(footer_bytes: [u8], extent: Extent, choose: |FileMetaD
+         num_rows: num_rows,
+         row_groups: move row_groups,
+         key_value_metadata: move kv,
++        spark_keys: spark_keys,
+         geo_fault: move fault,
+         bounds: move bounds,
+         counts_nulls: counts_nulls(created_by ?? ""),
+@@ -1580,7 +1601,7 @@ priv fn drop_time_bounds(schema: Vec<SchemaElement>, mut row_groups: Vec<RowGrou
+             for g in mut row_groups {
+                 if g.columns[leaf].meta_data is .Some(m) && m.statistics is .Some(had) {
+                     let kept: ColumnMetaData = m.clone()
+-                    kept.statistics = .Some(Statistics { null_count: had.null_count, distinct_count: had.distinct_count, ..Statistics.empty() })
++                    kept.statistics = .Some(Statistics { null_count: had.null_count, distinct_count: had.distinct_count, bounded: had.bounded, ..Statistics.empty() })
+                     g.columns[leaf].meta_data = .Some(move kept)
+                 }
+             }
+diff --git a/pkg/parquet/package.blood b/pkg/parquet/package.blood
+index f858ac2..0494318 100644
+--- a/pkg/parquet/package.blood
++++ b/pkg/parquet/package.blood
+@@ -7,6 +7,7 @@ Package {
+     test_caps: [.Scheduler, .Fs, .Env]
+     deps: [
+         Dep { name: "pages", source: .Path { path: "../pages" } }
++        Dep { name: "delta", source: .Path { path: "../delta" } }
+         Dep { name: "brotli", source: .Blood }, Dep { name: "json", source: .Path { path: "../json" } }, Dep { name: "lz4", source: .Path { path: "../lz4" } }, Dep { name: "zstd", source: .Path { path: "../zstd" } }]
+     batches: [
+         Batch { name: "parquet", include: ["pkg/parquet/*.blood"], exclude: ["pkg/parquet/*_tests.blood"] }
 diff --git a/pkg/scan/package.blood b/pkg/scan/package.blood
 index a6ca2bf..728457d 100644
 --- a/pkg/scan/package.blood
@@ -1113,6 +1196,24 @@ index a6ca2bf..728457d 100644
          Dep { name: "avro", source: .Path { path: "../avro" } }
          Dep { name: "json", source: .Path { path: "../json" } }
          Dep { name: "csv", source: .Path { path: "../csv" } }
+diff --git a/pkg/scan/parquet_types_tests.blood b/pkg/scan/parquet_types_tests.blood
+index 21075ea..59fbdfe 100644
+--- a/pkg/scan/parquet_types_tests.blood
++++ b/pkg/scan/parquet_types_tests.blood
+@@ -293,3 +293,13 @@ test "strict primitive roots distinguish absent fields from ambiguous names, gro
+         if !ok { assert !e.counted && e.bounds.len() == 0 }
+     }
+ }
++
++test "bounds tell which groups are complete, but not by dates whose calendar isn't checked yet" {
++    let date = tabular.ParquetType { physical: .Int32, logical: .Date }
++    for (typ, allowed, told) in [(tabular.Type.Date, [tabular.ParquetType { dated: true, ..date.clone() }], false), (.Date, [date.clone()], true), (.Int, [tabular.ParquetType { physical: .Int32 }], true), (.Date, [], true)] {
++        let t = restricted_table(typ, allowed)
++        if allowed.len() == 0 { t.parquet_types = [] }
++        let c = Column { name: "i", field_id: tabular.PLAIN_ID, kind: .Int, unit: unit_of(typ) }
++        assert bind(ScanSpec { columns: [move c], ranges: [], parted: .Some(0) }, t)?.parted == if told { .Some(0) } else { .None }
++    }
++}
 diff --git a/pkg/scan/plain.blood b/pkg/scan/plain.blood
 index e651d48..93ef8b8 100644
 --- a/pkg/scan/plain.blood
@@ -1131,13 +1232,16 @@ index e651d48..93ef8b8 100644
      FooterPlan { of: move of, spec: move spec, fields: move fields }
  }
 diff --git a/pkg/tabular/parquet_types.blood b/pkg/tabular/parquet_types.blood
-index dbb069a..cda5329 100644
+index dbb069a..b037948 100644
 --- a/pkg/tabular/parquet_types.blood
 +++ b/pkg/tabular/parquet_types.blood
-@@ -14,4 +14,6 @@ pub struct ParquetType {
+@@ -14,4 +14,9 @@ pub struct ParquetType {
      /// Optional restriction on FIXED_LEN_BYTE_ARRAY.
      pub length: Option<i32> = .None,
      pub unsigned: bool = false,
 +    /// Refuse a file in which Spark's old calendar gives the column's values another meaning.
 +    pub dated: bool = false,
  }
++
++/// Whether stored values of field `id` say nothing until a scan has checked their calendar.
++pub fn Table.is_dated(t: Table, id: i32) -> bool { t.parquet_types.any(|r: (i32, Vec<ParquetType>)| -> bool { r.0 == id && r.1.any(|a: ParquetType| -> bool { a.dated }) }) }

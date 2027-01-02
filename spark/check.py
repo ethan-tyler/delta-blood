@@ -610,6 +610,36 @@ def edit_footers(table, old, new):
         path.with_name(f".{path.name}.crc").unlink(missing_ok=True)
 
 
+def rewrite_footers(spark, table, change):
+    """Have `change` make another footer of each, maybe of another length. It is the last part of a file, so nothing else moves."""
+    (path,) = data_files(table)
+    data = path.read_bytes()
+    start = len(data) - 8 - int.from_bytes(data[-8:-4], "little")
+    footer = change(data[start:-8])
+    assert footer != data[start:-8]
+    path.write_bytes(data[:start] + footer + len(footer).to_bytes(4, "little") + b"PAR1")
+    path.with_name(f".{path.name}.crc").unlink(missing_ok=True)
+    rewrite_adds(spark, table, lambda add: [{**add, "size": path.stat().st_size}])
+
+
+def varint(n):
+    out = b""
+    while n > 127:
+        out, n = out + bytes([n & 127 | 128]), n >> 7
+    return out + bytes([n])
+
+
+def pair(key, value, form="usual"):
+    """A Thrift KeyValue. Field headers have the step from the field before, or 0 and then the field's id as a zigzag number."""
+    k, v = varint(len(key)) + key, varint(len(value)) + value
+    return {"usual": b"\x18" + k + b"\x18" + v, "value first": b"\x28" + v + b"\x08\x02" + k, "ids": b"\x08\x02" + k + b"\x08\x04" + v}[form] + b"\x00"
+
+
+def replaced(footer, old, new):
+    assert footer.count(old) == 1, old
+    return footer.replace(old, new)
+
+
 def made_by_spark_2(table, legacy=False):
     # A compact Thrift string: field 2, five bytes.
     edit_footers(table, VERSION_KEY + b"\x18\x054.1.1", VERSION_KEY + b"\x18\x052.4.8")
@@ -646,11 +676,14 @@ class Moments:
     def __init__(self, spark, binary, table):
         self.spark, self.binary, self.table = spark, binary, table
 
+    def sources(self, sql, trusts=(False, True)):
+        # Spark's own subscripts count from 0 and fail on an empty list.
+        sql = re.sub(r"get\((.+?), 0\)", r"\1[1]", sql)
+        return [sql.replace("FROM t", f"FROM {scan(self.table, 'latest', trust)} t") for trust in trusts]
+
     def each(self, queries, run, trusts=(False, True)):
         answers = [self.spark.sql(q.replace("FROM t", f"FROM delta.`{self.table}` t")).toArrow() for q in queries]
-        # Spark's own subscripts count from 0 and fail on an empty list.
-        jobs = [(re.sub(r"get\((.+?), 0\)", r"\1[1]", q).replace("FROM t", f"FROM {scan(self.table, 'latest', trust)} t"), answer)
-                for q, answer in zip(queries, answers) for trust in trusts]
+        jobs = [(mine, answer) for q, answer in zip(queries, answers) for mine in self.sources(q, trusts)]
 
         def attempt(job):
             try:
@@ -815,6 +848,96 @@ def group_statistics(spark, binary, tmp):
         t.refused(*queries) if mode == "LEGACY" else t.same(*queries)
 
 
+def crafted_footers(spark, binary, tmp):
+    """Valid footers that no Spark writes, and contradictory ones."""
+    version, old_version, legacy = pair(VERSION_KEY, b"4.1.1"), pair(VERSION_KEY, b"2.4.8"), pair(LEGACY_KEY, b"")
+    row_metadata = b"org.apache.spark.sql.parquet.row.metadata"
+
+    def doubled(footer):
+        # Another version in place of a pair that Spark can do without.
+        at = footer.index(pair(row_metadata, b"")[:-2])
+        schema = footer[footer.index(b"{", at):footer.index(b"}]}", at) + 3]
+        return replaced(footer, pair(row_metadata, schema), old_version)
+
+    cases = {
+        **{f"version-{form}": ("CORRECTED", lambda f, form=form: replaced(f, version, pair(VERSION_KEY, b"2.4.8", form))) for form in ("value first", "ids")},
+        **{f"legacy-{form}": ("LEGACY", lambda f, form=form: replaced(f, legacy, pair(LEGACY_KEY, b"", form))) for form in ("value first", "ids")},
+        "not-text": ("CORRECTED", lambda f: replaced(f, version, pair(VERSION_KEY, b"3.5\xff\xfe"))),
+        "two-versions": ("CORRECTED", doubled),
+        "long-version": ("CORRECTED", lambda f: replaced(f, version, pair(VERSION_KEY, b"2.4.8" + b"x" * 100_000))),
+    }
+    for name, (mode, change) in cases.items():
+        table = tmp / f"crafted-{name.replace(' ', '-')}"
+        write_moments(spark, table, mode, flat_moments(*OLD))
+        rewrite_footers(spark, table, change)
+        t = Moments(spark, binary, table)
+        t.same("SELECT id, n FROM t")
+        t.refused("SELECT d FROM t", "SELECT count(*) AS n FROM t WHERE d = DATE'1500-01-01'", column="d")
+        t.refused("SELECT t.t AS v FROM t", "SELECT count(*) AS n FROM t WHERE t.t = TIMESTAMP'1500-01-01 00:00:00+00:00'", column="t")
+
+    # All four dates are said to be null, beside bounds that are exact, inexact, of a wrong length, or only the deprecated ones.
+    day = ((date(1500, 1, 10) - date(1970, 1, 1)).days).to_bytes(4, "little", signed=True)
+    bound = b"\x04" + day
+    found = b"\x18" + bound + b"\x18" + bound + b"\x16\x00\x28" + bound + b"\x18" + bound + b"\x11\x11\x00"
+    # Null count, maximum, minimum and whether those are exact are fields 3 and 5 to 8.
+    nulls, start = b"\x36\x08", b"\x28" + bound + b"\x18" + bound
+    for name, statistics in {
+        "exact": nulls + start + b"\x11\x11\x00",
+        "inexact": nulls + start + b"\x12\x12\x00",
+        "short": nulls + b"\x28\x02" + day[:2] + b"\x18\x02" + day[:2] + b"\x11\x11\x00",
+        "one": nulls + b"\x28" + bound + b"\x22\x00",
+        "deprecated": b"\x18" + bound + b"\x18" + bound + b"\x16\x08\x00",
+    }.items():
+        contradict(spark, binary, tmp, name, found, statistics)
+
+
+def contradict(spark, binary, tmp, name, found, statistics):
+    table = tmp / f"all-null-{name}"
+    write_moments(spark, table, "LEGACY", "id, DATE'1500-01-01' AS d FROM range(0, 4, 1, 1)")
+    (path,) = data_files(table)
+    keys = {k: v for k, v in pq.read_metadata(path).metadata.items() if k.startswith(b"org.apache.spark.")}
+    pq.write_table(pa.table({"id": pa.array(range(4), pa.int64()), "d": pa.array([date(1500, 1, 10)] * 4)}).replace_schema_metadata(keys), path)
+    rewrite_footers(spark, table, lambda footer: replaced(footer, found, statistics))
+    # Spark can't read all of these, and its answer to a false count isn't the point.
+    t = Moments(spark, binary, table)
+    for mine in t.sources("SELECT id FROM t"):
+        assert rows_of(binary, mine).column(0).to_pylist() == [0, 1, 2, 3]
+    for sql in ("SELECT d FROM t", "SELECT count(d) AS n FROM t"):
+        for mine in t.sources(sql):
+            for without in (False, True):
+                query(binary, mine, error="column d: may hold ", without=without)
+
+
+def many_dates(spark, binary, tmp):
+    """Groups of more dates than are kept back before complete ones are given on, in files whose stored numbers don't overlap though their dates do."""
+    for name, first in (("old", date(1500, 1, 1)), ("modern", date(1900, 1, 1))):
+        table = tmp / f"many-dates-{name}"
+        day = (first - date(1970, 1, 1)).days
+        # Spark's own dates, of which the last is in both files.
+        start = f"date_add(DATE'{first}', CAST(id - 6000 AS INT))"
+        write_moments(spark, table, "CORRECTED", f"id, {start} AS d, id AS k FROM range(0, 6001, 1, 1)")
+        spark.conf.set(DATETIME_MODE, "LEGACY")
+        spark.sql(f"INSERT INTO delta.`{table}` SELECT /*+ COALESCE(1) */ id, {start} AS d, id AS k FROM range(6000, 12001, 1, 1)")
+        spark.conf.set(DATETIME_MODE, "CORRECTED")
+        spans = []
+        for path in data_files(table):
+            footer = pq.read_metadata(path)
+            found = [footer.row_group(g).column(1).statistics for g in range(footer.num_row_groups)]
+            spans.append((min(x.min_raw for x in found), max(x.max_raw for x in found)))
+        (_, end), (begin, _) = sorted(spans)
+        assert end == day and begin == day + (9 if name == "old" else 0), spans
+        t = Moments(spark, binary, table)
+        grouped = ("SELECT d, count(*) AS n FROM t GROUP BY d", "SELECT d, sum(id) AS s FROM t GROUP BY d HAVING count(*) > 1")
+        t.same("SELECT k, count(*) AS n FROM t GROUP BY k")
+        if name == "modern":
+            t.same(*grouped)
+        else:
+            t.refused(*grouped, column="d")
+            for i, sql in enumerate(grouped):
+                for mine in t.sources(sql):
+                    query(binary, f"COPY ({mine}) TO '{tmp / f'grouped-{i}.parquet'}' (FORMAT parquet)", error="column d: may hold ")
+
+
 def many_files(spark, binary, tmp):
     """More files than are measured before a scan, which say that they are sorted. No bounds of theirs may decide what is read."""
     table = tmp / "sorted"
@@ -839,7 +962,7 @@ def many_files(spark, binary, tmp):
               "SELECT id FROM t WHERE d < DATE'1500-01-04'", "SELECT min(d) AS v FROM t", column="d")
 
 
-def old_calendar(spark, binary, tmp, failures, cases=(legacy_writes, spark_2_footers, group_statistics, many_files)):
+def old_calendar(spark, binary, tmp, failures, cases=(legacy_writes, spark_2_footers, group_statistics, crafted_footers, many_dates, many_files)):
     for case in cases:
         Moments.failed.clear()
         try:

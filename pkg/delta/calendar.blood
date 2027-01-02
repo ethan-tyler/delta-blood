@@ -26,29 +26,46 @@ pub fn Moment.agrees_from(m: Moment) -> i64 {
     }
 }
 
-/// Whether a Parquet file with these key-value pairs has its dates and timestamps in the old calendar. Without a Spark version it hasn't,
-/// as by Spark's default.
-pub fn is_old_calendar(metadata: [(str, Option<str>)]) -> bool {
-    let (versioned, old, legacy): (bool, bool, bool) = (false, false, false)
-    for (key, value) in metadata {
-        if key == SPARK_VERSION_KEY {
-            versioned = true
-            if !(value is .Some(v) && is_new_version(v)) { old = true }
-        } else if key == LEGACY_DATETIME_KEY { legacy = true }
-    }
-    versioned && (old || legacy)
+/// What the key-value pairs of a footer say about its calendar. It is as small for any footer, so that a footer can be kept with it.
+@derive(Copy, Eq, Show)
+pub struct SparkKeys {
+    priv versioned: bool = false,
+    /// Whether a version isn't clearly a new one. There may be several.
+    priv old: bool = false,
+    priv legacy: bool = false,
 }
 
-/// Whether `v` starts with a number and a dot, and is 3.0.0 or later as Spark compares it, which is as text. Its number is at least 3 then,
-/// too. As text 10.0.0 comes before 3.0.0, so Spark 4.1.1 would convert its values, though that version isn't likely to have written old
-/// ones. Neither answer is safe, so it counts as old.
-priv fn is_new_version(v: str) -> bool {
+/// Takes note of a pair, as its bytes are in the file. One without a value has an empty one here.
+pub fn SparkKeys.note(mut k: SparkKeys, key: [u8], value: [u8]) {
+    if std.bytes.eq(key, std.bytes.of_str(SPARK_VERSION_KEY)) {
+        k.versioned = true
+        if !is_new_version(value) { k.old = true }
+    } else if std.bytes.eq(key, std.bytes.of_str(LEGACY_DATETIME_KEY)) { k.legacy = true }
+}
+
+/// Whether the file has its dates and timestamps in the old calendar. Without a Spark version it hasn't, as by Spark's default.
+pub fn SparkKeys.is_old_calendar(k: SparkKeys) -> bool { k.versioned && (k.old || k.legacy) }
+
+/// Whether `v` is ASCII, starts with a number, a dot and a digit, and is 3.0.0 or later as Spark compares it, which is as text. Its number
+/// is at least 3 then, too. As text 10.0.0 comes before 3.0.0, so Spark 4.1.1 would convert its values, though that version isn't likely to
+/// have written old ones. Neither answer is safe, so it counts as old.
+priv fn is_new_version(v: [u8]) -> bool {
     let i: u64 = 0
-    while i < v.len() && is_digit(v.byte(i)) { i += 1 }
-    v >= "3.0.0" && i + 1 < v.len() && v.byte(i) == '.' && is_digit(v.byte(i + 1))
+    while i < v.len() && is_digit(v[i]) { i += 1 }
+    if i + 1 >= v.len() || v[i] != '.' || !is_digit(v[i + 1]) || v.any(|c: u8| -> bool { c >= 0x80 }) { return false }
+    std.bytes.cmp(v, std.bytes.of_str("3.0.0")) != .Less
 }
 
 priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// A bound as a footer has it.
+@derive(Copy, Eq, Show)
+pub enum Bound {
+    Missing
+    /// It is there, but isn't exact, or isn't a value of the column's type.
+    Unusable
+    At { value: i64 }
+}
 
 /// What a footer says about one column of one row group.
 @derive(Copy, Eq, Show)
@@ -57,9 +74,8 @@ pub struct ChunkFacts {
     /// With nulls and, in lists, with empty ones.
     pub values: i64,
     pub nulls: Option<i64> = .None,
-    /// Exact bounds as they are stored.
-    pub min: Option<i64> = .None,
-    pub max: Option<i64> = .None,
+    pub min: Bound = .Missing,
+    pub max: Bound = .Missing,
 }
 
 /// Whether no value of an old file's chunk needs another calendar. Statistics that are missing or contradict themselves prove nothing.
@@ -68,8 +84,8 @@ pub fn ChunkFacts.same_in_both(c: ChunkFacts, m: Moment) -> bool {
     if c.nulls is .Some(n) && (n < 0 || n > c.values) { return false }
     let empty: bool = c.values == 0 || c.nulls == .Some(c.values)
     match (c.min, c.max) {
-        (.None, .None) => empty,
-        (.Some(lo), .Some(hi)) => !empty && lo <= hi && lo >= m.agrees_from(),
+        (.Missing, .Missing) => empty,
+        (.At { value: lo }, .At { value: hi }) => !empty && lo <= hi && lo >= m.agrees_from(),
         _ => false,
     }
 }
