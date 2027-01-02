@@ -396,14 +396,29 @@ def refuse_coordinator(binary, table, version):
         print(f"PASS {table.name} version={version} trust_log_stats={trust} refused", flush=True)
 
 
+def in_memory_coordinator(spark, tmp):
+    """Register the coordinator that Delta Spark ships for tests. It publishes every tenth commit."""
+    jvm = spark._jvm
+    package = jvm.org.apache.spark.sql.delta.coordinatedcommits
+    builder = package.InMemoryCommitCoordinatorBuilder(10)
+    # The registry also constructs Delta's DynamoDB coordinator, whose signatures name one class of an AWS SDK that
+    # Delta leaves to its users. An empty stand-in lets that class load. Nothing here calls it.
+    source = tmp / "AmazonDynamoDB.java"
+    source.write_text("package com.amazonaws.services.dynamodbv2; public interface AmazonDynamoDB {}")
+    classes = tmp / "classes"
+    javac = Path(jvm.java.lang.System.getProperty("java.home")) / "bin" / "javac"
+    subprocess.run([javac, "-d", classes, source], check=True, timeout=60)
+    builder.getClass().getClassLoader().addURL(jvm.java.io.File(str(classes)).toURI().toURL())
+    package.CommitCoordinatorProvider.registerBuilder(builder)
+
+
 def coordinated(spark, binary, table, failures):
-    """A table before, under and after Delta Spark's in-memory coordinator, which publishes every tenth commit."""
+    """A table before, under and after a commit coordinator."""
     name = f"delta.`{table}`"
     log = table / "_delta_log"
     feature_name = "coordinatedCommits-preview"
     prefix = "delta.coordinatedCommits."
-    package = spark._jvm.org.apache.spark.sql.delta.coordinatedcommits
-    package.CommitCoordinatorProvider.registerBuilder(package.InMemoryCommitCoordinatorBuilder(10))
+    in_memory_coordinator(spark, table.parent)
 
     def published():
         return sorted(int(p.stem) for p in log.glob("*.json") if p.stem.isdigit())
