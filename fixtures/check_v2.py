@@ -33,21 +33,49 @@ def run(binary, parent, suffix):
         file = folder / f"part-{i}.parquet"
         pq.write_table(pa.Table.from_pylist([row], schema=data.schema).select(["add","remove"]), file)
         top.append({"sidecar":dict(path=file.name,sizeInBytes=file.stat().st_size,modificationTime=1)})
-    schema = pa.schema([pa.field("checkpointMetadata",pa.struct([("version",pa.int64())])),
+    schema = pa.schema([pa.field("checkpointMetadata",pa.struct([("version",pa.int64()),("tags",pa.map_(pa.string(),pa.string()))])),
         pa.field("protocol",pa.struct([("minReaderVersion",pa.int32()),("minWriterVersion",pa.int32()),
         ("readerFeatures",pa.list_(pa.string())),("writerFeatures",pa.list_(pa.string()))])),
         data.schema.field("metaData"),pa.field("sidecar",pa.struct([("path",pa.string()),("sizeInBytes",pa.int64()),("modificationTime",pa.int64())]))])
-    def write(actions):
+    def write(actions, fields=schema):
         if suffix.endswith("json"):
             target.write_text("".join(json.dumps(r)+"\n" for r in actions))
         else:
-            pq.write_table(pa.Table.from_pylist(actions,schema=schema),target,row_group_size=2)
-    write(top)
+            pq.write_table(pa.Table.from_pylist(actions,schema=fields),target,row_group_size=2)
+    write(top, schema.set(0, pa.field("checkpointMetadata",pa.struct([("version",pa.int64())]))))
     sql = f"select sum(amount) as total from {source(table)}"
     query(binary,sql,[{"total":330}])
     query(binary,f"select sum(amount) as total from {source(table,1)}",[{"total":350}])
-    # A coordinator that only the checkpoint names is refused, though all commits are there and say nothing of it.
+    if suffix.endswith("parquet"):
+        # Ignore unreadable keys and skip unknown values, even for repeated keys.
+        unknown = [(b"future", None), (b"future", b"\xff"), (b"\xff\xfe", b"1")]
+        raw = schema.set(0, pa.field("checkpointMetadata", pa.struct([
+            ("version", pa.int64()), ("tags", pa.map_(pa.binary(), pa.binary()))])))
+        rows = [{"checkpointMetadata":{"version":1, "tags":unknown}}, *top[1:]]
+        batch = pa.Table.from_pylist(rows, schema=raw).cast(schema, safe=False)
+        pq.write_table(batch, target)
+        query(binary,sql,[{"total":330}])
+    # Keep the history complete so a fallback would mask the bad checkpoint.
     first = Path(copy(ROOT / "orders" / "_delta_log" / f"{0:020}.json", log))
+    at_one = f"select sum(amount) as total from {source(table,1)}"
+    combined = folder / "combined.parquet"
+    batch = pa.Table.from_pylist(files, schema=data.schema).select(["add", "remove"])
+    tags = {"sidecarNumActions":str(len(files)), "numOfAddFiles":str(sum(bool(r.get("add")) for r in files)),
+            "future":"unknown"}
+    def counted(rows):
+        pq.write_table(rows, combined)
+        size = combined.stat().st_size
+        tags["sidecarSizeInBytes"] = str(size)
+        write([{"checkpointMetadata":{"version":1,"tags":tags}}, *top[1:3],
+               {"sidecar":dict(path=combined.name,sizeInBytes=size,modificationTime=1)}])
+    counted(batch)
+    query(binary,at_one,[{"total":350}])
+    # The shorter sidecar still has a valid footer and both byte sizes are correct.
+    del tags["numOfAddFiles"]
+    counted(batch.slice(1))
+    query(binary,at_one,error=f"sidecarNumActions recorded {len(files)}, actual {len(files)-1}")
+    write(top)
+    # A coordinator that only the checkpoint names is refused, though all commits are there and say nothing of it.
     marked = dict(protocol, writerFeatures=["v2Checkpoint","coordinatedCommits-preview"])
     config = {"delta.coordinatedCommits.commitCoordinator-preview":"in-memory"}
     owned = dict(meta, configuration=config if suffix.endswith("json") else list(config.items()))
