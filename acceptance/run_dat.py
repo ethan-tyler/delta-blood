@@ -38,7 +38,7 @@ DESCRIBED = ["column_name", "column_type", "null", "key", "default", "extra"]
 ARROW_TYPES = {pa.int64(): "BIGINT", pa.int32(): "INTEGER", pa.string(): "VARCHAR", pa.bool_(): "BOOLEAN", pa.date32(): "DATE",
                pa.float32(): "FLOAT", pa.float64(): "DOUBLE", pa.binary(): "BLOB"}
 AREAS = {"log replay", "unknown fields, actions and writer features", "checkpoints", "versions and schemas", "values and partitions",
-         "filters and statistics", "column mapping by name", "decimals", "deletion vectors",
+         "filters and statistics", "column mapping by name", "decimals", "deletion vectors", "nested types",
          "broken tables", "features beyond this reader"}
 
 
@@ -364,7 +364,7 @@ def check_nested(binary, folder, sql, mode, count):
 
 
 def check_read(binary, spec, folder, sql, mode, case, table):
-    if case["spec"] == "types_nested_types/types_nested_types_read_all":
+    if case.get("area") == "nested types":
         return check_nested(binary, folder / "expected_data", sql, mode, spec["expected"]["rowCount"])
     columns, rows = expected_rows(folder / "expected_data")
     same("row count in the corpus", spec["expected"]["rowCount"], len(rows))

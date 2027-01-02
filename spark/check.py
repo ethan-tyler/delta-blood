@@ -19,6 +19,7 @@ from pyspark.sql import SparkSession
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "fixtures"))
 from check_iceblood import query
 from check_nested import required_children
+from loopback_store import Store
 
 
 def actions(log, version, key):
@@ -353,6 +354,11 @@ def pruning(spark, name, log):
     return 0
 
 
+def plain(col):
+    """Dates as days since 1970, as Python has none before year 1."""
+    return col.cast(pa.int32()) if col.type == pa.date32() else col
+
+
 def multiset(table):
     columns = []
     for col in table.columns:
@@ -361,7 +367,7 @@ def multiset(table):
         # so the original stored payload cannot be established through this interface.
         if pa.types.is_floating(col.type):
             col = col.combine_chunks().view(pa.binary(col.type.byte_width))
-        values = col.to_pylist()
+        values = plain(col).to_pylist()
         if pa.types.is_nested(col.type):
             values = [json.dumps(v) for v in values]
         columns.append(values)
@@ -701,10 +707,10 @@ def rewrite_adds(spark, table, changed):
     spark._jvm.org.apache.spark.sql.delta.DeltaLog.clearCache()
 
 
-def rows_of(binary, sql):
+def rows_of(binary, sql, setup=""):
     with TemporaryDirectory() as tmp:
         dest = Path(tmp) / "result.parquet"
-        command = [binary, "--no-init", "--mode", "json", f"COPY ({sql}) TO '{dest}'"]
+        command = [binary, "--no-init", "--mode", "json", f"{setup}COPY ({sql}) TO '{dest}'"]
         subprocess.run(command, check=True, capture_output=True, text=True, timeout=60)
         return pq.read_table(dest)
 
@@ -714,16 +720,17 @@ class Moments:
 
     failed = []
 
-    def __init__(self, spark, binary, table):
-        self.spark, self.binary, self.table = spark, binary, table
+    def __init__(self, spark, binary, table, version="latest"):
+        self.spark, self.binary, self.table, self.version = spark, binary, table, version
 
     def sources(self, sql, trusts=(False, True)):
         # Spark's own subscripts count from 0 and fail on an empty list.
         sql = re.sub(r"get\((.+?), 0\)", r"\1[1]", sql)
-        return [sql.replace("FROM t", f"FROM {scan(self.table, 'latest', trust)} t") for trust in trusts]
+        return [sql.replace("FROM t", f"FROM {scan(self.table, self.version, trust)} t") for trust in trusts]
 
     def each(self, queries, run, trusts=(False, True)):
-        answers = [self.spark.sql(q.replace("FROM t", f"FROM delta.`{self.table}` t")).toArrow() for q in queries]
+        past = "" if self.version == "latest" else f" VERSION AS OF {self.version}"
+        answers = [self.spark.sql(q.replace("FROM t", f"FROM delta.`{self.table}`{past} t")).toArrow() for q in queries]
         jobs = [(mine, answer) for q, answer in zip(queries, answers) for mine in self.sources(q, trusts)]
 
         def attempt(job):
@@ -737,8 +744,11 @@ class Moments:
 
     def same(self, *queries, trusts=(False, True)):
         def run(sql, expected):
-            left, right = multiset(expected), multiset(rows_of(self.binary, sql))
+            found = rows_of(self.binary, sql)
+            left, right = multiset(expected), multiset(found)
             assert left == right, f"missing {left - right}, extra {right - left}"
+            if "ORDER BY" in sql:
+                assert all(plain(a).equals(plain(b)) for a, b in zip(expected.columns, found.columns)), "another order"
 
         self.each(queries, run, trusts)
 
@@ -749,26 +759,21 @@ class Moments:
 
         self.each(queries, run, trusts)
 
-    def refused_if_opened(self, *queries, column=""):
-        """The log has Spark's own dates, so where its bounds are trusted they may rule a file out unread."""
-        self.refused(*queries, column=column, trusts=(False,))
-        self.same(*queries, trusts=(True,))
-
 
 OTHERS = ("SELECT count(*) AS n FROM t", "SELECT id FROM t", "SELECT id, n FROM t", "SELECT sum(id) AS s FROM t WHERE id >= 1")
 OF_DATE = (
-    "SELECT d FROM t", "SELECT * FROM t", "SELECT id FROM t WHERE d = DATE'1500-01-01'",
+    "SELECT d FROM t", "SELECT id FROM t WHERE d = DATE'1500-01-01'",
     "SELECT count(*) AS n FROM t WHERE d = DATE'1500-01-01'",
     "SELECT min(d) AS v FROM t", "SELECT max(d) AS v FROM t", "SELECT d, count(*) AS n FROM t GROUP BY d",
+    # No value is in this range.
+    "SELECT count(*) AS n FROM t WHERE d > DATE'2200-01-01'",
     "SELECT d FROM t ORDER BY d NULLS LAST LIMIT 1", "SELECT t.id FROM t JOIN (SELECT DATE'1500-01-01' AS k) x ON t.d = x.k",
 )
 OF_TIME = (
-    "SELECT t.t AS v FROM t", "SELECT id FROM t WHERE t.t = TIMESTAMP'1500-01-01 00:00:00+00:00'",
+    "SELECT * FROM t", "SELECT t.t AS v FROM t", "SELECT id FROM t WHERE t.t = TIMESTAMP'1500-01-01 00:00:00+00:00'",
     "SELECT count(*) AS n FROM t WHERE t.t > TIMESTAMP'2200-01-01 00:00:00+00:00'",
     "SELECT min(t.t) AS v FROM t", "SELECT max(t.t) AS v FROM t",
 )
-# No value is in this range.
-OUT_OF_DATE = "SELECT count(*) AS n FROM t WHERE d > DATE'2200-01-01'"
 NESTED_OTHERS = ("SELECT count(*) AS n FROM t", "SELECT id FROM t", "SELECT s.x AS v FROM t", "SELECT s.n AS v FROM t")
 NESTED_OF = {
     "s.d": ("SELECT s.d AS v FROM t", "SELECT id FROM t WHERE s.d = DATE'1500-01-01'"),
@@ -807,19 +812,18 @@ def legacy_writes(spark, binary, tmp):
                 if layout == "nested":
                     t.same(*NESTED_OTHERS)
                     for column, queries in NESTED_OF.items():
-                        t.refused(*queries, column=column) if (mode, age) == ("LEGACY", "old") else t.same(*queries)
+                        t.refused(*queries, column=column) if (mode, age) == ("LEGACY", "old") and column in ("s.t", "a.at") else t.same(*queries)
                 else:
                     t.same(*OTHERS)
                     for column, queries in (("d", OF_DATE), ("t", OF_TIME)):
-                        t.refused(*queries, column=column) if (mode, age) == ("LEGACY", "old") else t.same(*queries)
-                    t.refused_if_opened(OUT_OF_DATE, column="d") if (mode, age) == ("LEGACY", "old") else t.same(OUT_OF_DATE)
+                        t.refused(*queries, column=column) if (mode, age, column) == ("LEGACY", "old", "t") else t.same(*queries)
     # One day and one microsecond earlier. The day before in the old calendar is 1582-10-04.
     for name, values in (("day", ("DATE'1582-10-04'", MODERN[1])), ("micro", (MODERN[0], "TIMESTAMP'1899-12-31 23:59:59.999999+00:00'"))):
         table = tmp / f"edge-{name}"
         write_moments(spark, table, "LEGACY", flat_moments(*values))
         t = Moments(spark, binary, table)
-        for column, sql in (("d", "SELECT d FROM t"), ("t", "SELECT t.t AS v FROM t")):
-            t.refused(sql, column=column) if (column == "d") == (name == "day") else t.same(sql)
+        t.same("SELECT d FROM t")
+        t.same("SELECT t.t AS v FROM t") if name == "day" else t.refused("SELECT t.t AS v FROM t", column="t")
     # The zone of the writer shifts times after 1582, too.
     table = tmp / "los-angeles"
     write_moments(spark, table, "LEGACY", "1L AS id, TIMESTAMP'1850-01-01 00:00:00' AS t", zone="America/Los_Angeles")
@@ -844,8 +848,8 @@ def spark_2_footers(spark, binary, tmp):
             made_by_spark_2(table, legacy=True)
             q = Moments(spark, binary, table)
             q.same("SELECT count(*) AS n FROM t", "SELECT id FROM t")
-            check = q.same if name == "modern" else q.refused
-            check(f"SELECT {d} AS v FROM t", f"SELECT {t} AS v FROM t", f"SELECT id FROM t WHERE {d} = DATE'0001-01-01'")
+            q.same(f"SELECT {d} AS v FROM t", f"SELECT id FROM t WHERE {d} = DATE'0001-01-01'")
+            (q.same if name == "modern" else q.refused)(f"SELECT {t} AS v FROM t")
 
 
 def group_statistics(spark, binary, tmp):
@@ -863,8 +867,7 @@ def group_statistics(spark, binary, tmp):
         t = Moments(spark, binary, table)
         last = f"id >= {size - 100}"
         t.same("SELECT id FROM t", f"SELECT id FROM t WHERE {last}")
-        queries = ("SELECT d FROM t", f"SELECT d FROM t WHERE {last}", f"SELECT id FROM t WHERE {last} AND d > DATE'2020-01-01'", "SELECT id FROM t WHERE d = DATE'2020-02-01'")
-        t.refused(*queries, column="d") if name == "pruned" else t.same(*queries)
+        t.same("SELECT d FROM t", f"SELECT d FROM t WHERE {last}", f"SELECT id FROM t WHERE {last} AND d > DATE'2020-01-01'", "SELECT id FROM t WHERE d = DATE'2020-02-01'")
     # Statistics that are missing or say that they aren't exact. Spark needs none.
     for kind, mode in ((k, m) for k in ("missing", "inexact") for m in ("LEGACY", "CORRECTED")):
         table = tmp / f"statistics-{kind}-{mode}"
@@ -885,8 +888,8 @@ def group_statistics(spark, binary, tmp):
         assert (found is None) == (kind == "missing") and (LEGACY_KEY in footer.metadata) == (mode == "LEGACY")
         t = Moments(spark, binary, table)
         t.same("SELECT id FROM t", "SELECT count(*) AS n FROM t")
-        queries = ("SELECT d FROM t", "SELECT t.t AS v FROM t", "SELECT id FROM t WHERE d = DATE'1582-10-15'")
-        t.refused(*queries) if mode == "LEGACY" else t.same(*queries)
+        t.same("SELECT d FROM t", "SELECT id FROM t WHERE d = DATE'1582-10-15'")
+        (t.refused if mode == "LEGACY" else t.same)("SELECT t.t AS v FROM t")
 
 
 def crafted_footers(spark, binary, tmp):
@@ -905,6 +908,9 @@ def crafted_footers(spark, binary, tmp):
         **{f"legacy-{form}": ("LEGACY", lambda f, form=form: replaced(f, legacy, pair(LEGACY_KEY, b"", form))) for form in ("value first", "ids")},
         "not-text": ("CORRECTED", lambda f: replaced(f, version, pair(VERSION_KEY, b"3.5\xff\xfe"))),
         "two-versions": ("CORRECTED", doubled),
+        # Spark has these as old and as new.
+        "version-10.0.0": ("CORRECTED", lambda f: replaced(f, version, pair(VERSION_KEY, b"10.0.0"))),
+        "version-3.x": ("CORRECTED", lambda f: replaced(f, version, pair(VERSION_KEY, b"3.x"))),
         "long-version": ("CORRECTED", lambda f: replaced(f, version, pair(VERSION_KEY, b"2.4.8" + b"x" * 100_000))),
     }
     # A key or a value twice in one pair. Readers differ in which they take.
@@ -928,7 +934,9 @@ def crafted_footers(spark, binary, tmp):
         rewrite_footers(spark, table, change)
         t = Moments(spark, binary, table)
         t.same("SELECT id, n FROM t")
-        t.refused("SELECT d FROM t", "SELECT count(*) AS n FROM t WHERE d = DATE'1500-01-01'", column="d")
+        # Dates are converted where it is clear what the footer says.
+        of_date = ("SELECT d FROM t", "SELECT count(*) AS n FROM t WHERE d = DATE'1500-01-01'")
+        t.same(*of_date) if name.endswith((" first", "-ids")) or name == "long-version" else t.refused(*of_date, column="d")
         t.refused("SELECT t.t AS v FROM t", "SELECT count(*) AS n FROM t WHERE t.t = TIMESTAMP'1500-01-01 00:00:00+00:00'", column="t")
 
     # All four dates are said to be null, beside bounds that are exact, inexact, of a wrong length, or only the deprecated ones.
@@ -985,13 +993,7 @@ def many_dates(spark, binary, tmp):
         t = Moments(spark, binary, table)
         grouped = ("SELECT d, count(*) AS n FROM t GROUP BY d", "SELECT d, sum(id) AS s FROM t GROUP BY d HAVING count(*) > 1")
         t.same("SELECT k, count(*) AS n FROM t GROUP BY k")
-        if name == "modern":
-            t.same(*grouped)
-        else:
-            t.refused(*grouped, column="d")
-            for i, sql in enumerate(grouped):
-                for mine in t.sources(sql):
-                    query(binary, f"COPY ({mine}) TO '{tmp / f'grouped-{i}.parquet'}' (FORMAT parquet)", error="column d: may hold ")
+        t.same(*grouped)
 
 
 def many_files(spark, binary, tmp):
@@ -1013,12 +1015,223 @@ def many_files(spark, binary, tmp):
     rewrite_adds(spark, table, files)
     t = Moments(spark, binary, table)
     assert str(spark.sql(f"SELECT min(d) FROM delta.`{table}`").collect()[0][0]) == "1500-01-01"
-    t.same("SELECT count(*) AS n FROM t", "SELECT id FROM t")
-    t.refused("SELECT d FROM t ORDER BY d LIMIT 1", "SELECT d FROM t ORDER BY d", "SELECT d, count(*) AS n FROM t GROUP BY d",
-              "SELECT id FROM t WHERE d < DATE'1500-01-04'", "SELECT min(d) AS v FROM t", column="d")
+    t.same("SELECT count(*) AS n FROM t", "SELECT id FROM t", "SELECT d FROM t ORDER BY d LIMIT 1", "SELECT d FROM t ORDER BY d",
+           "SELECT d, count(*) AS n FROM t GROUP BY d", "SELECT id FROM t WHERE d < DATE'1500-01-04'", "SELECT min(d) AS v FROM t")
 
 
-def old_calendar(spark, binary, tmp, failures, cases=(legacy_writes, spark_2_footers, group_statistics, crafted_footers, many_dates, many_files)):
+# The days from which on Spark 4.1.1 adds another number. The day before all but the first and the last is a 29 February that only the old calendar has.
+SWITCHES = (-719164, -682945, -646420, -609895, -536845, -500320, -463795, -390745, -354220, -317695, -244645, -208120, -171595, -141427)
+# As files store them: both sides of each switch, 1500-01-01, days of today, and a null.
+# So are, before year 1, the day before it, the last of February of year 0 and of 101 BC, which only the old calendar has as a 29th, and the first day.
+STORED = [-(2**31), -755996, -719471, SWITCHES[0] - 1, SWITCHES[0], SWITCHES[0] + 1, *(s + i for s in SWITCHES[1:] for i in (-2, -1, 0, 1)), -171655, 0, 18262, None]
+OF_STORED = (
+    "SELECT id, d FROM t", "SELECT id, x FROM t WHERE d = DATE'1500-03-01'", "SELECT id FROM t WHERE d = DATE'1500-01-01'",
+    "SELECT id FROM t WHERE d = DATE'0001-01-01'", "SELECT count(*) AS n FROM t WHERE d = DATE'1582-10-04'",
+    "SELECT id, d FROM t WHERE d IN (DATE'1100-03-01', DATE'1582-10-15', DATE'2020-01-01')", "SELECT id, x FROM t WHERE d BETWEEN DATE'1400-02-28' AND DATE'1500-02-28'",
+    "SELECT id FROM t WHERE d < DATE'0100-03-01'", "SELECT id FROM t WHERE d >= DATE'1582-10-04'", "SELECT id FROM t WHERE d <> DATE'1500-03-01'",
+    "SELECT id FROM t WHERE d = DATE'1500-03-01' OR x = 7", "SELECT id FROM t WHERE d IS NULL", "SELECT count(*) AS n FROM t WHERE d IS NOT NULL",
+    # These are in the file's numbers, and aren't dates of the table: 1500-01-10 and 1582-10-14.
+    "SELECT count(*) AS n FROM t WHERE d = DATE'1500-01-10'", "SELECT count(*) AS n FROM t WHERE d = DATE'1582-10-14'",
+    "SELECT min(d) AS a, max(d) AS b, count(d) AS n, count(DISTINCT d) AS k FROM t", "SELECT min(d) AS a FROM t WHERE x = 3",
+    "SELECT DISTINCT d FROM t", "SELECT d, count(*) AS n, sum(id) AS s FROM t GROUP BY d", "SELECT d, x, count(*) AS n FROM t GROUP BY d, x",
+    "SELECT d, id FROM t ORDER BY d NULLS FIRST, id LIMIT 300", "SELECT d, id FROM t ORDER BY d DESC NULLS LAST, id LIMIT 300",
+    "SELECT d FROM t ORDER BY d NULLS LAST LIMIT 3", "SELECT d, id FROM t ORDER BY d NULLS LAST, id",
+    "SELECT t.id, o.x FROM t JOIN (SELECT d, x FROM t WHERE id < 60) o ON t.d = o.d WHERE t.id >= 5900",
+    "SELECT t.id FROM t WHERE t.d IN (SELECT d FROM t WHERE id = 50)",
+)
+
+
+def put_file(spark, table, data, keys, **options):
+    """Replace the only file of a table. Spark reads what it can't write, such as 1500-02-29."""
+    (path,) = data_files(table)
+    pq.write_table(data.replace_schema_metadata(keys), path, **options)
+    path.with_name(f".{path.name}.crc").unlink(missing_ok=True)
+    rewrite_adds(spark, table, lambda add: [{**add, "size": path.stat().st_size, "stats": None}])
+    return pq.read_metadata(path)
+
+
+def days(values, typ=pa.date32()):
+    return pa.array(values, pa.int32()).cast(typ)
+
+
+def stored_dates(spark, binary, tmp):
+    """Each day around a switch, in each encoding, over several row groups and pages."""
+    size = 6000
+    values = [STORED[i % len(STORED)] for i in range(size)]
+    data = pa.table({"id": pa.array(range(size), pa.int64()), "d": days(values), "x": pa.array([i % 11 for i in range(size)], pa.int64())})
+    layout = {"row_group_size": 1500, "data_page_size": 1024, "write_batch_size": 100, "write_page_index": True}
+    for name, keys, options in (
+        ("dictionary", {VERSION_KEY: b"4.1.1", LEGACY_KEY: b""}, {}),
+        ("plain", {VERSION_KEY: b"2.4.8"}, {"use_dictionary": False, "compression": "none"}),
+        ("delta", {VERSION_KEY: b"2.4.8"}, {"use_dictionary": False, "column_encoding": {"d": "DELTA_BINARY_PACKED"}, "data_page_version": "2.0"}),
+        ("sorted", {VERSION_KEY: b"2.4.8"}, {"sorting_columns": [pq.SortingColumn(1)]}),
+    ):
+        table = tmp / f"stored-{name}"
+        write_moments(spark, table, "LEGACY", "id, DATE'2020-01-01' AS d, id AS x FROM range(1)")
+        rows = data.sort_by("d") if name == "sorted" else data
+        if name == "delta":
+            # With differences beyond 32 bits Spark's vectorized reader takes old days for new ones, and its other reader doesn't.
+            rows = data.set_column(1, "d", days([-(10**9) if v == STORED[0] else v for v in values]))
+        footer = put_file(spark, table, rows, keys, **layout, **options)
+        assert footer.num_row_groups == 4 and any("DICTIONARY" in e for e in footer.row_group(0).column(1).encodings) == (name in ("dictionary", "sorted"))
+        Moments(spark, binary, table).same(*OF_STORED)
+
+
+def stored_nested_dates(spark, binary, tmp):
+    """The same in structs, lists and maps, also as keys."""
+    size = len(STORED) * 30
+    at = [STORED[i % len(STORED)] for i in range(size)]
+    whole = [v for v in STORED if v is not None]
+    keys = [whole[i % len(whole)] for i in range(size)]
+    offsets = pa.array(range(size + 1), pa.int32())
+    data = pa.table({
+        "id": pa.array(range(size), pa.int64()),
+        "s": pa.StructArray.from_arrays([days(at)], fields=[pa.field("d", pa.date32())]),
+        "l": pa.ListArray.from_arrays(offsets, days(at)),
+        "m": pa.MapArray.from_arrays(offsets, days(keys), days(at)),
+    })
+    for name, version, options in (("dictionary", b"2.4.8", {}), ("plain", b"1.6.3", {"use_dictionary": False})):
+        table = tmp / f"stored-nested-{name}"
+        write_moments(spark, table, "LEGACY", "id, named_struct('d', DATE'2020-01-01') AS s, array(DATE'2020-01-01') AS l, map(DATE'2020-01-01', DATE'2020-01-01') AS m FROM range(1)")
+        put_file(spark, table, data, {VERSION_KEY: version}, row_group_size=500, **options)
+        Moments(spark, binary, table).same(
+            "SELECT id, s.d AS v FROM t", "SELECT id, get(l, 0) AS v FROM t", "SELECT id, get(map_keys(m), 0) AS k, get(map_values(m), 0) AS v FROM t",
+            "SELECT id FROM t WHERE s.d = DATE'1500-03-01'", "SELECT id FROM t WHERE s.d < DATE'0100-03-01' OR s.d IS NULL", "SELECT id FROM t WHERE get(l, 0) = DATE'1500-01-01'",
+            "SELECT id FROM t WHERE s.d = DATE'1500-01-10'", "SELECT id FROM t WHERE get(map_keys(m), 0) = DATE'1582-10-04'",
+            "SELECT s.d AS v, count(*) AS n FROM t GROUP BY s.d", "SELECT min(s.d) AS a, max(s.d) AS b, count(s.d) AS n FROM t", "SELECT s.d AS v, id FROM t ORDER BY s.d NULLS LAST, id LIMIT 100",
+        )
+
+
+def unused_dates(spark, binary, tmp):
+    """Dates before year 1 that no row needs: of deleted rows, of rows that a filter leaves out, and in a dictionary alone."""
+    # Spark looks for the stored day of 1500-03-01 alone when it compares a filter with the footer's bounds, and so misses 1500-02-29, which it
+    # reads as 1500-03-01, too. Without that it finds both.
+    spark.conf.set("spark.sql.parquet.filterPushdown", "false")
+    try:
+        table = tmp / "deleted-date"
+        write_moments(spark, table, "LEGACY", "id, DATE'2020-01-01' AS d, named_struct('d', DATE'2020-01-01') AS s FROM range(1)", properties="TBLPROPERTIES ('delta.enableDeletionVectors'='true')")
+        early = [-719165, -171655, -171596]
+        data = pa.table({"id": pa.array(range(3), pa.int64()), "d": days(early), "s": pa.StructArray.from_arrays([days(early)], fields=[pa.field("d", pa.date32())])})
+        put_file(spark, table, data, {VERSION_KEY: b"2.4.8"})
+        queries = ("SELECT id, d FROM t", "SELECT id, s.d AS v FROM t", "SELECT id, d FROM t WHERE id > 0", "SELECT id, s.d AS v FROM t WHERE id > 0",
+                   "SELECT id FROM t WHERE d = DATE'1500-03-01'", "SELECT id FROM t WHERE s.d = DATE'1500-03-01'", "SELECT min(d) AS a, min(s.d) AS b FROM t")
+        Moments(spark, binary, table).same(*queries)
+        spark.sql(f"DELETE FROM delta.`{table}` WHERE id = 0")
+        assert any('"deletionVector":{' in line for path in (table / "_delta_log").glob("*.json") for line in path.read_text().splitlines())
+        Moments(spark, binary, table).same(*queries)
+        table = tmp / "dictionary-date"
+        write_moments(spark, table, "LEGACY", "DATE'2020-01-01' AS d FROM range(1)")
+        data = pa.table([days([-719164, -719164, -719165])], schema=pa.schema([pa.field("d", pa.date32(), nullable=False)]))
+        put_file(spark, table, data, {VERSION_KEY: b"2.4.8"}, compression="none", write_statistics=False)
+        (path,) = data_files(table)
+        # One run of 8 codes of 1 bit, of which the third is the second value. No row has it any more.
+        content = path.read_bytes()
+        assert content.count(b"\x01\x03\x04") == 1
+        path.write_bytes(content.replace(b"\x01\x03\x04", b"\x01\x03\x00"))
+        Moments(spark, binary, table).same("SELECT d FROM t", "SELECT count(*) AS n FROM t WHERE d = DATE'0001-01-01'", "SELECT d, count(*) AS n FROM t GROUP BY d")
+    finally:
+        spark.conf.unset("spark.sql.parquet.filterPushdown")
+
+
+def bloom_filters(spark, binary, tmp):
+    """A Bloom filter has the numbers of the file. It is only looked at for a chunk of some size."""
+    table = tmp / "bloom"
+    write_moments(spark, table, "LEGACY", "id, DATE'2020-01-01' AS d FROM range(1)")
+    size = 100000
+    data = pa.table({"id": pa.array(range(size), pa.int64()), "d": days([STORED[i % len(STORED)] for i in range(size)])})
+    footer = put_file(spark, table, data, {VERSION_KEY: b"2.4.8"}, use_dictionary=False, compression="none", bloom_filter_options={"d": {"ndv": 100}})
+    assert footer.num_row_groups == 1 and footer.row_group(0).column(1).bloom_filter_offset and not footer.row_group(0).column(0).bloom_filter_offset
+    Moments(spark, binary, table).same("SELECT id FROM t WHERE d = DATE'1500-03-01'", "SELECT count(*) AS n FROM t WHERE d IN (DATE'1500-01-01', DATE'1582-10-04')",
+                                       "SELECT count(*) AS n FROM t WHERE d = DATE'1500-01-10'")
+
+
+def proven_dates(spark, binary, tmp):
+    """Where the footer shows that no date is old, they aren't converted and its bounds rule out row groups. Otherwise all are read, here a damaged one."""
+    for name, other in (("proven", 18262), ("unproven", -171655)):
+        table = tmp / f"bounds-{name}"
+        write_moments(spark, table, "LEGACY", "id, DATE'2020-01-01' AS d FROM range(1)")
+        data = pa.table({"id": pa.array(range(2000), pa.int64()), "d": days([7305] * 1000 + [18263] * 999 + [other])})
+        footer = put_file(spark, table, data, {VERSION_KEY: b"2.4.8"}, row_group_size=1000, use_dictionary=False, compression="none")
+        (path,) = data_files(table)
+        chunk = footer.row_group(0).column(1)
+        content = bytearray(path.read_bytes())
+        content[chunk.data_page_offset:chunk.data_page_offset + chunk.total_compressed_size] = b"\xff" * chunk.total_compressed_size
+        path.write_bytes(content)
+        for trust in (False, True):
+            query(binary, f"SELECT count(*) AS n FROM {scan(table, 'latest', trust)} WHERE d = DATE'2020-01-02'", [{"n": 999}] if name == "proven" else None)
+
+
+def mixed_files(spark, binary, tmp):
+    """Files of both calendars and one without old dates in one table, with deletion vectors and an earlier version."""
+    for layout in ("flat", "mapped"):
+        table = tmp / f"mixed-{layout}"
+        # The first and the last day, a null, and 400 more days that end after the calendars agree.
+        rows = """id, CASE id % 500 WHEN 0 THEN DATE'0001-01-01' WHEN 1 THEN DATE'9999-12-31' WHEN 2 THEN NULL
+            ELSE date_add(DATE'1582-06-01', CAST(id % 400 AS INT)) END AS d, id % 7 AS x"""
+        extra = ", 'delta.columnMapping.mode'='name'" if layout == "mapped" else ""
+        write_moments(spark, table, "CORRECTED", f"{rows} FROM range(0, 2000, 1, 1)", properties=f"TBLPROPERTIES ('delta.enableDeletionVectors'='true'{extra})")
+        spark.conf.set(DATETIME_MODE, "LEGACY")
+        spark.sql(f"INSERT INTO delta.`{table}` SELECT /*+ COALESCE(1) */ {rows} FROM range(2000, 4000, 1, 1)")
+        spark.sql(f"INSERT INTO delta.`{table}` SELECT /*+ COALESCE(1) */ id, date_add(DATE'1990-01-01', CAST(id % 50 AS INT)) AS d, id % 7 AS x FROM range(4000, 5000, 1, 1)")
+        spark.conf.set(DATETIME_MODE, "CORRECTED")
+        queries = (
+            "SELECT id, d FROM t", "SELECT d, count(*) AS n, min(id) AS a FROM t GROUP BY d", "SELECT DISTINCT d FROM t", "SELECT min(d) AS a, max(d) AS b, count(d) AS n FROM t",
+            "SELECT d, id FROM t ORDER BY d NULLS LAST, id", "SELECT d, id FROM t ORDER BY d DESC NULLS LAST, id LIMIT 20", "SELECT id, x FROM t WHERE d = DATE'1582-06-20'",
+            "SELECT id FROM t WHERE d IN (DATE'0001-01-01', DATE'1582-10-04', DATE'1990-01-02')", "SELECT id FROM t WHERE d < DATE'1582-06-10'", "SELECT id FROM t WHERE d IS NULL",
+            # From the file of one calendar to that of the other, both ways.
+            "SELECT t.id, o.id AS i FROM t JOIN (SELECT id, d FROM t WHERE id >= 2000 AND id < 2100) o ON t.d = o.d WHERE t.id < 2000",
+            "SELECT t.id, o.id AS i FROM t JOIN (SELECT id, d FROM t WHERE id < 100) o ON t.d = o.d WHERE t.id >= 2000",
+        )
+        Moments(spark, binary, table).same(*queries)
+        spark.sql(f"DELETE FROM delta.`{table}` WHERE id % 3 = 0 OR d = DATE'1582-06-20'")
+        (commit,) = (table / "_delta_log").glob("*3.json")
+        assert sum('"deletionVector"' in line and '"add"' in line for line in commit.read_text().splitlines()) == 3
+        Moments(spark, binary, table).same(*queries)
+        Moments(spark, binary, table, 2).same("SELECT id, d FROM t WHERE d <= DATE'1582-06-20'", "SELECT d, count(*) AS n FROM t GROUP BY d")
+        Moments(spark, binary, table, 0).same("SELECT id, d FROM t")
+
+
+def log_bounds(spark, binary, tmp):
+    """The log has bounds of today's calendar, which rule out a file where they are trusted. Its own bounds never do."""
+    table = tmp / "log-bounds"
+    write_moments(spark, table, "LEGACY", "id, DATE'1500-01-01' AS d FROM range(0, 4, 1, 1)")
+    Moments(spark, binary, table).same("SELECT id FROM t WHERE d = DATE'1500-01-01'", "SELECT count(*) AS n FROM t WHERE d = DATE'1500-01-10'", "SELECT min(d) AS v FROM t")
+    (path,) = data_files(table)
+    path.unlink()
+    for day, trust in (("1500-01-10", True), ("1500-01-10", False), ("1500-01-01", True)):
+        sql = f"SELECT id FROM {scan(table, 'latest', trust)} WHERE d = DATE'{day}'"
+        if (day, trust) == ("1500-01-10", True):
+            assert rows_of(binary, sql).num_rows == 0
+        else:
+            query(binary, sql, error=path.name)
+
+
+def remote_dates(spark, binary, tmp):
+    """The same over S3, where a filter's columns are read first."""
+    size = 20000
+    table = tmp / "remote"
+    write_moments(spark, table, "LEGACY", "id, DATE'2020-01-01' AS d, 'x' AS x FROM range(1)")
+    data = pa.table({"id": pa.array(range(size), pa.int64()), "d": days([STORED[i % len(STORED)] for i in range(size)]), "x": [f"text {i * 7919 % size}" for i in range(size)]})
+    store = Store("KEYS3")
+    try:
+        for dictionary in (False, True):
+            put_file(spark, table, data, {VERSION_KEY: b"2.4.8"}, row_group_size=5000, use_dictionary=dictionary)
+            store.reset()
+            store.put_tree("lake/t", table)
+            setup = f"CREATE SECRET a (TYPE s3, KEY_ID 'KEYS3', SECRET 's', REGION 'us-east-1', ENDPOINT '{store.address}', URL_STYLE 'path'); "
+            for sql in ("SELECT id, d, x FROM t WHERE d = DATE'1500-03-01' ORDER BY id", "SELECT d, count(*) AS n FROM t GROUP BY d ORDER BY d NULLS LAST",
+                        "SELECT min(d) AS a, max(d) AS b, count(d) AS n FROM t", "SELECT count(*) AS n FROM t WHERE d = DATE'1500-01-10'"):
+                expected = spark.sql(sql.replace("FROM t", f"FROM delta.`{table}`")).toArrow()
+                for trust in ("false", "true"):
+                    mine = sql.replace("FROM t", f"FROM read_delta('s3://lake/t', immutable => true, trust_log_stats => {trust})")
+                    assert multiset(expected) == multiset(rows_of(binary, mine, setup)), mine
+            assert any(a.key.endswith(".parquet") for a in store.asked) and not store.wrong, store.wrong
+    finally:
+        store.close()
+
+
+def old_calendar(spark, binary, tmp, failures, cases=(legacy_writes, spark_2_footers, group_statistics, crafted_footers, many_dates, many_files, stored_dates, stored_nested_dates,
+                                                     unused_dates, bloom_filters, proven_dates, mixed_files, log_bounds, remote_dates)):
     for case in cases:
         Moments.failed.clear()
         try:

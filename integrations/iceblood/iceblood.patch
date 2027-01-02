@@ -704,34 +704,26 @@ index b7b35a6..0d60a8f 100644
              for part in tabular.parts_of(parts, i) {
                  place_part(schema, es, parts, part, if k < kids.len() { .Some(kids[k]) } else { .None }, r, ids, mut n, mut leaves, index)
 diff --git a/pkg/scan/parquet_types.blood b/pkg/scan/parquet_types.blood
-index 76500d4..0a88d07 100644
+index 76500d4..9a17933 100644
 --- a/pkg/scan/parquet_types.blood
 +++ b/pkg/scan/parquet_types.blood
-@@ -13,6 +13,31 @@ priv fn accepts_leaf(a: tabular.ParquetType, e: parquet.SchemaElement) -> bool {
+@@ -13,6 +13,23 @@ priv fn accepts_leaf(a: tabular.ParquetType, e: parquet.SchemaElement) -> bool {
      }
  }
 
-+/// A bound as the footer has it, which `st` may not have kept.
-+priv fn stored_bound(st: parquet.Statistics, kept: bool, exact: Option<bool>, bytes: [u8], t: parquet.PhysicalType) -> delta.Bound {
-+    if !st.bounded { return .Missing }
-+    if kept && exact != .Some(false) && parquet.int_bound(bytes, t) is .Some(v) { .At { value: v } } else { .Unusable }
-+}
-+
-+/// That the values of column `c` at leaf `k` mean what they say, going by all row groups, whichever a filter leaves.
++/// That the values of column `c` at leaf `k` mean what they say, going by all row groups, whichever a filter leaves, or are dates that the
++/// decoder converts.
 +priv fn check_calendar(meta: parquet.FileMetaData, df: DataFile, k: u64, c: Column, m: delta.Moment) fails { ScanError } {
 +    // The levels of a leaf have no dates.
 +    if c.levels || !meta.spark_keys.is_old_calendar() { return }
-+    let safe: bool = meta.row_groups.all(|g: parquet.RowGroup| -> bool {
-+        let .Some(chunk) = g.columns[k].meta_data else { return false }
-+        let facts = delta.ChunkFacts { rows: g.num_rows, values: chunk.num_values }
-+        if chunk.statistics is .Some(st) {
-+            facts.nulls = st.null_count
-+            facts.min = stored_bound(st, st.has_min_value, st.is_min_value_exact, st.min_value, chunk.phys_type)
-+            facts.max = stored_bound(st, st.has_max_value, st.is_max_value_exact, st.max_value, chunk.phys_type)
-+        }
-+        facts.same_in_both(m)
-+    })
-+    if safe { return }
++    let fine: bool = match (m, meta.leaves[k].unit) {
++        // The footer's decoder has looked at all bounds, and only kept this unit where they show that no date is old.
++        (.Date, .Days) => true,
++        (.Date, .OldDays) => meta.spark_keys.is_surely_old() && meta.row_groups.all(|g: parquet.RowGroup| -> bool { parquet.chunk_facts(g, k).is_sound() }),
++        (.Date, _) => false,
++        _ => meta.row_groups.all(|g: parquet.RowGroup| -> bool { parquet.chunk_facts(g, k).same_in_both(m) }),
++    }
++    if fine { return }
 +    let what: str = if m == .Date { "dates from before 1582-10-15" } else { "timestamps from before 1900" }
 +    fail .Column { name: c.name.clone(), why: "may hold $what in Spark's old calendar, which can't be read yet, in ${objstore.shown_url(df.url)}" }
 +}
@@ -739,7 +731,7 @@ index 76500d4..0a88d07 100644
  priv fn check_parquet_types(meta: parquet.FileMetaData, df: DataFile, l: Layout, spec: ScanSpec) fails { ScanError } {
      let leaves: Vec<u64> = [i for i in 0..meta.schema.len() if meta.schema[i].phys_type is .Some(_)]
      for (c, allowed) in spec.parquet_types {
-@@ -20,7 +45,14 @@ priv fn check_parquet_types(meta: parquet.FileMetaData, df: DataFile, l: Layout,
+@@ -20,7 +37,14 @@ priv fn check_parquet_types(meta: parquet.FileMetaData, df: DataFile, l: Layout,
          if is_borrowed(l.nests, spec, c) { continue }
          let col: view Column = spec.columns[c]
          let e: view parquet.SchemaElement = meta.schema[leaves[k]]
@@ -755,7 +747,7 @@ index 76500d4..0a88d07 100644
          let detail: str = match e.logical {
              .Decimal => "(${e.precision ?? 0}, ${e.scale ?? 0})",
              .Timestamp { .. } | .Time => " ${e.unit}",
-@@ -55,6 +87,7 @@ priv fn resolve_roots(meta: parquet.FileMetaData, df: DataFile, spec: ScanSpec,
+@@ -55,6 +79,7 @@ priv fn resolve_roots(meta: parquet.FileMetaData, df: DataFile, spec: ScanSpec,
              .Some(.Some(k)) => {
                  if meta.schema[k].phys_type is .None { return .Some((c, "is a group")) }
                  if es[k].rep > 0 { return .Some((c, "is repeated")) }
@@ -1018,7 +1010,7 @@ index 7c55a88..8ff4848 100644
      /// Bytes of fetched data that may wait in memory.
      pub memory: u64 = 536_870_912,
 diff --git a/pkg/scan/table.blood b/pkg/scan/table.blood
-index 3ebc9fa..eb40d1b 100644
+index 3ebc9fa..9b82ee4 100644
 --- a/pkg/scan/table.blood
 +++ b/pkg/scan/table.blood
 @@ -478,6 +478,7 @@ priv fn bind(move given: ScanSpec, t: tabular.Table) -> ScanSpec fails { ScanErr
@@ -1029,12 +1021,16 @@ index 3ebc9fa..eb40d1b 100644
      out.parquet_types = []
      if t.parquet_types.len() > 0 {
          let rules: Map<i32, u64> = Map.new()
-@@ -493,6 +494,8 @@ priv fn bind(move given: ScanSpec, t: tabular.Table) -> ScanSpec fails { ScanErr
+@@ -493,6 +494,12 @@ priv fn bind(move given: ScanSpec, t: tabular.Table) -> ScanSpec fails { ScanErr
                      fail .Column { name: col.name.clone(), why: "needs a plain top-level field without aliases for strict root matching" }
                  }
                  out.parquet_types.push((c, t.parquet_types[i].1.clone()))
-+                // Bounds don't tell which groups are complete before the calendar is checked.
-+                if out.parted == .Some(c) && t.is_dated(col.field_id) { out.parted = .None }
++                if t.is_dated(col.field_id) {
++                    // Bounds don't tell which groups are complete before the calendar is checked.
++                    if out.parted == .Some(c) { out.parted = .None }
++                    // Plain files have no such unit, so theirs stay as they are stored.
++                    if col.physical_type == .Date { out.columns[c].unit = .Days }
++                }
              }
          }
      }
@@ -1090,7 +1086,7 @@ index d6ed795..c089545 100644
          key_fields.push(f.clone())
          let kc: scan.Column = move sc
 diff --git a/pkg/parquet/meta.blood b/pkg/parquet/meta.blood
-index 07932e7..60998b8 100644
+index 07932e7..5482849 100644
 --- a/pkg/parquet/meta.blood
 +++ b/pkg/parquet/meta.blood
 @@ -261,6 +261,8 @@ pub struct Statistics {
@@ -1119,7 +1115,7 @@ index 07932e7..60998b8 100644
          if whole && fh.field_id == 1 && fh.wire_type == CT_BINARY {
              st.legacy_max = thrift_read_bytes(data, mut cur)?
              st.has_legacy_max = true
-@@ -600,6 +605,27 @@ priv fn decode_geo_statistics(data: [u8], mut cur: ThriftCursor, depth: u64) ->
+@@ -600,6 +605,45 @@ priv fn decode_geo_statistics(data: [u8], mut cur: ThriftCursor, depth: u64) ->
      .Some((sides[0]?, sides[1]?, sides[2]?, sides[3]?))
  }
 
@@ -1144,10 +1140,28 @@ index 07932e7..60998b8 100644
 +    if ours && twice { to.distrust() } else { to.note(data[key.0..key.0 + key.1], data[value.0..value.0 + value.1]) }
 +}
 +
++/// A bound as the footer has it, which `st` may not have kept.
++priv fn stored_bound(st: Statistics, kept: bool, exact: Option<bool>, bytes: [u8], t: PhysicalType) -> delta.Bound {
++    if !st.bounded { return .Missing }
++    if kept && exact != .Some(false) && int_bound(bytes, t) is .Some(v) { .At { value: v } } else { .Unusable }
++}
++
++/// What `g` says about its values of leaf `k`. What wasn't decoded isn't sound.
++pub fn chunk_facts(g: RowGroup, k: u64) -> delta.ChunkFacts {
++    let .Some(chunk) = g.columns[k].meta_data else { return delta.ChunkFacts { rows: -1, values: 0 } }
++    let facts = delta.ChunkFacts { rows: g.num_rows, values: chunk.num_values }
++    if chunk.statistics is .Some(st) {
++        facts.nulls = st.null_count
++        facts.min = stored_bound(st, st.has_min_value, st.is_min_value_exact, st.min_value, chunk.phys_type)
++        facts.max = stored_bound(st, st.has_max_value, st.is_max_value_exact, st.max_value, chunk.phys_type)
++    }
++    facts
++}
++
  priv fn decode_key_value(data: [u8], mut cur: ThriftCursor, depth: u64) -> KeyValue fails { Error } {
      if depth > MAX_THRIFT_DEPTH {
          fail .DepthLimit
-@@ -1367,6 +1393,7 @@ priv fn parse_choosing_in(footer_bytes: [u8], extent: Extent, choose: |FileMetaD
+@@ -1367,6 +1411,7 @@ priv fn parse_choosing_in(footer_bytes: [u8], extent: Extent, choose: |FileMetaD
      let has_row_groups: bool = false
      let kv: Vec<KeyValue> = Vec.new()
      let has_kv: bool = false
@@ -1155,7 +1169,7 @@ index 07932e7..60998b8 100644
      let col_orders: Vec<bool> = Vec.new()
      let has_col_orders: bool = false
      let created_by: Option<str> = .None
-@@ -1464,6 +1491,8 @@ priv fn parse_choosing_in(footer_bytes: [u8], extent: Extent, choose: |FileMetaD
+@@ -1464,6 +1509,8 @@ priv fn parse_choosing_in(footer_bytes: [u8], extent: Extent, choose: |FileMetaD
              if cnt > MAX_KV_METADATA - kv.len() {
                  fail .SizeLimit { what: "key-value metadata entries", size: cnt, most: MAX_KV_METADATA }
              }
@@ -1164,7 +1178,19 @@ index 07932e7..60998b8 100644
              if x.skip_kv {
                  for _ in 0..cnt {
                      let at: ThriftCursor = cur
-@@ -1546,6 +1575,7 @@ priv fn parse_choosing_in(footer_bytes: [u8], extent: Extent, choose: |FileMetaD
+@@ -1539,6 +1586,11 @@ priv fn parse_choosing_in(footer_bytes: [u8], extent: Extent, choose: |FileMetaD
+     let bounds: Vec<Bounding> = []
+     let fault: str = note_geo(kv, mut schema, mut bounds)
+     if shifts_times(created_by ?? "") { drop_time_bounds(schema, mut row_groups) }
++    if spark_keys.is_old_calendar() {
++        for k in 0..leaves.len() {
++            if leaves[k].unit == .Days && !row_groups.all(|g: RowGroup| -> bool { chunk_facts(g, k).same_in_both(.Date) }) { leaves[k].unit = .OldDays }
++        }
++    }
+     FileMetaData {
+         version: version,
+         schema: move schema,
+@@ -1546,6 +1598,7 @@ priv fn parse_choosing_in(footer_bytes: [u8], extent: Extent, choose: |FileMetaD
          num_rows: num_rows,
          row_groups: move row_groups,
          key_value_metadata: move kv,
@@ -1172,7 +1198,7 @@ index 07932e7..60998b8 100644
          geo_fault: move fault,
          bounds: move bounds,
          counts_nulls: counts_nulls(created_by ?? ""),
-@@ -1580,7 +1610,7 @@ priv fn drop_time_bounds(schema: Vec<SchemaElement>, mut row_groups: Vec<RowGrou
+@@ -1580,7 +1633,7 @@ priv fn drop_time_bounds(schema: Vec<SchemaElement>, mut row_groups: Vec<RowGrou
              for g in mut row_groups {
                  if g.columns[leaf].meta_data is .Some(m) && m.statistics is .Some(had) {
                      let kept: ColumnMetaData = m.clone()
@@ -1206,10 +1232,10 @@ index a6ca2bf..728457d 100644
          Dep { name: "json", source: .Path { path: "../json" } }
          Dep { name: "csv", source: .Path { path: "../csv" } }
 diff --git a/pkg/scan/parquet_types_tests.blood b/pkg/scan/parquet_types_tests.blood
-index 21075ea..c2c112a 100644
+index 21075ea..aed8a60 100644
 --- a/pkg/scan/parquet_types_tests.blood
 +++ b/pkg/scan/parquet_types_tests.blood
-@@ -293,3 +293,14 @@ test "strict primitive roots distinguish absent fields from ambiguous names, gro
+@@ -293,3 +293,17 @@ test "strict primitive roots distinguish absent fields from ambiguous names, gro
          if !ok { assert !e.counted && e.bounds.len() == 0 }
      }
  }
@@ -1221,7 +1247,10 @@ index 21075ea..c2c112a 100644
 +        let t = restricted_table(typ, [])
 +        t.parquet_types = if rule is .Some(r) { [(tabular.PLAIN_ID, [r.clone()])] } else { [] }
 +        let c = Column { name: "i", field_id: tabular.PLAIN_ID, kind: .Int, unit: unit_of(typ) }
-+        assert bind(ScanSpec { columns: [move c], ranges: [], parted: .Some(0) }, t)?.parted == if told { .Some(0) } else { .None }
++        let out = bind(ScanSpec { columns: [move c], ranges: [], parted: .Some(0) }, t)?
++        assert out.parted == if told { .Some(0) } else { .None }
++        // Only those are to be converted.
++        assert (out.columns[0].unit == .Days) == !told
 +    }
 +}
 diff --git a/pkg/scan/plain.blood b/pkg/scan/plain.blood
@@ -1242,16 +1271,70 @@ index e651d48..93ef8b8 100644
      FooterPlan { of: move of, spec: move spec, fields: move fields }
  }
 diff --git a/pkg/tabular/parquet_types.blood b/pkg/tabular/parquet_types.blood
-index dbb069a..b037948 100644
+index dbb069a..0724679 100644
 --- a/pkg/tabular/parquet_types.blood
 +++ b/pkg/tabular/parquet_types.blood
 @@ -14,4 +14,9 @@ pub struct ParquetType {
      /// Optional restriction on FIXED_LEN_BYTE_ARRAY.
      pub length: Option<i32> = .None,
      pub unsigned: bool = false,
-+    /// Refuse a file in which Spark's old calendar gives the column's values another meaning.
++    /// Where Spark's old calendar gives the column's values another meaning, convert dates and refuse timestamps, or refuse both where that isn't clear.
 +    pub dated: bool = false,
  }
 +
 +/// Whether stored values of field `id` say nothing until a scan has checked their calendar.
 +pub fn Table.is_dated(t: Table, id: i32) -> bool { t.parquet_types.any(|r: (i32, Vec<ParquetType>)| -> bool { r.0 == id && r.1.any(|a: ParquetType| -> bool { a.dated }) }) }
+diff --git a/pkg/engine/footers.blood b/pkg/engine/footers.blood
+index 2b44342..64b987c 100644
+--- a/pkg/engine/footers.blood
++++ b/pkg/engine/footers.blood
+@@ -200,7 +200,7 @@ priv fn stored_datum(f: tabular.Field, e: parquet.SchemaElement, l: parquet.Leaf
+         _ => .None,
+     }
+     match f.typ {
+-        .Bool | .Int | .Long | .Date => if whole is .Some(v) && l.unit is .None | .Days { .Some(.Int(v)) } else { .None },
++        .Bool | .Int | .Long | .Date => if whole is .Some(v) && l.unit is .None | .Days | .OldDays { .Some(.Int(v)) } else { .None },
+         .Time | .Timestamp | .TimestampTz | .TimestampNs | .TimestampTzNs => {
+             let .Some(v) = whole else { return .None }
+             let nanos: bool = f.typ is .TimestampNs | .TimestampTzNs
+diff --git a/pkg/parquet/units.blood b/pkg/parquet/units.blood
+index 1434c49..6ca2d3c 100644
+--- a/pkg/parquet/units.blood
++++ b/pkg/parquet/units.blood
+@@ -14,6 +14,8 @@ pub enum TimeUnit {
+     DayAndNanos
+     /// Dates, as days since 1970. A column of them can become one of times.
+     Days
++    /// The same, but some may be of Spark's old calendar. Only a reader that wants [[TimeUnit.Days]] has them converted.
++    OldDays
+     /// No time, but a number that never is below zero. `INT32` and `INT64` hold it, so to them its upper half
+     /// is.
+     Unsigned32
+@@ -59,6 +61,7 @@ priv enum UnitChange {
+     /// Down to the unit that the time is in.
+     Over(i64)
+     FromDays { nanos: bool }
++    FromOldDays
+     /// A number of 32 bits without a sign.
+     Unsign
+     /// One of 64, whose second word is 0 whatever its first one is.
+@@ -97,8 +100,9 @@ priv fn change_of(pt: PhysicalType, from: TimeUnit, to: TimeUnit) -> UnitChange
+         (.Millis, .Nanos) => .Times(1_000_000),
+         (.Micros, .Nanos) => .Times(1_000),
+         (.Nanos, .Micros) => .Over(1_000),
+-        (.Days, .Micros) => .Times(86_400_000_000),
+-        (.Days, .Nanos) => .Times(86_400_000_000_000),
++        (.Days | .OldDays, .Micros) => .Times(86_400_000_000),
++        (.Days | .OldDays, .Nanos) => .Times(86_400_000_000_000),
++        (.OldDays, .Days) => .FromOldDays,
+         (.DayAndNanos, .Micros) => .FromDays { nanos: false },
+         (.DayAndNanos, .Nanos) => .FromDays { nanos: true },
+         _ => .None,
+@@ -191,6 +195,7 @@ priv fn convert_units(how: UnitChange, mut xs: [i64]) fails { Error } {
+             }
+         }
+         .ToReal => { for x in mut xs { x = std.f64.to_bits(x.to_f64()).to_i64() } }
++        .FromOldDays => { for x in mut xs { x = delta.gregorian_day(x) } }
+         _ => {}
+     }
+ }
