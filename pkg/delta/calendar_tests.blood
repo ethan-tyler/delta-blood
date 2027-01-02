@@ -39,9 +39,8 @@ test "without a Spark version values are as they are stored" {
     assert !is_old([("ARROW:schema", "2.4.8"), ("geo", "")])
     // As in Spark, which looks at the other key only where there is a version.
     assert !is_old([(LEGACY_DATETIME_KEY, "")])
-    // Keys count by their exact names. INT96 has a key of its own.
+    // Keys count by their exact names.
     assert !is_old([("ORG.APACHE.SPARK.VERSION", "2.4.8"), ("org.apache.spark.version2", "2.4.8")])
-    assert !is_old([(SPARK_VERSION_KEY, "3.5.0"), ("org.apache.spark.legacyINT96", "")])
 }
 
 test "a version has to be new as text, which is how Spark compares it" {
@@ -200,4 +199,96 @@ test "a null count that can't be right is no ground for reading dates" {
         ChunkFacts { rows: 11, ..good },
         ChunkFacts { rows: -1, values: 0 },
     ] { assert !bad.is_sound() && !bad.same_in_both(.Date) }
+}
+
+/// Whether a footer with these pairs has its INT96 values in the old calendar.
+priv fn is_old_96(pairs: [(str, str)]) -> bool {
+    let keys = SparkKeys.new()
+    for (key, value) in pairs { keys.note(std.bytes.of_str(key), std.bytes.of_str(value)) }
+    keys.is_old_int96()
+}
+
+test "INT96 is of the old calendar before Spark 3.1 and with a key of its own" {
+    for old in ["2.4.8", "3.0.0", "3.0.3", "3.0.1-amzn-0", "1.6.3"] { assert is_old_96([(SPARK_VERSION_KEY, old.clone())]) }
+    for new in ["3.1.0", "3.1.0-SNAPSHOT", "3.1.1.3.1.7270.0-253", "3.5.0", "4.1.1"] { assert !is_old_96([(SPARK_VERSION_KEY, new.clone())]) }
+    for value in ["", "false"] { assert is_old_96([(LEGACY_INT96_KEY, value.clone()), (SPARK_VERSION_KEY, "4.1.1")]) }
+    // Each key is about its own values only.
+    assert !is_old_96([(SPARK_VERSION_KEY, "4.1.1"), (LEGACY_DATETIME_KEY, "")]) && !is_old([(SPARK_VERSION_KEY, "4.1.1"), (LEGACY_INT96_KEY, "")])
+    assert is_spark_key(std.bytes.of_str(LEGACY_INT96_KEY))
+    // Without a version values are as they are stored, whatever else is there.
+    assert !is_old_96([]) && !is_old_96([(LEGACY_INT96_KEY, "")])
+}
+
+test "INT96 of an unclear version counts as old" {
+    for odd in ["", "3", "3.1", "3.x", "v3.5.0", "three", "10.0.0", "03.1.0"] { assert is_old_96([(SPARK_VERSION_KEY, odd.clone())]) }
+    assert is_old_96([(SPARK_VERSION_KEY, "4.1.1"), (SPARK_VERSION_KEY, "3.0.3")]) && is_old_96([(SPARK_VERSION_KEY, "3.0.3"), (SPARK_VERSION_KEY, "4.1.1")])
+    let keys = SparkKeys.new()
+    keys.distrust()
+    keys.note(std.bytes.of_str(SPARK_VERSION_KEY), std.bytes.of_str("4.1.1"))
+    assert keys.is_old_int96()
+}
+
+priv const EPOCH_DAY: i64 = 2_440_588
+/// The last whole day on either side of 1970 whose microseconds fit in 64 bits.
+priv const FAR_DAYS: i64 = 106_751_991
+
+test "INT96 becomes the microseconds that Spark 4.1.1 makes of it" {
+    for (day, nanos, micros) in [
+        (EPOCH_DAY, 0i64, 0i64), (EPOCH_DAY, 1_999, 1), (EPOCH_DAY - 1, 86_399_999_999_999, -1), (EPOCH_DAY - 1, 86_399_999_998_001, -2),
+        // Nanoseconds outside of a day are added as they are, and lose what is below a microsecond toward zero.
+        (EPOCH_DAY, -1, 0), (EPOCH_DAY, -1_999, -1), (EPOCH_DAY, 86_400_000_000_000, 86_400_000_000),
+        (EPOCH_DAY, std.i64.MAX, 9_223_372_036_854_775), (EPOCH_DAY, std.i64.MIN, -9_223_372_036_854_775),
+        // Days are numbers with a sign.
+        (0, 0, -210_866_803_200_000_000), (-5, 0, -210_867_235_200_000_000),
+        (EPOCH_DAY + FAR_DAYS, 0, 9_223_372_022_400_000_000), (EPOCH_DAY - FAR_DAYS, 0, -9_223_372_022_400_000_000),
+        (EPOCH_DAY + FAR_DAYS, 14_454_775_806_999, 9_223_372_036_854_775_806), (EPOCH_DAY - FAR_DAYS, -14_454_775_808_000, std.i64.MIN),
+    ] { assert int96_instant(day, nanos, false) == .At { micros: micros } }
+}
+
+test "INT96 that Spark would wrap around is out of range" {
+    for (day, nanos) in [
+        (EPOCH_DAY + FAR_DAYS, 14_454_775_808_000i64), (EPOCH_DAY - FAR_DAYS, -14_454_775_809_000), (2_147_483_647, 0), (-2_147_483_648, 0),
+        // The engine has these two for infinity.
+        (EPOCH_DAY + FAR_DAYS, 14_454_775_807_000), (EPOCH_DAY - FAR_DAYS, -14_454_775_807_000),
+    ] { for old in [false, true] { assert int96_instant(day, nanos, old) == .OutOfRange } }
+    // The sum fits, though the days alone don't.
+    assert int96_instant(EPOCH_DAY + FAR_DAYS + 1, -86_400_000_000_000, false) == .At { micros: 9_223_372_022_400_000_000 }
+}
+
+test "old INT96 is read from 1900 on" {
+    // 1900-01-01 and the last nanosecond before it.
+    assert int96_instant(2_415_021, 0, true) == .At { micros: MICROS }
+    assert int96_instant(2_415_020, 86_399_999_999_999, true) == .OldCalendar
+    assert int96_instant(2_415_020, 86_399_999_999_999, false) == .At { micros: MICROS - 1 }
+    assert int96_instant(0, 0, true) == .OldCalendar
+}
+
+test "milliseconds become microseconds where those fit" {
+    for (ms, micros) in [(0i64, 0i64), (1_500, 1_500_000), (-1, -1_000), (9_223_372_036_854_775, 9_223_372_036_854_775_000), (-9_223_372_036_854_775, -9_223_372_036_854_775_000)] {
+        assert millis_instant(ms) == .At { micros: micros }
+    }
+    for ms in [9_223_372_036_854_776i64, -9_223_372_036_854_776, std.i64.MAX, std.i64.MIN, -std.i64.MAX] { assert millis_instant(ms) == .OutOfRange }
+}
+
+test "an instant that can't be read is told apart from any that can" {
+    for micros in [0i64, -1, std.i64.MIN, std.i64.MAX] {
+        let (low, high) = Instant.At { micros: micros }.words()
+        assert low == micros && high == micros >> 63 && why_unread(high) is .None
+    }
+    assert why_unread(Instant.OldCalendar.words().1) is .Some(_) && why_unread(Instant.OutOfRange.words().1) is .Some(_)
+    assert why_unread(Instant.OldCalendar.words().1) != why_unread(Instant.OutOfRange.words().1)
+}
+
+test "milliseconds have the same cutoff as microseconds" {
+    assert Moment.Millis.agrees_from() * 1_000 == MICROS
+    assert from_min(MICROS / 1_000).same_in_both(.Millis) && !from_min(MICROS / 1_000 - 1).same_in_both(.Millis)
+}
+
+test "an unread instant may be anything that Spark could make of it" {
+    let (_, old) = Instant.OldCalendar.words()
+    let (_, far) = Instant.OutOfRange.words()
+    // Those of the old calendar stay before 3 January 1900 in any zone.
+    for lo in [std.i64.MIN, 0 - 3_000_000_000_000_000, MICROS, MICROS + 86_400_000_000] { assert may_reach(old, lo) && may_reach(far, lo) }
+    for lo in [MICROS + 2 * 86_400_000_000, 0, std.i64.MAX] { assert !may_reach(old, lo) && may_reach(far, lo) }
+    for high in [0i64, -1] { assert !may_reach(high, std.i64.MIN) }
 }

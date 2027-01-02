@@ -3,18 +3,23 @@
 /// footer. Read as they are stored, its old values are wrong.
 ///
 /// This is the rule of Spark 4.1.1, in `DataSourceUtils.datetimeRebaseSpec` and `RebaseDateTime`, except that a file counts as old, too,
-/// if it isn't clear what its version is. `timestamp_ntz` never was in that calendar, and INT96 has other keys and another version.
+/// if it isn't clear what its version is. `timestamp_ntz` never was in that calendar. INT96 has a key and a version of its own, as in
+/// `DataSourceUtils.int96RebaseSpec`.
 namespace delta
 
 pub const SPARK_VERSION_KEY: str = "org.apache.spark.version"
 /// Its presence counts, whatever the value.
 pub const LEGACY_DATETIME_KEY: str = "org.apache.spark.legacyDateTime"
 
-/// What a column has that depends on the calendar: days, or microseconds of an INT64, since 1970.
+/// The same for INT96.
+pub const LEGACY_INT96_KEY: str = "org.apache.spark.legacyINT96"
+
+/// What a column has that depends on the calendar: days, or microseconds or milliseconds of an INT64, since 1970.
 @derive(Copy, Eq, Show)
 pub enum Moment {
     Date
     Timestamp
+    Millis
 }
 
 /// The first value from which on both calendars agree: 1582-10-15, or 1900-01-01T00:00:00Z. The latter is the last switch of any time
@@ -23,6 +28,7 @@ pub fn Moment.agrees_from(m: Moment) -> i64 {
     match m {
         .Date => -141_427,
         .Timestamp => -2_208_988_800_000_000,
+        .Millis => -2_208_988_800_000,
     }
 }
 
@@ -37,6 +43,64 @@ pub fn gregorian_day(stored: i64) -> i64 {
     stored + 2 - std.i64.div_floor(year, 100) + std.i64.div_floor(year, 400)
 }
 
+/// A stored timestamp as microseconds since 1970, or why there is none.
+@derive(Copy, Eq, Show)
+pub enum Instant {
+    At { micros: i64 }
+    /// It is of the old calendar and from before 1900, where it depends on a time zone what Spark makes of it.
+    OldCalendar
+    /// Its microseconds don't fit in 64 bits. Spark lets some of these wrap around. The two that the engine has for infinity are also among them.
+    OutOfRange
+}
+
+/// The instant of an INT96 with the Julian day `day`, which has a sign, and `nanos`. It is as by `ParquetRowConverter.binaryToSQLTimestamp`:
+/// nanoseconds may be outside of a day, and what is below a microsecond is dropped toward zero. Of those within a day that is down.
+pub fn int96_instant(day: i64, nanos: i64, old: bool) -> Instant {
+    let part: i64 = nanos / 1_000
+    // 1970-01-01 is day 2,440,588.
+    let days: i64 = day - 2_440_588 + std.i64.div_floor(part, MICROS_OF_DAY)
+    let rest: i64 = part - std.i64.div_floor(part, MICROS_OF_DAY) * MICROS_OF_DAY
+    // Toward zero first, so that only a sum that doesn't fit overflows.
+    let (whole, more): (i64, i64) = if days < 0 { (days + 1, rest - MICROS_OF_DAY) } else { (days, rest) }
+    let .Ok(start) = try std.i64.checked_mul(whole, MICROS_OF_DAY) else { return .OutOfRange }
+    let .Ok(micros) = try std.i64.checked_add(start, more) else { return .OutOfRange }
+    if is_far(micros) { return .OutOfRange }
+    if old && micros < Moment.Timestamp.agrees_from() { .OldCalendar } else { .At { micros: micros } }
+}
+
+priv const MICROS_OF_DAY: i64 = 86_400_000_000
+
+/// The instant of milliseconds since 1970. Spark fails where they don't fit.
+pub fn millis_instant(ms: i64) -> Instant {
+    match try std.i64.checked_mul(ms, 1_000) { .Ok(micros) => .At { micros: micros }, _ => .OutOfRange }
+}
+
+/// Whether the engine takes `micros` for infinity.
+priv fn is_far(micros: i64) -> bool { micros == std.i64.MAX || micros == -std.i64.MAX }
+
+/// The instant as a number of two words, the lower one first. One that can't be read has a second word that no number of 64 bits has,
+/// so that it can go along with its row, which may turn out not to be wanted. [[why_unread]] tells.
+pub fn Instant.words(t: Instant) -> (i64, i64) {
+    match t {
+        .At { micros } => (micros, micros >> 63),
+        .OldCalendar => (0, std.i64.MIN),
+        .OutOfRange => (0, std.i64.MIN + 1),
+    }
+}
+
+/// Why an instant with the second word `high` can't be read, if it can't.
+pub fn why_unread(high: i64) -> Option<str> {
+    if high == Instant.OldCalendar.words().1 { return .Some("is from before 1900 in Spark's old calendar, which isn't converted for timestamps") }
+    if high == Instant.OutOfRange.words().1 { return .Some("is a timestamp whose microseconds don't fit in 64 bits") }
+    .None
+}
+
+/// Whether an instant with the second word `high` can't be read, but may be `lo` or later. Spark moves those of the old
+/// calendar from just before 1900 by 24.5 hours at most, in the zone Pacific/Kiritimati, and so none to 3 January 1900 or later.
+pub fn may_reach(high: i64, lo: i64) -> bool {
+    high == Instant.OutOfRange.words().1 || high == Instant.OldCalendar.words().1 && lo < Moment.Timestamp.agrees_from() + 2 * MICROS_OF_DAY
+}
+
 /// What the key-value pairs of a footer say about its calendar. It is as small for any footer, so that a footer can be kept with it.
 @derive(Copy, Eq, Show)
 pub struct SparkKeys {
@@ -47,6 +111,9 @@ pub struct SparkKeys {
     priv early: bool = false,
     priv other: bool = false,
     priv legacy: bool = false,
+    /// The same two for INT96: whether a version isn't clearly 3.1 or later, and whether its key is there.
+    priv old_int96: bool = false,
+    priv legacy_int96: bool = false,
     /// See [[SparkKeys.distrust]].
     priv torn: bool = false,
 }
@@ -55,41 +122,46 @@ pub struct SparkKeys {
 pub fn SparkKeys.new() -> SparkKeys { SparkKeys {} }
 
 /// Whether `key` is one that [[SparkKeys]] goes by.
-pub fn is_spark_key(key: [u8]) -> bool { std.bytes.eq(key, std.bytes.of_str(SPARK_VERSION_KEY)) || std.bytes.eq(key, std.bytes.of_str(LEGACY_DATETIME_KEY)) }
+pub fn is_spark_key(key: [u8]) -> bool { [SPARK_VERSION_KEY, LEGACY_DATETIME_KEY, LEGACY_INT96_KEY].any(|k: str| -> bool { std.bytes.eq(key, std.bytes.of_str(k)) }) }
 
 /// Takes note of a pair with such a key that can be read in more than one way. The file counts as old, but not surely.
 pub fn SparkKeys.distrust(mut k: SparkKeys) {
     k.torn = true
     k.versioned = true
     k.old = true
+    k.old_int96 = true
 }
 
 /// Takes note of a pair, as its bytes are in the file. One without a value has an empty one here.
 pub fn SparkKeys.note(mut k: SparkKeys, key: [u8], value: [u8]) {
     if std.bytes.eq(key, std.bytes.of_str(SPARK_VERSION_KEY)) {
         k.versioned = true
-        if !is_new_version(value) { k.old = true }
+        if !is_new_version(value, "3.0.0") { k.old = true }
+        if !is_new_version(value, "3.1.0") { k.old_int96 = true }
         if is_early_version(value) { k.early = true } else { k.other = true }
-    } else if std.bytes.eq(key, std.bytes.of_str(LEGACY_DATETIME_KEY)) { k.legacy = true }
+    } else if std.bytes.eq(key, std.bytes.of_str(LEGACY_DATETIME_KEY)) { k.legacy = true } else if std.bytes.eq(key, std.bytes.of_str(LEGACY_INT96_KEY)) { k.legacy_int96 = true }
 }
 
-/// Whether the file has its dates and timestamps in the old calendar. Without a Spark version it hasn't, as by Spark's default.
+/// Whether the file has its dates and INT64 timestamps in the old calendar. Without a Spark version it hasn't, as by Spark's default.
 pub fn SparkKeys.is_old_calendar(k: SparkKeys) -> bool { k.versioned && (k.old || k.legacy) }
 
-/// Whether that is beyond doubt, so that dates can be converted. What else counts as old may be new to Spark.
+/// The same for its INT96 timestamps.
+pub fn SparkKeys.is_old_int96(k: SparkKeys) -> bool { k.versioned && (k.old_int96 || k.legacy_int96) }
+
+/// Whether [[SparkKeys.is_old_calendar]] is beyond doubt, so that dates can be converted. What else counts as old may be new to Spark.
 pub fn SparkKeys.is_surely_old(k: SparkKeys) -> bool { k.versioned && !k.torn && (k.legacy || k.early && !k.other) }
 
 /// Whether `v` is ASCII and starts with 0, 1 or 2, a dot and a digit.
 priv fn is_early_version(v: [u8]) -> bool { v.len() >= 3 && v[0] >= '0' && v[0] <= '2' && v[1] == '.' && is_digit(v[2]) && !v.any(|c: u8| -> bool { c >= 0x80 }) }
 
-/// Whether `v` is ASCII, starts with a number, a dot and a digit, and is 3.0.0 or later as Spark compares it, which is as text. Its number
+/// Whether `v` is ASCII, starts with a number, a dot and a digit, and is `least` or later as Spark compares it, which is as text. Its number
 /// is at least 3 then, too. As text 10.0.0 comes before 3.0.0, so Spark 4.1.1 would convert its values, though that version isn't likely to
 /// have written old ones. Neither answer is safe, so it counts as old.
-priv fn is_new_version(v: [u8]) -> bool {
+priv fn is_new_version(v: [u8], least: str) -> bool {
     let i: u64 = 0
     while i < v.len() && is_digit(v[i]) { i += 1 }
     if i + 1 >= v.len() || v[i] != '.' || !is_digit(v[i + 1]) || v.any(|c: u8| -> bool { c >= 0x80 }) { return false }
-    std.bytes.cmp(v, std.bytes.of_str("3.0.0")) != .Less
+    std.bytes.cmp(v, std.bytes.of_str(least)) != .Less
 }
 
 priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }

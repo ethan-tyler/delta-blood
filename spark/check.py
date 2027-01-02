@@ -7,7 +7,7 @@ import subprocess
 import sys
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -726,6 +726,8 @@ class Moments:
     def sources(self, sql, trusts=(False, True)):
         # Spark's own subscripts count from 0 and fail on an empty list.
         sql = re.sub(r"get\((.+?), 0\)", r"\1[1]", sql)
+        # Iceblood takes a literal without a zone for a wall time.
+        sql = sql.replace("TIMESTAMP_NTZ'", "TIMESTAMP'")
         return [sql.replace("FROM t", f"FROM {scan(self.table, self.version, trust)} t") for trust in trusts]
 
     def each(self, queries, run, trusts=(False, True)):
@@ -756,6 +758,15 @@ class Moments:
         def run(sql, _):
             for without in (False, True):
                 query(self.binary, sql, error=f"column {column}: may hold " if column else OLD_CALENDAR, without=without)
+
+        self.each(queries, run, trusts)
+
+    def unread(self, why, *queries, trusts=(False, True)):
+        """Refused for one value, and by the name of its column."""
+
+        def run(sql, _):
+            for without in (False, True):
+                query(self.binary, sql, error=why, without=without)
 
         self.each(queries, run, trusts)
 
@@ -1047,7 +1058,10 @@ def put_file(spark, table, data, keys, **options):
     pq.write_table(data.replace_schema_metadata(keys), path, **options)
     path.with_name(f".{path.name}.crc").unlink(missing_ok=True)
     rewrite_adds(spark, table, lambda add: [{**add, "size": path.stat().st_size, "stats": None}])
-    return pq.read_metadata(path)
+    footer = pq.read_metadata(path)
+    # PyArrow leaves them out if it isn't to store its own schema.
+    assert keys.items() <= (footer.metadata or {}).items(), footer.metadata
+    return footer
 
 
 def days(values, typ=pa.date32()):
@@ -1230,8 +1244,321 @@ def remote_dates(spark, binary, tmp):
         store.close()
 
 
+INT96_KEY = b"org.apache.spark.legacyINT96"
+INT96_MODE = "spark.sql.parquet.int96RebaseModeInWrite"
+TIMESTAMP_TYPE = "spark.sql.parquet.outputTimestampType"
+DAY_NANOS = 86400 * 10**9
+EPOCH_DAY = 2440588
+OLD_INSTANT = " is from before 1900 in Spark's old calendar"
+FAR_INSTANT = " is a timestamp whose microseconds don't fit in 64 bits"
+
+
+def utc(text):
+    return f"TIMESTAMP'{text}+00:00'"
+
+
+def write_instants(spark, table, kind, mode, rows, zone="UTC", dictionary=True, properties=""):
+    """Spark's own file with timestamps of one of its three types."""
+    conf = {TIMESTAMP_TYPE: kind, INT96_MODE: mode, DATETIME_MODE: mode, "spark.sql.session.timeZone": zone, "parquet.enable.dictionary": str(dictionary).lower()}
+    before = {key: spark.conf.get(key, None) for key in conf}
+    for key, value in conf.items():
+        spark.conf.set(key, value)
+    try:
+        spark.sql(f"CREATE TABLE delta.`{table}` USING DELTA {properties} AS SELECT /*+ COALESCE(1) */ {rows}")
+    finally:
+        for key, value in before.items():
+            spark.conf.unset(key) if value is None else spark.conf.set(key, value)
+    for path in data_files(table):
+        footer = pq.read_metadata(path)
+        kinds = {footer.schema.column(i).physical_type for i in range(len(footer.schema)) if "INT96" in str(footer.schema.column(i)) or "Timestamp" in str(footer.schema.column(i).logical_type)}
+        # `timestamp_ntz` is always INT64 here.
+        assert ("INT96" in kinds) == (kind == "INT96"), kinds
+        assert ((INT96_KEY if kind == "INT96" else LEGACY_KEY) in footer.metadata) == (mode == "LEGACY"), footer.metadata
+
+
+def put_int96(spark, table, columns, keys, **options):
+    """Replace the only file of a table by one with these columns, where a list of pairs is one of INT96: each pair has the Julian day and the nanoseconds."""
+    marks, data = {}, {}
+
+    def placeholders(pairs):
+        # Twelve bytes that occur nowhere else, in place of which the real ones are written.
+        out = []
+        for pair in pairs:
+            if pair is not None:
+                marks.setdefault(pair, 0x1A2B3C4D0000 + len(marks))
+            out.append(None if pair is None else marks[pair])
+        return pa.array(out, pa.int64()).cast(pa.timestamp("ns"))
+
+    def built(value):
+        return value(placeholders) if callable(value) else value if isinstance(value, pa.Array) else placeholders(value)
+
+    for name, value in columns.items():
+        data[name] = built(value)
+    put_file(spark, table, pa.table(data), keys, use_deprecated_int96_timestamps=True, compression="none", **options)
+    (path,) = data_files(table)
+    content = path.read_bytes()
+    for (day, nanos), mark in marks.items():
+        place = mark.to_bytes(8, "little") + EPOCH_DAY.to_bytes(4, "little")
+        assert content.count(place), (day, nanos)
+        content = content.replace(place, nanos.to_bytes(8, "little", signed=True) + day.to_bytes(4, "little", signed=True))
+    path.write_bytes(content)
+
+
+def at(text, nanos=0):
+    """The Julian day and nanoseconds of a time in UTC."""
+    moment = datetime.fromisoformat(text)
+    return (moment.toordinal() + 1721425, ((moment.hour * 60 + moment.minute) * 60 + moment.second) * 10**9 + moment.microsecond * 1000 + nanos)
+
+
+OF_INSTANT = (
+    "SELECT id, t.t AS v FROM t", f"SELECT id, x FROM t WHERE t.t = {utc('2020-01-01 00:00:00')}", f"SELECT count(*) AS n FROM t WHERE t.t >= {utc('1969-12-31 23:59:59.999999')}",
+    f"SELECT id FROM t WHERE t.t IN ({utc('1900-01-01 00:00:00')}, {utc('2020-01-01 00:00:00.000001')})", f"SELECT id FROM t WHERE t.t <> {utc('2020-01-01 00:00:00')} AND x = 3",
+    f"SELECT id FROM t WHERE t.t < {utc('1969-12-31 23:59:59.999999')} OR x = 7", "SELECT id FROM t WHERE t.t IS NULL", "SELECT count(*) AS n FROM t WHERE t.t IS NOT NULL",
+    "SELECT min(t.t) AS a, max(t.t) AS b, count(t.t) AS n, count(DISTINCT t.t) AS k FROM t", "SELECT min(t.t) AS a FROM t WHERE x = 3", "SELECT max(t.t) AS a FROM t",
+    "SELECT DISTINCT t.t AS v FROM t", "SELECT t.t AS v, count(*) AS n, sum(id) AS s FROM t GROUP BY t.t", "SELECT t.t AS v, x, count(*) AS n FROM t GROUP BY t.t, x",
+    "SELECT t.t AS v, id FROM t ORDER BY t.t NULLS FIRST, id LIMIT 300", "SELECT t.t AS v, id FROM t ORDER BY t.t DESC NULLS LAST, id LIMIT 30", "SELECT t.t AS v FROM t ORDER BY t.t NULLS LAST LIMIT 3",
+    "SELECT t.id, o.x FROM t JOIN (SELECT t.t AS k, x FROM t WHERE id < 40) o ON t.t = o.k WHERE t.id >= 1900",
+)
+
+
+def as_ntz(sql):
+    return sql.replace("t.t", "t.n").replace("+00:00'", "'").replace("TIMESTAMP'", "TIMESTAMP_NTZ'")
+
+
+def as_field(sql):
+    return sql.replace("t.t", "t.s.t")
+
+
+def written_instants(spark, binary, tmp):
+    """All three types and both modes of Spark, with writers in two zones. Only old values that were written in the old calendar are refused."""
+    ages = {"old": ("0001-01-01 00:00:00", "1899-12-31 23:59:59.999999", "9999-12-31 23:59:59.999999"), "modern": ("1900-01-01 00:00:00", "1969-12-31 23:59:59.999999", "9999-12-31 23:59:59.999999")}
+    for kind in ("INT96", "TIMESTAMP_MILLIS", "TIMESTAMP_MICROS"):
+        for mode, zone, dictionary in (("LEGACY", "UTC", True), ("LEGACY", "America/Los_Angeles", False), ("CORRECTED", "UTC", False), ("CORRECTED", "America/Los_Angeles", True)):
+            for age, values in ages.items():
+                table = tmp / f"written-{kind}-{mode}-{zone[:3]}-{age}"
+                t = f"CASE id % 5 WHEN 0 THEN {utc(values[0])} WHEN 1 THEN {utc(values[1])} WHEN 2 THEN {utc(values[2])} WHEN 3 THEN {utc('2020-01-01 00:00:00.123456')} END"
+                write_instants(spark, table, kind, mode, f"""id, {t} AS t, named_struct('t', {t}) AS s, array({t}) AS l, map(coalesce({t}, {utc('2001-01-01 00:00:00')}), id) AS m,
+                    CAST('{values[0]}' AS TIMESTAMP_NTZ) AS n FROM range(0, 40, 1, 1)""", zone, dictionary)
+                q = Moments(spark, binary, table)
+                q.same("SELECT count(*) AS n FROM t", "SELECT id, t.n AS v FROM t", "SELECT min(t.n) AS v FROM t")
+                first = f"SELECT id FROM t WHERE t.t = {utc(values[0])}"
+                whole = ("SELECT id, t.t AS v FROM t", "SELECT min(t.t) AS a, max(t.t) AS b, count(t.t) AS n FROM t", first, f"SELECT id FROM t WHERE t.t <= {utc(values[1])}",
+                         "SELECT t.s.t AS v FROM t", "SELECT get(l, 0) AS v FROM t", "SELECT get(map_keys(m), 0) AS v FROM t")
+                if (mode, age) != ("LEGACY", "old"):
+                    q.same(*whole)
+                elif kind != "INT96":
+                    q.refused(*whole)
+                else:
+                    q.unread(OLD_INSTANT, *whole)
+                    # No old value can be as late as this, and some rows have none.
+                    q.same(f"SELECT id, t.t AS v FROM t WHERE t.t > {utc('1950-01-01 00:00:00')}", "SELECT id, t.t AS v FROM t WHERE id % 5 = 2 AND id = 2", "SELECT count(t.t) AS n FROM t")
+
+
+READABLE = [at("1900-01-01"), at("1900-01-01", 999), at("1969-12-31T23:59:59.999999", 1), at("1969-12-31T23:59:59.999998", 999), at("1970-01-01"), at("1970-01-01", 1999),
+            at("2020-01-01"), at("2020-01-01T00:00:00.000001", 1), at("2262-04-12"), at("9999-12-31T23:59:59.999999", 999), (EPOCH_DAY, -1), (EPOCH_DAY, -1999),
+            (EPOCH_DAY, DAY_NANOS), (EPOCH_DAY + 10, 5 * DAY_NANOS + 1999), None]
+EARLY = [at("0001-01-01"), at("1500-02-28"), at("1582-10-04T12:00:00"), at("1582-10-15"), at("1899-12-31T23:59:59.999999", 999)]
+
+
+def stored_instants(spark, binary, tmp):
+    """INT96 as its bytes are: below a microsecond, before 1970, and with nanoseconds outside of a day, over several row groups and pages."""
+    size = 2000
+    layout = {"row_group_size": 600, "data_page_size": 1024, "write_batch_size": 100, "write_page_index": True}
+    for name, keys, values, options in (
+        ("new", {VERSION_KEY: b"3.1.0"}, READABLE + EARLY, {}), ("unversioned", {INT96_KEY: b""}, READABLE + EARLY, {"use_dictionary": False, "data_page_version": "2.0"}),
+        # Without an old value these are read, too.
+        ("spark2", {VERSION_KEY: b"2.4.8"}, READABLE, {"use_dictionary": False}), ("spark30", {VERSION_KEY: b"3.0.3"}, READABLE, {}), ("legacy", {VERSION_KEY: b"4.1.1", INT96_KEY: b""}, READABLE, {"dictionary_pagesize_limit": 100}),
+    ):
+        table = tmp / f"stored-{name}"
+        write_instants(spark, table, "INT96", "CORRECTED", "id, TIMESTAMP'2020-01-01' AS t, TIMESTAMP_NTZ'2020-01-01' AS n, id AS x, named_struct('t', TIMESTAMP'2020-01-01') AS s FROM range(1)")
+        rows = [values[i * 7 % len(values)] for i in range(size)]
+        put_int96(spark, table, {
+            "id": pa.array(range(size), pa.int64()), "t": rows, "n": [(READABLE + EARLY)[i % 20] for i in range(size)], "x": pa.array([i % 11 for i in range(size)], pa.int64()),
+            "s": lambda of: pa.StructArray.from_arrays([of(rows)], names=["t"]),
+        }, keys, **layout, **options)
+        q = Moments(spark, binary, table)
+        q.same(*OF_INSTANT)
+        q.same(*map(as_field, OF_INSTANT[:9]), "SELECT id, t.n AS v FROM t", *map(as_ntz, OF_INSTANT[1:9]))
+
+
+def unread_instants(spark, binary, tmp):
+    """Old values and ones out of range fail where a query needs them, and nowhere else: not in deleted rows, in rows that a filter leaves out, or in a dictionary alone."""
+    far = (EPOCH_DAY + 106751991, 14454775808000)
+    for name, bad, keys, why in (
+        ("old", at("1850-01-01"), {VERSION_KEY: b"2.4.8"}, OLD_INSTANT), ("old30", at("1899-12-31T23:59:59.999999", 999), {VERSION_KEY: b"3.0.1"}, OLD_INSTANT), ("oldest", at("0001-01-01"), {VERSION_KEY: b"4.1.1", INT96_KEY: b""}, OLD_INSTANT),
+        ("far", far, {VERSION_KEY: b"4.1.1"}, FAR_INSTANT), ("below", (-(2**31), 0), {VERSION_KEY: b"2.4.8"}, FAR_INSTANT), ("infinite", (far[0], far[1] - 1000), {}, FAR_INSTANT),
+    ):
+        for dictionary in {"old": (True, False), "far": (True, False), "old30": (False,), "oldest": (True,), "below": (False,), "infinite": (True,)}[name]:
+            table = tmp / f"unread-{name}-{dictionary}"
+            write_instants(spark, table, "INT96", "CORRECTED", """id, TIMESTAMP'2020-01-01' AS t, TIMESTAMP_NTZ'2020-01-01' AS n, id AS x, named_struct('t', TIMESTAMP'2020-01-01') AS s, array(TIMESTAMP'2020-01-01') AS l,
+                map(TIMESTAMP'2020-01-01', TIMESTAMP'2020-01-01') AS m FROM range(1)""", properties="TBLPROPERTIES ('delta.enableDeletionVectors'='true')")
+            size = 3000
+            fine = [v for v in READABLE if v is not None]
+            rows = [bad if i in (1234, 2345) else fine[i % len(fine)] for i in range(size)]
+            offsets = pa.array(range(size + 1), pa.int32())
+            put_int96(spark, table, {
+                "id": pa.array(range(size), pa.int64()), "t": rows, "n": rows, "x": pa.array([i % 11 if i not in (1234, 2345) else 100 for i in range(size)], pa.int64()),
+                "s": lambda of: pa.StructArray.from_arrays([of(rows)], names=["t"]), "l": lambda of: pa.ListArray.from_arrays(offsets, of(rows)), "m": lambda of: pa.MapArray.from_arrays(offsets, of(rows), of(fine[:1] * size)),
+            }, keys, row_group_size=2500, use_dictionary=dictionary)
+            q = Moments(spark, binary, table)
+            needed = (
+                "SELECT t.t AS v FROM t", "SELECT min(t.t) AS v FROM t", "SELECT max(t.t) AS v FROM t", "SELECT DISTINCT t.t AS v FROM t", "SELECT t.t AS v, count(*) AS n FROM t GROUP BY t.t", "SELECT count(DISTINCT t.t) AS n FROM t",
+                "SELECT t.t AS v, id FROM t ORDER BY t.t, id LIMIT 5", "SELECT t.t AS v, id FROM t ORDER BY t.t DESC, id LIMIT 5", f"SELECT count(*) AS n FROM t WHERE t.t < {utc('1900-01-01 00:00:00')}", f"SELECT id FROM t WHERE t.t <= {utc('1900-01-02 00:00:00')} AND x < 200",
+                "SELECT t.t AS v FROM t WHERE x = 100", f"SELECT id FROM t WHERE t.t <> {utc('2020-01-01 00:00:00')}", "SELECT t.id FROM t JOIN (SELECT TIMESTAMP'1900-01-01 00:00:00+00:00' AS k) o ON t.t = o.k",
+                "SELECT t.s.t AS v FROM t", "SELECT min(t.s.t) AS v FROM t", "SELECT get(l, 0) AS v FROM t", "SELECT get(map_keys(m), 0) AS v FROM t", "SELECT get(l, 0) AS v FROM t WHERE x >= 9",
+                # A map is read as a whole.
+                "SELECT get(map_values(m), 0) AS v FROM t",
+            )
+            unneeded = (
+                "SELECT id, x FROM t", "SELECT count(t.t) AS n FROM t", "SELECT t.t AS v FROM t WHERE x < 50", "SELECT min(t.t) AS a, max(t.t) AS b FROM t WHERE x = 3", "SELECT t.t AS v, count(*) AS n FROM t WHERE x <> 100 GROUP BY t.t",
+                "SELECT t.t AS v, id FROM t WHERE x < 50 ORDER BY t.t, id LIMIT 5", "SELECT t.t AS v, id FROM t WHERE id < 1000", "SELECT t.s.t AS v FROM t WHERE x < 50", "SELECT get(l, 0) AS v FROM t WHERE x < 50", "SELECT get(map_keys(m), 0) AS v FROM t WHERE x < 50",
+                f"SELECT id FROM t WHERE t.t = {utc('1900-01-01 00:00:00')} AND x < 50", "SELECT t.id FROM t JOIN (SELECT CAST(5 AS BIGINT) AS k) o ON t.x = o.k WHERE t.t IS NOT NULL",
+            )
+            q.unread(why, *needed)
+            q.same(*unneeded)
+            later = (f"SELECT id, t.t AS v FROM t WHERE t.t >= {utc('1950-01-01 00:00:00')}", f"SELECT count(*) AS n FROM t WHERE t.t = {utc('2020-01-01 00:00:00')}", f"SELECT max(t.t) AS v FROM t WHERE t.t > {utc('1950-01-01 00:00:00')}")
+            if why == OLD_INSTANT:
+                # Whatever Spark makes of an old value, it isn't that late. `timestamp_ntz` has none.
+                q.same(*later, "SELECT id, t.n AS v FROM t", "SELECT min(t.n) AS v FROM t")
+            else:
+                q.unread(why, *later, "SELECT t.n AS v FROM t", "SELECT min(t.n) AS v FROM t")
+            spark.sql(f"DELETE FROM delta.`{table}` WHERE x = 100")
+            assert any('"deletionVector":{' in line for path in (table / "_delta_log").glob("*.json") for line in path.read_text().splitlines())
+            q.same(*needed, *unneeded, *later, "SELECT t.n AS v FROM t")
+            Moments(spark, binary, table, 0).unread(why, *needed[:2])
+    table = tmp / "unread-dictionary"
+    write_instants(spark, table, "INT96", "CORRECTED", "TIMESTAMP'2020-01-01' AS t FROM range(1)")
+    # A column without nulls, whose page has one run of 8 codes of 1 bit. The third is the second value, and then no row has it any more.
+    fine, bad = at("2020-01-01"), at("0001-01-01")
+    put_int96(spark, table, {"t": [fine, fine, bad]}, {VERSION_KEY: b"2.4.8"})
+    (path,) = data_files(table)
+    content = path.read_bytes()
+    assert content.count(b"\x01\x03\x04") == 1
+    Moments(spark, binary, table).unread(OLD_INSTANT, "SELECT t.t AS v FROM t")
+    path.write_bytes(content.replace(b"\x01\x03\x04", b"\x01\x03\x00"))
+    Moments(spark, binary, table).same("SELECT t.t AS v FROM t", "SELECT min(t.t) AS v FROM t", "SELECT count(*) AS n FROM t WHERE t.t < TIMESTAMP'1900-01-01 00:00:00+00:00'", "SELECT t.t AS v, count(*) AS n FROM t GROUP BY t.t", "SELECT DISTINCT t.t AS v FROM t")
+
+
+def annotated_instants(spark, binary, tmp):
+    """INT64 as milliseconds or microseconds, of UTC or not, with both annotations or one of them, in columns of both types."""
+    size = 1500
+    for unit, code in (("ms", 9), ("us", 10)):
+        for zone in ("UTC", None):
+            for form in ("both", "new", "older") if zone else ("both", "new"):
+                table = tmp / f"annotated-{unit}-{zone}-{form}"
+                write_instants(spark, table, "TIMESTAMP_MICROS", "CORRECTED", "id, TIMESTAMP'2020-01-01' AS t, TIMESTAMP_NTZ'2020-01-01' AS n, id AS x FROM range(1)")
+                by = 1 if unit == "ms" else 1000
+                values = [[-62135596800000, -2208988800001, -1, 0, 1577836800000, 253402300799999, None][i % 7] for i in range(size)]
+                stamps = pa.array([None if v is None else v * by for v in values], pa.int64()).cast(pa.timestamp(unit, zone))
+                data = pa.table({"id": pa.array(range(size), pa.int64()), "t": stamps, "n": stamps, "x": pa.array([i % 11 for i in range(size)], pa.int64())})
+                put_file(spark, table, data, {}, row_group_size=400, store_schema=False, use_dictionary=zone is None)
+
+                def change(footer):
+                    for name in (b"t", b"n"):
+                        head = b"\x18\x01" + name
+                        old = bytes([0x25, 2 * code])
+                        logical = bytes([0x8C, 0x11 if zone else 0x12, 0x1C, 0x1C if unit == "ms" else 0x2C, 0, 0, 0, 0])
+                        whole = head + old + b"\x4c" + logical
+                        footer = replaced(footer, whole, {"new": head + b"\x6c" + logical, "older": head + old}[form])
+                    return footer
+
+                # PyArrow leaves the older annotation out where it would say too much.
+                if zone is None:
+                    (path,) = data_files(table)
+                    if bytes([0x25, 2 * code]) + b"\x4c" not in path.read_bytes():
+                        if form == "both":
+                            continue
+                        form = "both"
+                if form != "both":
+                    rewrite_footers(spark, table, change)
+                q = Moments(spark, binary, table)
+                q.same(*(OF_INSTANT if unit == "ms" else OF_INSTANT[:9]))
+                q.same(*map(as_ntz, OF_INSTANT[:9] if zone else OF_INSTANT))
+    table = tmp / "annotated-far"
+    write_instants(spark, table, "TIMESTAMP_MICROS", "CORRECTED", "id, TIMESTAMP'2020-01-01' AS t, TIMESTAMP_NTZ'2020-01-01' AS n FROM range(1)")
+    far = pa.array([0, 2**62], pa.int64()).cast(pa.timestamp("ms", "UTC"))
+    put_file(spark, table, pa.table({"id": pa.array([0, 1], pa.int64()), "t": far, "n": far}), {}, store_schema=False)
+    for column in ("t", "n"):
+        for trust in (False, True):
+            source = scan(table, "latest", trust)
+            query(binary, f"SELECT {column} FROM {source}", error=f"column {column}{FAR_INSTANT}")
+            query(binary, f"SELECT id, epoch_us({column}) AS v FROM {source} WHERE id = 0", [{"id": 0, "v": 0}])
+    for name, stored in (("nanoseconds", pa.array([1500], pa.int64()).cast(pa.timestamp("ns", "UTC"))), ("unannotated", pa.array([1500], pa.int64()))):
+        table = tmp / name
+        write_instants(spark, table, "TIMESTAMP_MICROS", "CORRECTED", "TIMESTAMP'2020-01-01' AS t, TIMESTAMP_NTZ'2020-01-01' AS n FROM range(1)")
+        put_file(spark, table, pa.table({"t": stored, "n": stored}), {}, store_schema=False)
+        for column in ("t", "n"):
+            try:
+                spark.sql(f"SELECT {column} FROM delta.`{table}`").collect()
+                raise AssertionError(f"Spark reads {name} as {column}")
+            except AssertionError:
+                raise
+            except Exception:
+                query(binary, f"SELECT {column} FROM {scan(table, 'latest', False)}", error="is of another type than")
+
+
+def mixed_instants(spark, binary, tmp):
+    """Files of all three types in one table, with deletion vectors, an earlier version and joins from one to another."""
+    for layout in ("flat", "mapped"):
+        table = tmp / f"mixed-instants-{layout}"
+        rows = """id, CASE id % 500 WHEN 0 THEN TIMESTAMP'0001-01-01 00:00:00+00:00' WHEN 1 THEN TIMESTAMP'9999-12-31 23:59:59.999+00:00' WHEN 2 THEN NULL
+            ELSE timestamp_millis(-2208988800000 + (id % 400) * 86399999) END AS t, TIMESTAMP_NTZ'1500-01-01 00:00:00' AS n, id % 7 AS x"""
+        extra = ", 'delta.columnMapping.mode'='name'" if layout == "mapped" else ""
+        write_instants(spark, table, "INT96", "CORRECTED", f"{rows} FROM range(0, 2000, 1, 1)", properties=f"TBLPROPERTIES ('delta.enableDeletionVectors'='true'{extra})")
+        for kind, start in (("TIMESTAMP_MILLIS", 2000), ("TIMESTAMP_MICROS", 4000)):
+            spark.conf.set(TIMESTAMP_TYPE, kind)
+            spark.sql(f"INSERT INTO delta.`{table}` SELECT /*+ COALESCE(1) */ {rows} FROM range({start}, {start + 2000}, 1, 1)")
+        spark.conf.set(TIMESTAMP_TYPE, "TIMESTAMP_MICROS")
+        queries = (
+            *OF_INSTANT[:-1], "SELECT t.t AS v, id FROM t ORDER BY t.t DESC NULLS LAST, id",
+            "SELECT t.id, o.id AS i FROM t JOIN (SELECT id, t.t AS k FROM t WHERE id >= 2000 AND id < 2100) o ON t.t = o.k WHERE t.id < 2000",
+            "SELECT t.id, o.id AS i FROM t JOIN (SELECT id, t.t AS k FROM t WHERE id < 100) o ON t.t = o.k WHERE t.id >= 2000",
+        )
+        Moments(spark, binary, table).same(*queries)
+        spark.sql(f"DELETE FROM delta.`{table}` WHERE id % 3 = 0")
+        (commit,) = (table / "_delta_log").glob("*3.json")
+        assert sum('"deletionVector"' in line and '"add"' in line for line in commit.read_text().splitlines()) == 3
+        Moments(spark, binary, table).same(*queries)
+        Moments(spark, binary, table, 1).same("SELECT id, t.t AS v FROM t", "SELECT min(t.t) AS a, max(t.t) AS b FROM t")
+        Moments(spark, binary, table, 0).same("SELECT id, t.t AS v FROM t", "SELECT t.t AS v, count(*) AS n FROM t GROUP BY t.t")
+
+
+def remote_instants(spark, binary, tmp):
+    """The same over S3, where a filter's columns are read first. A filter then has to keep what can't be read for the second look."""
+    size = 20000
+    table = tmp / "remote-instants"
+    write_instants(spark, table, "INT96", "CORRECTED", "id, TIMESTAMP'2020-01-01' AS t, 1L AS x, 'x' AS y FROM range(1)")
+    fine = [v for v in READABLE if v is not None]
+    store = Store("KEYS3")
+    setup = "CREATE SECRET a (TYPE s3, KEY_ID 'KEYS3', SECRET 's', REGION 'us-east-1', ENDPOINT '{}', URL_STYLE 'path'); ".format(store.address)
+    try:
+        for dictionary in (False, True):
+            rows = [at("1700-01-01") if i == 12345 else fine[i % len(fine)] for i in range(size)]
+            put_int96(spark, table, {"id": pa.array(range(size), pa.int64()), "t": rows, "x": pa.array([100 if i == 12345 else i % 11 for i in range(size)], pa.int64()), "y": pa.array([f"text {i * 7919 % size}" for i in range(size)])},
+                      {VERSION_KEY: b"2.4.8"}, row_group_size=5000, use_dictionary=dictionary)
+            store.reset()
+            store.put_tree("lake/t", table)
+            for sql, fails in (
+                (f"SELECT id, y FROM t WHERE t = {utc('2020-01-01 00:00:00')}", False), (f"SELECT id, t, y FROM t WHERE t >= {utc('1950-01-01 00:00:00')} AND x = 3", False),
+                (f"SELECT id, y FROM t WHERE t < {utc('1900-01-02 00:00:00')} AND x < 50", False), (f"SELECT id, y FROM t WHERE t < {utc('1900-01-02 00:00:00')}", True),
+                (f"SELECT y FROM t WHERE t < {utc('1900-01-02 00:00:00')} AND x = 100", True), ("SELECT t, count(*) AS n FROM t WHERE x < 50 GROUP BY t", False), ("SELECT min(t) AS a, max(t) AS b FROM t", True),
+                ("SELECT t, y FROM t WHERE x < 50 ORDER BY t, id LIMIT 10", False), ("SELECT t, y FROM t ORDER BY t DESC, id LIMIT 10", True), ("SELECT count(t) AS n FROM t", False),
+            ):
+                expected = spark.sql(sql.replace("FROM t", f"FROM delta.`{table}`")).toArrow()
+                for trust in ("false", "true"):
+                    mine = sql.replace("FROM t", f"FROM read_delta('s3://lake/t', immutable => true, trust_log_stats => {trust})")
+                    if fails:
+                        query(binary, setup + mine, error=f"column t{OLD_INSTANT}")
+                    else:
+                        assert multiset(expected) == multiset(rows_of(binary, mine, setup)), mine
+            assert any(a.key.endswith(".parquet") for a in store.asked) and not store.wrong, store.wrong
+    finally:
+        store.close()
+
+
 def old_calendar(spark, binary, tmp, failures, cases=(legacy_writes, spark_2_footers, group_statistics, crafted_footers, many_dates, many_files, stored_dates, stored_nested_dates,
-                                                     unused_dates, bloom_filters, proven_dates, mixed_files, log_bounds, remote_dates)):
+                                                     unused_dates, bloom_filters, proven_dates, mixed_files, log_bounds, remote_dates, written_instants, stored_instants, unread_instants,
+                                                     annotated_instants, mixed_instants, remote_instants)):
     for case in cases:
         Moments.failed.clear()
         try:
@@ -1255,7 +1582,7 @@ def run(binary):
         .config("spark.databricks.delta.snapshotPartitions", "2")
         .config("spark.sql.session.timeZone", "UTC")
         .config("spark.hadoop.parquet.block.size", "16384")
-        # Delta Blood does not yet support Spark's default INT96 timestamps.
+        # Spark's default is INT96, which has its own cases.
         .config("spark.sql.parquet.outputTimestampType", "TIMESTAMP_MICROS")
         .config("spark.ui.enabled", "false")
         .getOrCreate()

@@ -159,7 +159,14 @@ priv fn representations(typ: tabular.Type) -> Vec<tabular.ParquetType> {
         .Bool => [tabular.ParquetType { physical: .Boolean }],
         .Date => [tabular.ParquetType { physical: .Int32, logical: .Date, dated: true }],
         .Text => [tabular.ParquetType { physical: .ByteArray, logical: .Text }],
-        .Timestamp | .TimestampTz => [tabular.ParquetType { physical: .Int64, logical: .Timestamp { utc: typ is .TimestampTz }, unit: .Micros, dated: typ is .TimestampTz }],
+        // Spark reads them alike for both types, whatever the file says of UTC.
+        .Timestamp | .TimestampTz => {
+            let out: Vec<tabular.ParquetType> = [tabular.ParquetType { physical: .Int96 }]
+            for unit in [parquet.TimeUnit.Micros, .Millis] {
+                for utc in [true, false] { out.push(tabular.ParquetType { physical: .Int64, logical: .Timestamp { utc: utc }, unit: unit, dated: typ is .TimestampTz }) }
+            }
+            move out
+        },
         .Binary => [tabular.ParquetType { physical: .ByteArray }],
         .Float => [tabular.ParquetType { physical: .Float }],
         .Double => [tabular.ParquetType { physical: .Double }],

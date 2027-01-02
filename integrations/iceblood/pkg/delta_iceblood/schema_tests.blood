@@ -18,3 +18,15 @@ test "delta.flatten assigns preorder ids, subtree sizes and required flags" {
     assert parts[0].form == .Struct && parts[1].form == .List && parts[2].form == .Map
     assert parts[3].typ == .Text && parts[4].typ == .Long && parts[5].typ == .Bool
 }
+
+test "both timestamp types take INT96, and INT64 of milliseconds or microseconds with or without UTC" {
+    for typ in [tabular.Type.TimestampTz, .Timestamp] {
+        let rules = representations(typ)
+        assert rules.len() == 5 && rules[0] == tabular.ParquetType { physical: .Int96 }
+        for r in rules[1..] {
+            assert r.physical == .Int64 && r.unit is .Micros | .Millis && r.logical is .Timestamp { .. }
+            // `timestamp_ntz` never was of the old calendar.
+            assert r.dated == (typ == .TimestampTz)
+        }
+    }
+}
