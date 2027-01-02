@@ -1130,19 +1130,6 @@ index e651d48..93ef8b8 100644
      let fields: Option<SpecFields> = if t.typed || t.parquet_types.len() > 0 { .Some(spec_fields(t, spec)) } else { .None }
      FooterPlan { of: move of, spec: move spec, fields: move fields }
  }
-diff --git a/pkg/scan/rivals.blood b/pkg/scan/rivals.blood
-index 6faf487..d4b8d42 100644
---- a/pkg/scan/rivals.blood
-+++ b/pkg/scan/rivals.blood
-@@ -57,7 +57,7 @@ priv fn set_group_rivals(mut files: Vec<DataFile>, spec: ScanSpec, pool: objstor
-     for i in 0..files.len() {
-         let mine: Option<Vec<Rival>> = metas.with<Option<Vec<Rival>>>(i, |m: parquet.FileMetaData| -> Option<Vec<Rival>> {
-             laid_out(mut layout, m, files[i], spec)
--            if needs_paths(spec) && (try check_kinds(m, files[i], layout[0], spec)) is .Err(_) { return .None }
-+            if (needs_paths(spec) || spec.parquet_types.len() > 0) && (try check_kinds(m, files[i], layout[0], spec)) is .Err(_) { return .None }
-             group_ranges(m, i, layout[0].cols, spec)
-         })
-         if mine is .Some(xs) { for x in xs { all.push(x) } } else { known = false }
 diff --git a/pkg/tabular/parquet_types.blood b/pkg/tabular/parquet_types.blood
 index dbb069a..cda5329 100644
 --- a/pkg/tabular/parquet_types.blood

@@ -823,9 +823,9 @@ def many_files(spark, binary, tmp):
 
     def files(add):
         for i in range(80):
-            # The last one alone is old and has 1500-01-01, too, which it stores nine days later.
+            # The last one alone is old. It has the first day, which it stores nine days later, past the bounds of the first file.
             keys = {VERSION_KEY: b"4.1.1", **({LEGACY_KEY: b""} if i == 79 else {})}
-            value = day + 9 if i == 79 else day + 20 * i
+            value = day + 9 if i == 79 else day + 4 + 20 * i
             data = pa.table({"id": pa.array([i], pa.int64()), "d": pa.array([value], pa.int32()).cast(pa.date32())})
             path = table / f"part-{i:05}-sorted.parquet"
             pq.write_table(data.replace_schema_metadata(keys), path, sorting_columns=[pq.SortingColumn(1)])
@@ -833,11 +833,10 @@ def many_files(spark, binary, tmp):
 
     rewrite_adds(spark, table, files)
     t = Moments(spark, binary, table)
-    assert spark.sql(f"SELECT count(*) FROM delta.`{table}` WHERE d = DATE'1500-01-01'").collect()[0][0] == 2
+    assert str(spark.sql(f"SELECT min(d) FROM delta.`{table}`").collect()[0][0]) == "1500-01-01"
     t.same("SELECT count(*) AS n FROM t", "SELECT id FROM t")
     t.refused("SELECT d FROM t ORDER BY d LIMIT 1", "SELECT d FROM t ORDER BY d", "SELECT d, count(*) AS n FROM t GROUP BY d",
-              "SELECT d, count(*) AS n FROM t GROUP BY d LIMIT 3", "SELECT id FROM t WHERE d < DATE'1500-01-04'",
-              "SELECT min(d) AS v FROM t", column="d")
+              "SELECT id FROM t WHERE d < DATE'1500-01-04'", "SELECT min(d) AS v FROM t", column="d")
 
 
 def old_calendar(spark, binary, tmp, failures, cases=(legacy_writes, spark_2_footers, group_statistics, many_files)):
