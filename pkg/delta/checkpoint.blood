@@ -186,8 +186,9 @@ pub fn CheckpointReplay.finish(move s: CheckpointReplay, move segment: Segment) 
     if segment.uuid && !s.metadata_seen { fail .Corrupt { what: "missing checkpointMetadata" } }
     if s.references.len() != s.consumed { fail .Corrupt { what: "unread checkpoint sidecar" } }
     if s.metadata_seen || s.references.len() > 0 { validate_v2(s)? }
-    validate_counts(s)?
+    let actions = s.file_actions()
     s.seen = Set.new()
     let image = finish_checkpoint(move s.image)?
+    validate_counts(s.checkpoint_tags, s.references, actions, image.live.len())?
     Replay { segment: move segment, image: move image }
 }

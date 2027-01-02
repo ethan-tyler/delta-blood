@@ -46,6 +46,15 @@ def run(binary, parent, suffix):
     sql = f"select sum(amount) as total from {source(table)}"
     query(binary,sql,[{"total":330}])
     query(binary,f"select sum(amount) as total from {source(table,1)}",[{"total":350}])
+    if suffix.endswith("parquet"):
+        # Unknown values must never be decoded, even for repeated keys.
+        unknown = [("future", None), ("future", b"\xff")]
+        raw = schema.set(0, pa.field("checkpointMetadata", pa.struct([
+            ("version", pa.int64()), ("tags", pa.map_(pa.string(), pa.binary()))])))
+        rows = [{"checkpointMetadata":{"version":1, "tags":unknown}}, *top[1:]]
+        batch = pa.Table.from_pylist(rows, schema=raw).cast(schema, safe=False)
+        pq.write_table(batch, target)
+        query(binary,sql,[{"total":330}])
     # Keep the history complete so a fallback would mask the bad checkpoint.
     first = Path(copy(ROOT / "orders" / "_delta_log" / f"{0:020}.json", log))
     at_one = f"select sum(amount) as total from {source(table,1)}"

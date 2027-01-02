@@ -44,11 +44,12 @@ priv fn checkpoint_text(c: scan.Cell, name: str) -> str fails { delta.Error } {
     std.text.from_utf8(b) catch { _ => fail .Corrupt { what: "invalid UTF-8 in checkpoint $name" } }
 }
 
-priv fn checkpoint_pairs(c: scan.Cell, name: str) -> Vec<(str, Option<str>)> fails { delta.Error } {
+priv fn checkpoint_pairs(c: scan.Cell, name: str, counts_only: bool = false) -> Vec<(str, Option<str>)> fails { delta.Error } {
     let .Map(pairs) = c else { fail .Corrupt { what: "missing checkpoint $name" } }
     let out: Vec<(str, Option<str>)> = []
     for (k, v) in pairs {
         let key: str = checkpoint_text(k, name)?
+        if counts_only && !delta.is_checkpoint_count(key) { continue }
         let value: Option<str> = if v.is_null() { .None } else { .Some(checkpoint_text(v, name)?) }
         out.push((move key, move value))
     }
@@ -121,7 +122,7 @@ priv fn checkpoint_row(r: Vec<scan.Cell>) -> delta.CheckpointRow fails { delta.E
         let tags = r[5].field(1)
         return delta.CheckpointRow {
             checkpoint_version: .Some(v),
-            checkpoint_tags: if tags.is_null() { [] } else { checkpoint_pairs(tags, "checkpointMetadata.tags")? },
+            checkpoint_tags: if tags.is_null() { [] } else { checkpoint_pairs(tags, "checkpointMetadata.tags", true)? },
         }
     }
     delta.CheckpointRow {

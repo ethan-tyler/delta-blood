@@ -49,21 +49,26 @@ priv fn validate_v2(s: CheckpointReplay) fails { Error } {
     if !s.metadata_seen || !declared(s.image.protocol, "v2Checkpoint") { fail .Corrupt { what: "missing V2 metadata or protocol" } }
 }
 
+/// Projection can skip the value bytes for every other checkpoint tag.
+pub fn is_checkpoint_count(key: str) -> bool {
+    key == "sidecarNumActions" || key == "sidecarSizeInBytes" || key == "numOfAddFiles"
+}
+
 // Only a finished replay has all the file identities, including DV tombstones.
-priv fn validate_counts(s: CheckpointReplay) fails { Error } {
+priv fn validate_counts(tags: Vec<(str, Option<str>)>, refs: Vec<Sidecar>, actions: u64, adds: u64) fails { Error } {
     let checked: Set<str> = Set.new()
-    for (key, value) in s.checkpoint_tags {
-        if key != "sidecarNumActions" && key != "sidecarSizeInBytes" && key != "numOfAddFiles" { continue }
+    for (key, value) in tags {
+        if !is_checkpoint_count(key) { continue }
         if !checked.insert(key.clone()) { fail .Corrupt { what: "duplicate checkpoint tag $key" } }
         let .Some(raw) = value else { fail .Corrupt { what: "invalid checkpoint tag $key" } }
         let recorded = std.text.parse_i64(raw) catch { _ => fail .Corrupt { what: "invalid checkpoint tag $key" } }
         if recorded < 0 { fail .Corrupt { what: "negative checkpoint tag $key" } }
         let actual: u64 = 0
-        if key == "numOfAddFiles" { actual = s.image.live.len() }
+        if key == "numOfAddFiles" { actual = adds }
         else if key == "sidecarNumActions" {
-            if s.references.len() > 0 { actual = s.file_actions() }
+            if refs.len() > 0 { actual = actions }
         } else {
-            for ref in s.references {
+            for ref in refs {
                 if actual > std.i64.MAX.to_u64() - ref.size.to_u64() { fail .Corrupt { what: "sidecarSizeInBytes sum overflow" } }
                 actual += ref.size.to_u64()
             }
@@ -112,11 +117,13 @@ priv fn json_checkpoint_action(mut s: CheckpointReplay, mut seen: CommitState, l
     if action.key_eq("checkpointMetadata") {
         unique_keys(v)?
         let tags: Vec<(str, Option<str>)> = []
-        if v.get_field("tags")? is .Some(map) && map.kind()? != .Null {
+        if v.get_field("tags")? is .Some(map) && map.kind()? == .Object {
             let fields = map
             while fields.next_field()? is .Some(f) {
+                let key = f.key_str()?
+                if !is_checkpoint_count(key) { continue }
                 let value: Option<str> = if f.value.kind()? == .Str { .Some(f.value.as_str()?) } else { .None }
-                tags.push((f.key_str()?, move value))
+                tags.push((move key, move value))
             }
         }
         project_v2(mut s, CheckpointRow { checkpoint_version: .Some(v.field("version")?.as_i64()?), checkpoint_tags: move tags })?
