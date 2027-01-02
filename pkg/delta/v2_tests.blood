@@ -50,3 +50,67 @@ test "a checkpoint that is passed over leaves the version to an older base, or f
     let .Some(base) = plan_log(cleaned, .None)?.checkpoint() else { assert false; return }
     assert (try plan_log(pass_over(cleaned, base), .None)) is .Err(.Unsupported { .. })
 }
+
+priv fn counted_checkpoint(json: bool, key: str, value: Option<str>, inline: bool, size: i64 = 10) fails { Error } {
+    let plan = plan_log([UUID_JSON], .None)?
+    let .Some(base) = plan.checkpoint() else { assert false; return }
+    let s = if json {
+        let raw = if value is .Some(v) { "\"$v\"" } else { "null" }
+        let tags = if key == "" { "" } else { ",\"tags\":{\"$key\":$raw}" }
+        let protocol = "{\"protocol\":{\"minReaderVersion\":3,\"minWriterVersion\":7,\"readerFeatures\":[\"v2Checkpoint\"],\"writerFeatures\":[\"v2Checkpoint\"]}}"
+        let meta = contract_meta()
+        json_checkpoint(base, "{\"checkpointMetadata\":{\"version\":1$tags}}\n$protocol\n$meta")?
+    } else {
+        let state = begin_checkpoint(base, 0)
+        let tags: Vec<(str, Option<str>)> = []
+        if key != "" { tags.push((key.clone(), value.clone())) }
+        state.feed([.Ok(CheckpointRow { checkpoint_version: .Some(1), checkpoint_tags: move tags }),
+            .Ok(CheckpointRow { protocol: .Some(CheckpointProtocol { reader: 3, writer: 7,
+                reader_features: .Some(["v2Checkpoint"]), writer_features: .Some(["v2Checkpoint"]) }) }),
+            base_rows()[1].clone()])
+        move state
+    }
+    let add = CheckpointRow { add: .Some(CheckpointAdd { path: "a", size: 1, partition_values: [] }) }
+    let remove = CheckpointRow { remove: .Some("b") }
+    if inline { s.feed([.Ok(move add), .Ok(move remove)]) }
+    else {
+        let a = Sidecar { path: "a.parquet", size: size, modified: 1 }
+        let b = Sidecar { path: "b.parquet", size: 2, modified: 1 }
+        s.feed([.Ok(CheckpointRow { sidecar: .Some(a.clone()) }), .Ok(CheckpointRow { sidecar: .Some(b.clone()) })])
+        let first = begin_checkpoint(base, 0)
+        first.feed([.Ok(move add)])
+        s = CheckpointReplay.include(move s, a, move first)?
+        let second = begin_checkpoint(base, 0)
+        second.feed([.Ok(move remove)])
+        s = CheckpointReplay.include(move s, b, move second)?
+    }
+    let _ = CheckpointReplay.finish(move s, move plan)?
+}
+
+test "optional V2 counts include tombstones only in sidecar actions" {
+    for json in [false, true] {
+        for inline in [false, true] {
+            counted_checkpoint(json, "", .None, inline)?
+            counted_checkpoint(json, "future", .Some("unknown"), inline)?
+            let cases: Vec<(str, str)> = [
+                ("sidecarNumActions", if inline { "0" } else { "2" }),
+                ("sidecarSizeInBytes", if inline { "0" } else { "12" }),
+                ("numOfAddFiles", "1"),
+            ]
+            for (key, actual) in cases {
+                counted_checkpoint(json, key, .Some(actual.clone()), inline)?
+                let result = try counted_checkpoint(json, key, .Some("3"), inline)
+                let .Err(.Corrupt { what }) = result else { assert false; return }
+                assert what == "checkpoint $key recorded 3, actual $actual"
+                for bad in ["oops", "-1", "9223372036854775808"] {
+                    let failure = try counted_checkpoint(json, key, .Some(bad.clone()), inline)
+                    let .Err(.Corrupt { what }) = failure else { assert false; return }
+                    let reason = if bad == "-1" { "negative" } else { "invalid" }
+                    assert what == "$reason checkpoint tag $key"
+                }
+                assert (try counted_checkpoint(json, key, .None, inline)) is .Err(.Corrupt { .. })
+            }
+        }
+        assert (try counted_checkpoint(json, "sidecarSizeInBytes", .Some("0"), false, std.i64.MAX)) is .Err(.Corrupt { what: "sidecarSizeInBytes sum overflow" })
+    }
+}

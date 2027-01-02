@@ -28,7 +28,8 @@ priv fn checkpoint_fields(root: str) -> Vec<tabular.Field> fails { scan.ScanErro
         ",{\"id\":28,\"name\":\"sidecar\",\"type\":{\"type\":\"struct\",\"fields\":[",
         "{\"id\":29,\"name\":\"path\",\"type\":\"string\"},{\"id\":38,\"name\":\"sizeInBytes\",\"type\":\"long\"},{\"id\":39,\"name\":\"modificationTime\",\"type\":\"long\"}]}}",
         ",{\"id\":30,\"name\":\"checkpointMetadata\",\"type\":{\"type\":\"struct\",\"fields\":[",
-        "{\"id\":31,\"name\":\"version\",\"type\":\"long\"}]}}]}",
+        "{\"id\":31,\"name\":\"version\",\"type\":\"long\"},",
+        "{\"id\":48,\"name\":\"tags\",\"type\":{\"type\":\"map\",\"key-id\":49,\"key\":\"string\",\"value-id\":50,\"value\":\"string\",\"value-required\":false}}]}}]}",
     ], "")
     let fields: Vec<tabular.Field> = tabular.parse_fields(std.json.Cursor.new(schema)) catch { _ => fail corrupt(root, "invalid checkpoint projection") }
     for f in mut fields {
@@ -117,7 +118,11 @@ priv fn checkpoint_row(r: Vec<scan.Cell>) -> delta.CheckpointRow fails { delta.E
     }
     if metadata {
         let .Some(v) = r[5].field(0).int() else { fail .Corrupt { what: "missing checkpointMetadata version" } }
-        return delta.CheckpointRow { checkpoint_version: .Some(v) }
+        let tags = r[5].field(1)
+        return delta.CheckpointRow {
+            checkpoint_version: .Some(v),
+            checkpoint_tags: if tags.is_null() { [] } else { checkpoint_pairs(tags, "checkpointMetadata.tags")? },
+        }
     }
     delta.CheckpointRow {
         vector: if r[2].is_null() { checkpoint_vector(r[3].field(1))? } else { checkpoint_vector(r[2].field(3))? },
