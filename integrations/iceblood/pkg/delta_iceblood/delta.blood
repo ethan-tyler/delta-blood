@@ -157,9 +157,9 @@ priv fn representations(typ: tabular.Type) -> Vec<tabular.ParquetType> {
         .Long => [tabular.ParquetType { physical: .Int64 }, tabular.ParquetType { physical: .Int64, logical: .Integer { bits: 64 } }],
         .Int => [tabular.ParquetType { physical: .Int32 }, tabular.ParquetType { physical: .Int32, logical: .Integer { bits: 32 } }],
         .Bool => [tabular.ParquetType { physical: .Boolean }],
-        .Date => [tabular.ParquetType { physical: .Int32, logical: .Date }],
+        .Date => [tabular.ParquetType { physical: .Int32, logical: .Date, dated: true }],
         .Text => [tabular.ParquetType { physical: .ByteArray, logical: .Text }],
-        .Timestamp | .TimestampTz => [tabular.ParquetType { physical: .Int64, logical: .Timestamp { utc: typ is .TimestampTz }, unit: .Micros }],
+        .Timestamp | .TimestampTz => [tabular.ParquetType { physical: .Int64, logical: .Timestamp { utc: typ is .TimestampTz }, unit: .Micros, dated: typ is .TimestampTz }],
         .Binary => [tabular.ParquetType { physical: .ByteArray }],
         .Float => [tabular.ParquetType { physical: .Float }],
         .Double => [tabular.ParquetType { physical: .Double }],
@@ -243,7 +243,7 @@ priv fn scan_snapshot(root: str, move snapshot: delta.Snapshot, trust_requested:
     // Unmapped names are logical ones, which Delta resolves without regard to case, as [[tabular.Table.strict_roots]] does.
     t.fold_names = nested
     for f in fields {
-        if !mapped && !(f.typ is .Decimal { .. } | .Timestamp | .TimestampTz | .Binary | .Float | .Double) { continue }
+        if !mapped && !(f.typ is .Date | .Decimal { .. } | .Timestamp | .TimestampTz | .Binary | .Float | .Double) { continue }
         if f.nested.len() > 0 {
             for p in f.nested {
                 if p.form != .Value { continue }
