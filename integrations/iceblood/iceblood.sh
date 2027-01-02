@@ -184,13 +184,28 @@ in_part() {
     [ -z "$part" ] || [ "$part" = "$1" ]
 }
 
-# The part that tests file $1 of tests/. Each file builds the engine anew, so they are most of the time. A new file is
-# in engine-2 without being named here.
+# The part that tests file $1 of tests/. A new file is in engine-2 without being named here.
 part_of() {
     case ${1##*/} in
         column_mapping_tests.blood | decimal_tests.blood) echo engine-1 ;;
         *) echo engine-2 ;;
     esac
+}
+
+# Build the engine once per part, even when running both parts locally.
+engine_tests() {
+    shard=$1
+    shift
+    if [ "$shard" = engine-1 ]; then set -- pkg/engine/sources_tests.blood; fi
+    for f in "$here"/tests/*.blood; do
+        if [ "$(part_of "$f")" = "$shard" ]; then set -- "$@" "pkg/engine/${f##*/}"; fi
+    done
+    # A helper reached by another file's tests can be a valid target without tests of its own.
+    for f do
+        names=$(blood map --kind test --names --file "$f")
+        [ -n "$names" ] || die "no tests in $f"
+    done
+    say blood test "$@"
 }
 
 run_tests() {
@@ -205,12 +220,11 @@ run_tests() {
     if in_part reader; then
         say blood lint pkg/delta pkg/delta_iceblood
         say blood test -k delta.
+        # The patch touches the transport.
+        say blood test pkg/objstore/faults_tests.blood
     fi
-    if in_part engine-1; then say blood test pkg/engine/sources_tests.blood; fi
-    # The patch touches the transport.
-    if in_part reader; then say blood test pkg/objstore/faults_tests.blood; fi
-    for f in "$here"/tests/*.blood; do
-        if in_part "$(part_of "$f")"; then say blood test "pkg/engine/${f##*/}"; fi
+    for engine in engine-1 engine-2; do
+        if in_part "$engine"; then engine_tests "$engine"; fi
     done
     if in_part reader; then
         say blood build iceblood.main --dev -o iceblood

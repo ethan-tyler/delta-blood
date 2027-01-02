@@ -21,7 +21,15 @@ state() { (cd "$1" && find . \( -type f -exec cksum {} + \) -o \( -type l -exec 
 
 # A Blood that only notes that it was called.
 mkdir "$top/bin"
-printf '#!/bin/sh\necho "$@" >> "%s/blood-calls"\n' "$top" > "$top/bin/blood"
+export calls="$top/blood-calls"
+cat > "$top/bin/blood" <<'SH'
+#!/bin/sh
+printf '%s\n' "$1" >> "$calls"
+case $1 in
+    map) if [ "$6" != "${empty_file-}" ]; then echo engine.example; fi ;;
+    test) shift; printf '%s\n' "$@" >> "$calls" ;;
+esac
+SH
 chmod +x "$top/bin/blood"
 
 # Runs the runner, which has to fail for the reason $2 without calling Blood. $1 says what is wrong.
@@ -160,17 +168,31 @@ for part in "" other "engine-1 engine-2"; do refused "the part \"$part\"" "no su
 pass "an unknown part is refused"
 
 # The reader part runs this file, so only the others run here, with the Blood that only notes its calls.
-rm -f "$top/blood-calls"
 for part in engine-1 engine-2; do
+    rm -f "$calls"
     PATH="$top/bin:$PATH" "$runner" test "$scratch" "$part" > "$top/log" 2>&1 || fail "the part $part"
+    [ "$(grep -cx test "$calls")" = 1 ] || fail "$part must call blood test once"
+    {
+        if [ "$part" = engine-1 ]; then echo pkg/engine/sources_tests.blood; fi
+        for f in "$here"/tests/*.blood; do
+            case ${f##*/} in
+                column_mapping_tests.blood | decimal_tests.blood) wanted=engine-1 ;;
+                *) wanted=engine-2 ;;
+            esac
+            if [ "$part" = "$wanted" ]; then printf 'pkg/engine/%s\n' "${f##*/}"; fi
+        done
+    } | LC_ALL=C sort > "$top/wanted"
+    grep '^pkg/engine/' "$calls" | LC_ALL=C sort > "$top/called"
+    diff "$top/wanted" "$top/called" > "$top/log" || fail "$part doesn't run every engine file once"
 done
-{
-    echo "test pkg/engine/sources_tests.blood"
-    for f in "$here"/tests/*.blood; do echo "test pkg/engine/${f##*/}"; done
-} | LC_ALL=C sort > "$top/wanted"
-grep '^test ' "$top/blood-calls" | LC_ALL=C sort > "$top/called"
-diff "$top/wanted" "$top/called" > "$top/log" || fail "the engine parts don't run every engine test once"
-pass "the engine parts run every engine test once"
+pass "each engine part runs all its files once in one call"
+
+empty=pkg/engine/decimal_tests.blood
+if empty_file=$empty PATH="$top/bin:$PATH" "$runner" test "$scratch" engine-1 > "$top/log" 2>&1; then
+    fail "an engine file without tests passed"
+fi
+grep -Fq "no tests in $empty" "$top/log" || fail "the file without tests wasn't named"
+pass "an engine file without tests is refused"
 
 # What each job of the workflow is, without comments, quotes and the layout of lists: its runner, the part that it tests,
 # the jobs that it needs, its condition and the parts that it requires.
