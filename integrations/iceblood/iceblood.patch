@@ -154,6 +154,19 @@ index 0ba0b80..1c052a2 100644
          let a: Answer = p.run(pool, opt)?
          let found: Vec<str> = []
          let seen: Map<str, bool> = Map.new()
+diff --git a/pkg/engine/scan_plan.blood b/pkg/engine/scan_plan.blood
+index 181cb9d..3492069 100644
+--- a/pkg/engine/scan_plan.blood
++++ b/pkg/engine/scan_plan.blood
+@@ -82,7 +82,7 @@ priv fn draft_scan(t: tabular.Table, table: u64, ids: Vec<u64>, fields: Vec<u64>
+         }
+         d.spec.columns.push(scan.Column {
+             field_id: t.fields[at[i]].id, name: t.fields[at[i]].name.clone(), kind: if typ.is_bytes() { .Str } else if typ == .Double { .Float } else { .Int },
+-            output: i < ids.len(), inherits: t.fields[at[i]].id == tabular.ROW_ID && t.fields[at[i]].name == ROW_NAME, scale: typ.scale(), wide: can_be_wide(typ), uuid: !typ.is_bytes() && t.fields[at[i]].typ == .Uuid, unit: if columns[d.ids[i]].words is .Some((how, _)) { .Words { how: how, few: columns[d.ids[i]].few_words } } else { scan.unit_of(t.fields[at[i]].typ) }, paths: columns[d.ids[i]].paths.clone(),
++            output: i < ids.len(), inherits: t.fields[at[i]].id == tabular.ROW_ID && t.fields[at[i]].name == ROW_NAME, scale: typ.scale(), wide: can_be_wide(typ), uuid: !typ.is_bytes() && t.fields[at[i]].typ == .Uuid, unit: if columns[d.ids[i]].words is .Some((how, _)) { .Words { how: how, few: columns[d.ids[i]].few_words } } else { scan.source_unit(t, t.fields[at[i]].id, t.fields[at[i]].typ) ?? scan.unit_of(t.fields[at[i]].typ) }, paths: columns[d.ids[i]].paths.clone(),
+             tally: columns[d.ids[i]].tally.clone(),
+         })
+     }
 diff --git a/pkg/engine/session.blood b/pkg/engine/session.blood
 index a00d494..481e373 100644
 --- a/pkg/engine/session.blood
@@ -1335,10 +1348,10 @@ index a6ca2bf..728457d 100644
          Dep { name: "json", source: .Path { path: "../json" } }
          Dep { name: "csv", source: .Path { path: "../csv" } }
 diff --git a/pkg/scan/parquet_types.blood b/pkg/scan/parquet_types.blood
-index 76500d4..851143d 100644
+index 76500d4..5bae523 100644
 --- a/pkg/scan/parquet_types.blood
 +++ b/pkg/scan/parquet_types.blood
-@@ -6,13 +6,29 @@ priv fn accepts_leaf(a: tabular.ParquetType, e: parquet.SchemaElement) -> bool {
+@@ -6,13 +6,42 @@ priv fn accepts_leaf(a: tabular.ParquetType, e: parquet.SchemaElement) -> bool {
      if a.length is .Some(_) && a.length != e.type_length { return false }
      match a.logical {
          .None => e.annotation == 0 && e.converted_type is .None,
@@ -1351,6 +1364,19 @@ index 76500d4..851143d 100644
      }
  }
  
++/// What a scan counts field `id` of a source in, which has type `typ`, where its files may hold dates or timestamps that are converted or looked at one by one.
++/// Plans made before the scan is bound need it as well: bounds are no use to them in such a file.
++pub fn source_unit(t: tabular.Table, id: i32, typ: tabular.Type) -> Option<parquet.TimeUnit> {
++    for (of, allowed) in t.parquet_types {
++        if of != id { continue }
++        let dated: bool = allowed.any(|a: tabular.ParquetType| -> bool { a.dated })
++        if dated && typ == .Date { return .Some(.Days) }
++        // Plain files have no such units, so theirs stay as they are stored. Only a source that takes INT96 or has old timestamps has instants.
++        if dated || allowed.any(|a: tabular.ParquetType| -> bool { a.physical == .Int96 }) { return .Some(.Instants { zoned: typ == .TimestampTz }) }
++    }
++    .None
++}
++
 +/// That the dates of column `c` at leaf `k` mean what they say, going by all row groups, whichever a filter leaves, or are ones that the
 +/// decoder converts.
 +priv fn check_calendar(meta: parquet.FileMetaData, df: DataFile, k: u64, c: Column) fails { ScanError } {
@@ -1369,7 +1395,7 @@ index 76500d4..851143d 100644
  priv fn check_parquet_types(meta: parquet.FileMetaData, df: DataFile, l: Layout, spec: ScanSpec) fails { ScanError } {
      let leaves: Vec<u64> = [i for i in 0..meta.schema.len() if meta.schema[i].phys_type is .Some(_)]
      for (c, allowed) in spec.parquet_types {
-@@ -20,7 +36,15 @@ priv fn check_parquet_types(meta: parquet.FileMetaData, df: DataFile, l: Layout,
+@@ -20,7 +49,15 @@ priv fn check_parquet_types(meta: parquet.FileMetaData, df: DataFile, l: Layout,
          if is_borrowed(l.nests, spec, c) { continue }
          let col: view Column = spec.columns[c]
          let e: view parquet.SchemaElement = meta.schema[leaves[k]]
@@ -1386,7 +1412,7 @@ index 76500d4..851143d 100644
          let detail: str = match e.logical {
              .Decimal => "(${e.precision ?? 0}, ${e.scale ?? 0})",
              .Timestamp { .. } | .Time => " ${e.unit}",
-@@ -55,6 +79,7 @@ priv fn resolve_roots(meta: parquet.FileMetaData, df: DataFile, spec: ScanSpec,
+@@ -55,6 +92,7 @@ priv fn resolve_roots(meta: parquet.FileMetaData, df: DataFile, spec: ScanSpec,
              .Some(.Some(k)) => {
                  if meta.schema[k].phys_type is .None { return .Some((c, "is a group")) }
                  if es[k].rep > 0 { return .Some((c, "is repeated")) }
@@ -1395,7 +1421,7 @@ index 76500d4..851143d 100644
              }
          }
 diff --git a/pkg/scan/parquet_types_tests.blood b/pkg/scan/parquet_types_tests.blood
-index 21075ea..b2ee2f6 100644
+index 21075ea..d8cd848 100644
 --- a/pkg/scan/parquet_types_tests.blood
 +++ b/pkg/scan/parquet_types_tests.blood
 @@ -27,8 +27,11 @@ test "timestamp restrictions distinguish local time, instants and legacy annotat
@@ -1411,7 +1437,7 @@ index 21075ea..b2ee2f6 100644
                  assert (try check_source_leaf(t, m)) is .Err(.Column { .. })
              }
          }
-@@ -293,3 +296,48 @@ test "strict primitive roots distinguish absent fields from ambiguous names, gro
+@@ -293,3 +296,51 @@ test "strict primitive roots distinguish absent fields from ambiguous names, gro
          if !ok { assert !e.counted && e.bounds.len() == 0 }
      }
  }
@@ -1456,6 +1482,9 @@ index 21075ea..b2ee2f6 100644
 +            let m = parquet.make_metadata([parquet.schema_group("root", .Required, 1, .None), leaf])?
 +            let direct: bool = annotation == 8 && !missing && utc == (typ == .TimestampTz)
 +            assert m.leaves[0].converts(out.columns[0].unit) != direct && bounds_usable(m.leaves[0], out.columns[0]) == direct
++            // A plan made before the scan is bound comes to the same.
++            let early = Column { name: "i", field_id: tabular.PLAIN_ID, kind: .Int, unit: source_unit(t, tabular.PLAIN_ID, typ) ?? unit_of(typ) }
++            assert early.unit == out.columns[0].unit && inspect_file_sort(m, [early]).usable == direct
 +            for doubt in [delta.Doubt.Reserved, .Old] { assert !bounds_usable(parquet.LeafColumn { doubt: doubt, ..m.leaves[0].clone() }, out.columns[0]) }
 +        }
 +    }
@@ -1664,7 +1693,7 @@ index 7c55a88..8ff4848 100644
      /// Bytes of fetched data that may wait in memory.
      pub memory: u64 = 536_870_912,
 diff --git a/pkg/scan/table.blood b/pkg/scan/table.blood
-index 3ebc9fa..065e310 100644
+index 3ebc9fa..d7efa8f 100644
 --- a/pkg/scan/table.blood
 +++ b/pkg/scan/table.blood
 @@ -478,6 +478,7 @@ priv fn bind(move given: ScanSpec, t: tabular.Table) -> ScanSpec fails { ScanErr
@@ -1675,16 +1704,13 @@ index 3ebc9fa..065e310 100644
      out.parquet_types = []
      if t.parquet_types.len() > 0 {
          let rules: Map<i32, u64> = Map.new()
-@@ -493,6 +494,12 @@ priv fn bind(move given: ScanSpec, t: tabular.Table) -> ScanSpec fails { ScanErr
+@@ -493,6 +494,9 @@ priv fn bind(move given: ScanSpec, t: tabular.Table) -> ScanSpec fails { ScanErr
                      fail .Column { name: col.name.clone(), why: "needs a plain top-level field without aliases for strict root matching" }
                  }
                  out.parquet_types.push((c, t.parquet_types[i].1.clone()))
-+                let (dated, zoned): (bool, bool) = (t.is_dated(col.field_id), col.physical_type == .TimestampTz)
-+                let days: bool = dated && col.physical_type == .Date
 +                // Bounds don't tell which groups are complete before the calendar is checked.
-+                if dated && out.parted == .Some(c) { out.parted = .None }
-+                // Plain files have no such units, so theirs stay as they are stored. Only a source that takes INT96 or has old timestamps has instants.
-+                if days { out.columns[c].unit = .Days } else if dated || t.parquet_types[i].1.any(|a: tabular.ParquetType| -> bool { a.physical == .Int96 }) { out.columns[c].unit = .Instants { zoned: zoned } }
++                if t.is_dated(col.field_id) && out.parted == .Some(c) { out.parted = .None }
++                if source_unit(t, col.field_id, col.physical_type) is .Some(unit) { out.columns[c].unit = unit }
              }
          }
      }

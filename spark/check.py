@@ -1,8 +1,10 @@
 """Write fresh Delta tables and compare each snapshot with the integrated CLI."""
 
+import itertools
 import json
 import logging
 import re
+import shutil
 import subprocess
 import sys
 from collections import Counter
@@ -695,10 +697,10 @@ def made_by_spark_2(table, legacy=False):
 
 
 def rewrite_adds(spark, table, changed):
-    """Replace the file of a table of one commit by those that `changed` makes of its action."""
+    """Replace the files of a table of one commit by those that `changed` makes of the action of the first."""
     (commit,) = (table / "_delta_log").glob("*0.json")
     rows = [json.loads(line) for line in commit.read_text().splitlines()]
-    (add,) = [row["add"] for row in rows if "add" in row]
+    add = next(row["add"] for row in rows if "add" in row)
     rows = [row for row in rows if "add" not in row] + [{"add": new} for new in changed(add)]
     commit.write_text("".join(json.dumps(row) + "\n" for row in rows))
     for path in [commit.with_name(f".{commit.name}.crc"), *commit.parent.glob("*.crc")]:
@@ -1451,6 +1453,17 @@ def unread_instants(spark, binary, tmp):
     Moments(spark, binary, table).same("SELECT t.t AS v FROM t", "SELECT min(t.t) AS v FROM t", "SELECT count(*) AS n FROM t WHERE t.t < TIMESTAMP'1900-01-01 00:00:00+00:00'", "SELECT t.t AS v, count(*) AS n FROM t GROUP BY t.t", "SELECT DISTINCT t.t AS v FROM t")
 
 
+def annotated(footer, unit, zone, form, count):
+    """The footer with both annotations of its `count` timestamps, or the newer or the older one alone."""
+    code = bytes([0x25, 18 if unit == "ms" else 20])
+    logical = bytes([0x8C, 0x11 if zone else 0x12, 0x1C, 0x1C if unit == "ms" else 0x2C, 0, 0, 0, 0])
+    # Of a local time PyArrow only writes the newer one.
+    both, new = code + b"\x4c" + logical, b"\x6c" + logical
+    found = both if both in footer else new
+    assert footer.count(found) == count, footer.count(found)
+    return footer.replace(found, {"both": both, "new": new, "older": code}[form])
+
+
 def put_longs(spark, table, stored, unit, zone, form, keys, **options):
     """INT64 timestamps in columns of both types and in nested ones, with both annotations or one of them. Rows have `id` and `x`."""
     size = len(stored)
@@ -1462,15 +1475,9 @@ def put_longs(spark, table, stored, unit, zone, form, keys, **options):
         "s": pa.StructArray.from_arrays([moments], names=["t"]), "l": pa.ListArray.from_arrays(offsets, moments), "m": pa.MapArray.from_arrays(offsets, moments, pa.array([0] * size, pa.int64()).cast(kind)),
     })
     put_file(spark, table, data, keys, **options)
-    code = bytes([0x25, 18 if unit == "ms" else 20])
-    logical = bytes([0x8C, 0x11 if zone else 0x12, 0x1C, 0x1C if unit == "ms" else 0x2C, 0, 0, 0, 0])
 
     def change(footer):
-        # Of a local time PyArrow only writes the newer one.
-        both, new = code + b"\x4c" + logical, b"\x6c" + logical
-        found = both if both in footer else new
-        assert footer.count(found) == 6, footer.count(found)
-        return footer.replace(found, {"both": both, "new": new, "older": code}[form])
+        return annotated(footer, unit, zone, form, 6)
 
     (path,) = data_files(table)
     data = path.read_bytes()
@@ -1587,6 +1594,103 @@ def false_long_bounds(spark, binary, tmp):
                     Moments.attempt(table, query, binary, f"SELECT t.{c} AS v {source} WHERE id = {bad[0]}", error=why)
                     rows = [{"id": i, "v": values[i] * (1000 if unit == "ms" else 1)} for i in fine]
                     Moments.attempt(table, query, binary, f"SELECT id, epoch_us(t.{c}) AS v {source} WHERE id IN ({', '.join(map(str, fine))})", rows)
+
+
+def put_sorted(spark, table, files, unit, zone, form, keys, descending, claims):
+    """Files of row groups with one timestamp each, which say that they are sorted by it. `claims` has other bounds for some, as exact as the rest."""
+    for path in data_files(table):
+        path.unlink()
+    names = []
+    for i, groups in enumerate(files):
+        name = f"part-{i:05}.parquet"
+        size = len(groups[0])
+        values = [v for group in groups for v in group]
+        data = pa.table({"id": pa.array([i * 100_000 + k for k in range(len(values))], pa.int64()), "t": pa.array(values, pa.int64()).cast(pa.timestamp(unit, zone))})
+        pq.write_table(data.replace_schema_metadata(keys), table / name, row_group_size=size, sorting_columns=[pq.SortingColumn(1, descending=descending)], use_dictionary=False, compression="none", write_page_index=True, data_page_size=1024, write_batch_size=100)
+        content = (table / name).read_bytes()
+        for real, claimed in claims.items():
+            # In the footer, in page headers and in the page index. Values of a page have no length before them.
+            content = content.replace(b"\x08" + real.to_bytes(8, "little", signed=True), b"\x08" + claimed.to_bytes(8, "little", signed=True))
+        start = len(content) - 8 - int.from_bytes(content[-8:-4], "little")
+        footer = annotated(content[start:-8], unit, zone, form, 1)
+        (table / name).write_bytes(content[:start] + footer + len(footer).to_bytes(4, "little") + b"PAR1")
+        found = pq.ParquetFile(table / name)
+        assert found.read(["t"])["t"].cast(pa.int64()).to_pylist() == values
+        for g, group in enumerate(groups):
+            group_of = found.metadata.row_group(g)
+            claimed = claims.get(group[0], group[0])
+            assert group_of.sorting_columns and group_of.num_rows == size and footer.count(b"\x08" + claimed.to_bytes(8, "little", signed=True)) >= 2
+        names.append(name)
+    rewrite_adds(spark, table, lambda add: [{**add, "path": name, "size": (table / name).stat().st_size, "stats": None} for name in names])
+
+
+def sorted_files(spark, binary, tmp):
+    """Sorted files and row groups can be read one after the other until there are enough rows. That goes by their bounds, and so doesn't suit a file whose timestamps have to be looked at."""
+    most, early = 2**63 - 1, -5364662400000
+    new, old = {VERSION_KEY: b"4.1.1"}, {VERSION_KEY: b"2.4.8"}
+    templates = {}
+    for typ, literal in (("timestamp", "TIMESTAMP"), ("timestamp_ntz", "TIMESTAMP_NTZ")):
+        templates[typ] = tmp / f"sorted-{typ}"
+        write_instants(spark, templates[typ], "TIMESTAMP_MICROS", "CORRECTED", f"id, {literal}'2020-01-01' AS t FROM range(1)")
+
+    def put(name, typ, *rest):
+        table = tmp / f"sorted-{name}"
+        shutil.copytree(templates[typ], table)
+        put_sorted(spark, table, *rest)
+        return table
+
+    layouts = {"files": lambda a, b, c: [[a], [b], [c]], "groups": lambda a, b, c: [[a, b, c]], "both": lambda a, b, c: [[a, b], [c]]}
+    forms = (
+        ("ntz-utc", "timestamp_ntz", "us", "UTC", "both", new), ("ntz-utc-new", "timestamp_ntz", "us", "UTC", "new", {}), ("ntz-older", "timestamp_ntz", "us", "UTC", "older", new),
+        ("ntz-mixed", "timestamp_ntz", "us", "UTC", "both", new), ("ntz-old", "timestamp_ntz", "us", None, "new", old), ("ntz-old-utc", "timestamp_ntz", "us", "UTC", "both", old),
+        ("local", "timestamp", "us", None, "new", new), ("older", "timestamp", "us", "UTC", "older", {}), ("old", "timestamp", "us", "UTC", "both", old), ("old-ms", "timestamp", "ms", "UTC", "both", old),
+    )
+    for (name, typ, unit, zone, form, keys), descending, (layout, files), size in itertools.product(forms, (False, True), layouts.items(), (1, 3000)):
+        if size == 1 and layout != "files" or name == "ntz-mixed" and layout != "files":
+            continue
+        sign = -1 if descending else 1
+        # As the last of all by its bounds, it would be left out. It comes first. A late value isn't of the old calendar.
+        if name in ("old", "old-ms") and not descending:
+            bad, why = early * (1 if unit == "ms" else 1000), OLD_INSTANT
+        elif unit == "ms":
+            continue
+        else:
+            bad, why = -most * sign, RESERVED_INSTANT
+        table = put(f"{name}-{'desc' if descending else 'asc'}-{layout}-{size}", typ, files([0] * size, [1000 * sign] * size, [bad] * size), unit, zone, form, keys, descending, {bad: 2000 * sign})
+        if name == "ntz-mixed":
+            # Only the last file has to be looked at.
+            checked = (table / "part-00002.parquet").read_bytes()
+            put_sorted(spark, table, files([0] * size, [1000 * sign] * size, [bad] * size), unit, None, "new", new, descending, {bad: 2000 * sign})
+            (table / "part-00002.parquet").write_bytes(checked)
+            rewrite_adds(spark, table, lambda add: [{**add, "path": path.name, "size": path.stat().st_size} for path in data_files(table)])
+        way = "DESC NULLS LAST" if descending else "ASC NULLS LAST"
+        end = "max" if descending else "min"
+        past = f"t.t {'>' if descending else '<'} {'TIMESTAMPTZ' if typ == 'timestamp' else 'TIMESTAMP'} '{'2100' if descending else '1900'}-01-01 00:00:00{'+00' if typ == 'timestamp' else ''}'"
+        epoch = "TIMESTAMPTZ '1500-01-01 00:00:00+00'" if typ == "timestamp" else "TIMESTAMP '1500-01-01 00:00:00'"
+        asked = []
+        for trust in (False, True):
+            source = f"FROM {scan(table, 'latest', trust)} t"
+            asked += [
+                f"SELECT t.t AS v {source} ORDER BY t.t {way} LIMIT 1", f"SELECT t.id, t.t AS v {source} ORDER BY t.t {way}, t.id LIMIT 2", f"SELECT t.t AS v {source} ORDER BY t.t {way} LIMIT 1 OFFSET 1", f"SELECT t.id {source} ORDER BY t.t {way} LIMIT 1",
+                f"SELECT t.t AS v {source} ORDER BY t.t {way}", f"SELECT {end}(t.t) AS v {source}", f"SELECT t.t AS v, count(*) AS n {source} GROUP BY t.t", f"SELECT count(DISTINCT t.t) AS n {source}",
+                f"SELECT count(*) AS n {source} WHERE {past}", f"SELECT t.id {source} WHERE {past} ORDER BY t.t {way} LIMIT 1", f"SELECT t.id {source} JOIN (SELECT {epoch} AS k) x ON t.t = x.k",
+            ]
+        with ThreadPoolExecutor(4) as pool:
+            list(pool.map(lambda sql: Moments.attempt(table, query, binary, sql, error=why), asked))
+    # True bounds, in ordinary files and in ones with the other annotation.
+    for typ, zone, other in (("timestamp_ntz", None, "UTC"), ("timestamp", "UTC", None)):
+        for descending, (layout, files) in itertools.product((False, True), layouts.items()):
+            sign = -1 if descending else 1
+            blocks = [[v * sign + 1577836800000000] * 3000 for v in (0, 1000, 2000)]
+            direct = put(f"{typ}-{descending}-{layout}", typ, files(*blocks), "us", zone, "both" if zone else "new", new, descending, {})
+            checked = put(f"{typ}-{descending}-{layout}-checked", typ, files(*blocks), "us", other, "both" if other else "new", new, descending, {})
+            for table in (direct, checked):
+                queries = [f"SELECT t.t AS v FROM t ORDER BY t.t {way} LIMIT {n}" for way in ("ASC NULLS LAST", "DESC NULLS LAST") for n in (1, 3001, 7000)]
+                Moments(spark, binary, table).same(*queries, *(f"SELECT t.t AS v FROM t ORDER BY t.t {way}" for way in ("ASC NULLS LAST", "DESC NULLS LAST")), "SELECT t.t AS v, count(*) AS n FROM t GROUP BY t.t", "SELECT min(t.t) AS a, max(t.t) AS b FROM t")
+                # Only files that need no look are read in their own order. `timestamp` never was.
+                told = subprocess.run([binary, "--no-init", "--stats", f"SELECT t FROM {scan(table, 'latest', False)} ORDER BY t {'DESC NULLS LAST' if descending else 'ASC NULLS LAST'} LIMIT 1"], capture_output=True, text=True, check=True, timeout=60)
+                if ("(sort-elim)" in told.stdout + told.stderr) != (table == direct and typ == "timestamp_ntz"):
+                    Moments.failed.append(f"{table.name}: read in its own order, or not, against what is expected")
 
 
 def annotated_instants(spark, binary, tmp):
@@ -1707,7 +1811,7 @@ def remote_instants(spark, binary, tmp):
 
 
 def old_calendar(spark, binary, tmp, failures, cases=(legacy_writes, spark_2_footers, group_statistics, crafted_footers, many_dates, many_files, stored_dates, stored_nested_dates,
-                                                     unused_dates, bloom_filters, proven_dates, mixed_files, log_bounds, remote_dates, written_instants, stored_instants, unread_instants, unread_longs, false_instant_bounds, false_long_bounds,
+                                                     unused_dates, bloom_filters, proven_dates, mixed_files, log_bounds, remote_dates, written_instants, stored_instants, unread_instants, unread_longs, false_instant_bounds, false_long_bounds, sorted_files,
                                                      annotated_instants, mixed_instants, remote_instants)):
     for case in cases:
         Moments.failed.clear()
