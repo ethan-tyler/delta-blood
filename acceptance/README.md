@@ -36,9 +36,9 @@ DAT's repository and archive state no license. So no table, file, row or value o
 
 Each case is one spec of DAT, named `workload/spec`. It runs with Iceblood's defaults, with `trust_log_stats => true`, and with that same opt-in plus `--without counts,skip`.
 
-- **A read** has to give DAT's columns, in name, type and order, and exactly its rows, each as often as DAT has it, in any order. Decimals are compared by their digits, floats and doubles by their exact value and the sign of zero, and timestamps to the microsecond. Every row has to have exactly those columns, in that order, and `count(*)` has to be exactly that integer except in the documented trusted-mode case below. PyArrow reads the expected rows. For the nested read it also reads the CLI’s Parquet export so that containers are compared as typed values, including nulls and map entries. Filters and projections are those of the spec.
+- **A read** has to give DAT's columns, in name, type and order, and exactly its rows, each as often as DAT has it, in any order. Decimals are compared by their digits, floats and doubles by their exact value and the sign of zero, and timestamps to the microsecond. Every row has to have exactly those columns, in that order, and `count(*)` has to be exactly that integer except in the documented trusted-mode case below. PyArrow reads the expected rows. For reads in the nested types area it also reads the CLI’s Parquet export so that containers are compared as typed values, including nulls and map entries. Filters and projections are those of the spec.
 - **A snapshot** has to give the column names, types and order of DAT's schema at that version. SQL doesn't show the protocol, nullability, partition columns or table properties, so they aren't compared.
-- **A refusal** has to end the statement with exit code 1, no output and exactly the diagnostic in `dat.json`, in which `{table}` stands for the table's path and `{data file}` for one of its live data files, which the runner takes from the commits. For 15 broken tables DAT expects an error, too. 9 others are valid, but need what this reader doesn't have.
+- **A refusal** has to end the statement with exit code 1, no output and exactly the diagnostic in `dat.json`, in which `{table}` stands for the table's path and `{data file}` for one of its live data files, which the runner takes from the commits. For 15 broken tables DAT expects an error, too. 12 others are valid, but need what this reader doesn't have.
 
 For the two cases with a missing data file and a missing log, `dat.json` has `absent`. The runner then checks first that exactly that is missing, and takes the path for the diagnostic from there.
 
@@ -46,20 +46,27 @@ Each spec of the archive has to be accounted for. Those that aren't cases or dif
 
 | Area in `dat.json` | Cases |
 |---|---:|
-| log replay | 32 |
+| log replay | 33 |
 | unknown fields, actions and writer features | 14 |
-| checkpoints | 56 |
-| versions and schemas | 51 |
-| values and partitions | 50 |
-| filters and statistics | 32 |
+| checkpoints | 66 |
+| versions and schemas | 52 |
+| values and partitions | 64 |
+| filters and statistics | 39 |
 | column mapping by name | 52 |
 | decimals | 23 |
-| deletion vectors | 2 |
+| deletion vectors | 16 |
+| nested types | 12 |
 | broken tables, refused | 15 |
-| features beyond this reader, refused | 9 |
-| **Total**, of 113 workloads | **336** |
+| features beyond this reader, refused | 12 |
+| **Total**, of 171 workloads | **398** |
 
-The valid tables that are refused need type widening (two cases), column mapping by id (two), timestamps stored as INT96 (two), variants, a decimal partition column, or a column name with a dot in it.
+The valid tables that are refused need type widening (two cases), column mapping by id (two), timestamps stored as INT96 (five), variants, a decimal partition column, or a column name with a dot in it.
+
+Every read in the deletion vectors area has a live file with an active deletion vector at the requested version. These cases cover projection, pruning, updates and time travel. All the vectors are stored by UUID, even in `deletion_vectors_inline_vs_ondisk`. Inline and absolute-path vectors remain untested here.
+
+The V2 cases include both manifest formats, inline actions and multiple sidecars. `checkpoints_v2_with_dvs` has active vectors. `checkpoints_v2_with_dvs_json` exercises a JSON checkpoint after whole-file removals. Likewise, `deletion_vectors_all_rows_deleted` checks log replay after all files are removed. The earlier read in `deletion_vectors_time_travel_pre_dv` checks the version before the deletion.
+
+Nested reads cover schema evolution and distinguish a null parent from a parent with null children. The reads in `reads_timestamp_boundaries`, `write_boundary_extreme_values_with_checkpoint` and `data_skipping_timestamp_microsecond` pin INT96 refusals for boundary values, checkpoint replay and a microsecond predicate. A successful snapshot checks the declared types only. Separate `timestamp_ntz` reads check values around the epoch and in the distant past, with column mapping, statistics and time travel.
 
 ## Where this reader differs from Spark
 
@@ -81,10 +88,12 @@ The JSON has `, ` between elements and characters beyond ASCII as they are. Inte
 
 ## What isn't run
 
-- Most of DAT: 3191 of its 3529 specs. The list is kept readable, and has few of the tables with deletion vectors, V2 checkpoints, timestamps and floating point, which this reader learned after the cases were chosen.
+- 3,129 of the 3,529 specs remain undesignated. The pull request job samples distinct read paths to keep runtime bounded.
+- Three undesignated snapshots have the same kinds of differences as the cases above. Spark expects an error and this reader returns a schema. `checkpoints_checkpoint_only_table_snapshot` and `deletion_vectors_checkpoint_only_read_snapshot` have no JSON commits. In `protocol_versions_empty_reader_features_snapshot` the metadata enables deletion vectors, but the protocol declares neither reader nor writer features. No file has a deletion vector. These observations are outside the two differences checked on every run.
+- Nested snapshots and nested reads with decimal or timestamp children. The runner lacks a nested Delta schema comparison for snapshots and its nested row comparison cannot encode decimals or timestamps.
 - Specs of other kinds: change data feed, writes, and the presence of checkpoint and checksum files.
 - Time travel by timestamp, which this reader doesn't have.
-- Filters that Iceblood's SQL doesn't read as Spark's does: `<=>` on scalars, `date_sub`, `datediff`, `trunc` on dates, and `LIKE` on numbers.
+- Filters that Iceblood's SQL doesn't read as Spark's does: `<=>` on scalars, `date_sub`, `datediff`, `trunc` on dates, `LIKE` on numbers, `size` on arrays and `timestamp_ntz` literals.
 - DAT's counts of files read and skipped. Iceblood's SQL doesn't tell which files it read.
 
 DAT covers neither remote tables nor concurrent writers, and the tables are small.

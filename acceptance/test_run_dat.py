@@ -320,6 +320,29 @@ class RunDat(unittest.TestCase):
         for kind in ["BIGINT", "DECIMAL(38,0)"]:
             self.assertNotEqual(run_dat.received({"decimal": "-0"}, kind), 0)
 
+    def test_nested_reads_compare_child_values_and_parent_validity(self):
+        folder = self.top / "nested"
+        (folder / "expected_data").mkdir(parents=True)
+        expected = pa.table({"item": [{"n": 1}, {"n": None}, None]})
+        pq.write_table(expected, folder / "expected_data" / "part.parquet")
+
+        def export(binary, sql, mode):
+            self.assertTrue(sql.startswith("COPY (SELECT *) TO "))
+            pq.write_table(actual, sql.split("'")[1])
+            return mock.Mock(returncode=0, stderr="")
+
+        def check():
+            run_dat.check_read("cli", {"expected": {"rowCount": 3}}, folder, "SELECT *", "default",
+                               {"area": "nested types"}, self.top)
+
+        with mock.patch.object(run_dat, "run", export), mock.patch.object(run_dat, "answer", return_value=[[3]]):
+            actual = expected
+            check()
+            for rows in [[{"n": 2}, {"n": None}, None], [{"n": 1}, None, None]]:
+                actual = pa.table({"item": rows})
+                with self.assertRaisesRegex(run_dat.Mismatch, "unexpected nested rows"):
+                    check()
+
     def test_int96_is_an_instant_beyond_the_range_of_nanoseconds(self):
         file = self.top / "instant.parquet"
         instants = [datetime.datetime(9999, 12, 31, 1, 2, 3), datetime.datetime(1, 1, 1), None]
