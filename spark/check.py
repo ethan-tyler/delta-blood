@@ -671,6 +671,11 @@ def pair(key, value, form="usual"):
     return {"usual": b"\x18" + k + b"\x18" + v, "value first": b"\x28" + v + b"\x08\x02" + k, "ids": b"\x08\x02" + k + b"\x08\x04" + v}[form] + b"\x00"
 
 
+def again(entry, field, text):
+    """A KeyValue with one more key (field 1) or value (field 2)."""
+    return entry[:-1] + b"\x08" + varint(2 * field) + varint(len(text)) + text + b"\x00"
+
+
 def replaced(footer, old, new):
     assert footer.count(old) == 1, old
     return footer.replace(old, new)
@@ -902,6 +907,21 @@ def crafted_footers(spark, binary, tmp):
         "two-versions": ("CORRECTED", doubled),
         "long-version": ("CORRECTED", lambda f: replaced(f, version, pair(VERSION_KEY, b"2.4.8" + b"x" * 100_000))),
     }
+    # A key or a value twice in one pair. Readers differ in which they take.
+    for name, entry in {
+        "key-first": again(old_version, 1, b"other"),
+        "key-last": again(pair(b"other", b"4.1.1"), 1, VERSION_KEY),
+        "old-value-first": again(old_version, 2, b"4.1.1"),
+        "old-value-last": again(version, 2, b"2.4.8"),
+    }.items():
+        cases[f"version-{name}"] = ("CORRECTED", lambda f, entry=entry: replaced(f, version, entry))
+    for name, entry in {
+        "key-first": again(legacy, 1, b"other"),
+        "key-last": again(pair(b"other", b""), 1, LEGACY_KEY),
+        "empty-value-first": again(legacy, 2, b"false"),
+        "empty-value-last": again(pair(LEGACY_KEY, b"false"), 2, b""),
+    }.items():
+        cases[f"legacy-{name}"] = ("LEGACY", lambda f, entry=entry: replaced(f, legacy, entry))
     for name, (mode, change) in cases.items():
         table = tmp / f"crafted-{name.replace(' ', '-')}"
         write_moments(spark, table, mode, flat_moments(*OLD))
