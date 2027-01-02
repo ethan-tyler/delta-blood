@@ -4,9 +4,10 @@ test "nested array of structs retains nullability and validates duplicate childr
     let x = "{\"name\":\"x\",\"type\":\"long\",\"nullable\":true}"
     let doc = "{\"type\":\"struct\",\"fields\":[{\"name\":\"items\",\"nullable\":false,\"type\":{\"type\":\"array\",\"containsNull\":false,\"elementType\":{\"type\":\"struct\",\"fields\":[$x]}}}]}"
     let f = schema_fields(doc)?
-    assert f.len() == 1 && f[0].typ == .Nested && f[0].parts.len() == 3
-    assert f[0].parts[0].size == 3 && f[0].parts[1].size == 2
-    assert !f[0].parts[1].nullable && f[0].parts[2].nullable
+    assert f.len() == 1 && !f[0].nullable
+    let .Array { element, contains_null } = f[0].typ else { assert false; return }
+    let .Struct { fields } = element.view() else { assert false; return }
+    assert !contains_null && fields.len() == 1 && fields[0].nullable && fields[0].typ == .Long
     let duplicate: Option<Vec<Field>> = try schema_fields(doc.replace(x, "$x,$x"))
     let mapped: Option<Vec<Field>> = try schema_fields(doc, true)
     assert duplicate is .None && mapped is .None
@@ -29,7 +30,9 @@ test "containers nest to 32 levels and a deeper retired type does not block a la
     let typ: str = "\"long\""
     for _ in 0..32 { typ = "{\"type\":\"array\",\"containsNull\":true,\"elementType\":$typ}" }
     let fields = schema_fields(struct_of(["{\"name\":\"a\",\"type\":$typ,\"nullable\":true}"]))?
-    assert fields[0].parts.len() == 33
+    let expected: FieldType = .Long
+    for _ in 0..32 { expected = .Array { element: Box.new(move expected), contains_null: true } }
+    assert fields[0].typ == expected && fields.clone() == fields
     let deeper = "{\"type\":\"array\",\"containsNull\":true,\"elementType\":$typ}"
     let over = struct_of(["{\"name\":\"a\",\"type\":$deeper,\"nullable\":true}"])
     let refused: Option<Vec<Field>> = try schema_fields(over)
