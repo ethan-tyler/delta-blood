@@ -607,7 +607,7 @@ index ff150ab..96b1a36 100644
 @@ -39,8 +39,9 @@ priv fn physical_name(names: Map<i32, str>, id: i32, field: str) -> str fails {
      name
  }
- 
+
 -/// Raw names, before plain files disambiguate duplicates or fold case.
 -priv fn exact_index(schema: Vec<parquet.SchemaElement>, es: Vec<Element>) -> Map<str, Option<u64>> {
 +/// Raw names, before plain files disambiguate duplicates or fold case. With `fold`, also the names in lower case
@@ -629,7 +629,7 @@ index ff150ab..96b1a36 100644
          }
      }
 @@ -56,7 +62,12 @@ priv fn exact_index(schema: Vec<parquet.SchemaElement>, es: Vec<Element>) -> Map
- 
+
  priv fn exact_child(index: Map<str, Option<u64>>, parent: u64, name: str) -> Result<Option<u64>, str> {
      match index.lookup("$parent:$name") {
 -        .None => .Ok(.None),
@@ -660,7 +660,7 @@ index ff150ab..96b1a36 100644
                  if e.logical != .Null && col.physical_width is .Some(width) && e.type_length != .Some(width) { return .Some((c, "needs fixed[$width] at ${e.name}")) }
                  cols[c] = .Some(es[k].leaf)
 diff --git a/pkg/scan/nested.blood b/pkg/scan/nested.blood
-index b7b35a6..36e1457 100644
+index b7b35a6..0d60a8f 100644
 --- a/pkg/scan/nested.blood
 +++ b/pkg/scan/nested.blood
 @@ -169,10 +169,19 @@ priv fn children_of(es: Vec<Element>, i: u64) -> Vec<u64> {
@@ -685,6 +685,24 @@ index b7b35a6..36e1457 100644
      .None
  }
 
+@@ -250,6 +259,7 @@ priv fn place_part(
+     let p: view tabular.Part = parts[i]
+     if n.exact && p.form == .Value && found is .Some(k) && schema[k].logical == .Null { n.nulls.push(n.from + n.before[i]) }
+     let at: Option<u64> = if found is .Some(x) && schema[x].logical == .Null { .None } else { found }
++    if p.required && at is .None && n.misfit.len() == 0 { n.misfit = "a missing required nested field ${p.name}" }
+     let e: u64 = at ?? near
+     // The element of a list can be what repeats in it, which then isn't another list.
+     let bare: bool = at is .Some(_) && (e != near || i == 0) && is_bare_list(schema[e])
+@@ -311,6 +321,9 @@ priv fn place_part(
+             let .Some((r, _)) = around else { return }
+             // Keys come first, whatever they are called.
+             let kids: Vec<u64> = children_of(es, r)
++            if parts[i + 1].required && kids.len() > 0 && schema[kids[0]].repetition != .Some(.Required) {
++                n.misfit = "a nullable map key"
++            }
+             let k: u64 = 0
+             for part in tabular.parts_of(parts, i) {
+                 place_part(schema, es, parts, part, if k < kids.len() { .Some(kids[k]) } else { .None }, r, ids, mut n, mut leaves, index)
 diff --git a/pkg/scan/parquet_types.blood b/pkg/scan/parquet_types.blood
 index 76500d4..9e4480c 100644
 --- a/pkg/scan/parquet_types.blood
@@ -756,10 +774,19 @@ index 0a06de0..b5286f8 100644
      true
  }
 diff --git a/pkg/tabular/nested.blood b/pkg/tabular/nested.blood
-index 9f7e9b1..ad8b409 100644
+index 9f7e9b1..432a940 100644
 --- a/pkg/tabular/nested.blood
 +++ b/pkg/tabular/nested.blood
-@@ -30,6 +30,8 @@ pub struct Part {
+@@ -17,6 +17,8 @@ pub enum Form {
+ @derive(Eq, Show)
+ pub struct Part {
+     pub form: Form,
++    /// The source requires a physical child when its parent exists.
++    pub required: bool = false,
+     /// The field's id, or -1 for a type that no table has.
+     pub id: i32 = -1,
+     /// A struct field's name, or `element`, `key` or `value`.
+@@ -30,6 +32,8 @@ pub struct Part {
      pub size: u64 = 1,
      /// Other names it goes by in files without field ids.
      pub aliases: Vec<str> = [],
@@ -934,6 +961,7 @@ index dc0fb00..519e265 100644
              return lend_unit(lock, pool, net.scan, Run { u: move u, pass: .Whole, early: nothing(), late: nothing(), held: 0 }, [])
          }
 diff --git a/pkg/scan/spec.blood b/pkg/scan/spec.blood
+index 7c55a88..8ff4848 100644
 --- a/pkg/scan/spec.blood
 +++ b/pkg/scan/spec.blood
 @@ -240,6 +240,8 @@ pub struct ScanSpec {
@@ -946,7 +974,7 @@ diff --git a/pkg/scan/spec.blood b/pkg/scan/spec.blood
      pub ranges: Vec<IntRange>,
      pub members: Vec<Members> = [],
 @@ -843,6 +845,8 @@ priv const TAIL: u64 = 262_144
- 
+
  @derive(Copy, Eq)
  pub struct ScanOptions {
 +    /// Single-file metadata replay needs one sink and one unit in flight, even on a shared pool.
@@ -955,10 +983,10 @@ diff --git a/pkg/scan/spec.blood b/pkg/scan/spec.blood
      /// Bytes of fetched data that may wait in memory.
      pub memory: u64 = 536_870_912,
 diff --git a/pkg/scan/table.blood b/pkg/scan/table.blood
-index 15745a4..76a0e99 100644
+index 3ebc9fa..bd0dd27 100644
 --- a/pkg/scan/table.blood
 +++ b/pkg/scan/table.blood
-@@ -442,6 +442,7 @@ priv fn bind(move given: ScanSpec, t: tabular.Table) -> ScanSpec fails { ScanErr
+@@ -478,6 +478,7 @@ priv fn bind(move given: ScanSpec, t: tabular.Table) -> ScanSpec fails { ScanErr
      }
      add_parts(mut out)
      out.strict_roots = t.strict_roots
@@ -967,10 +995,10 @@ index 15745a4..76a0e99 100644
      if t.parquet_types.len() > 0 {
          let rules: Map<i32, u64> = Map.new()
 diff --git a/pkg/scan/unit.blood b/pkg/scan/unit.blood
-index bb09b69..7f4ebb3 100644
+index 84a35e1..674299b 100644
 --- a/pkg/scan/unit.blood
 +++ b/pkg/scan/unit.blood
-@@ -388,7 +388,7 @@ priv fn resolve_checked(meta: parquet.FileMetaData, df: DataFile, spec: ScanSpec
+@@ -390,7 +390,7 @@ priv fn resolve_checked(meta: parquet.FileMetaData, df: DataFile, spec: ScanSpec
          leaf += 1
      }
      let es: Vec<Element> = if needs_paths(spec) { elements_of(meta.schema) } else { [] }
@@ -980,10 +1008,10 @@ index bb09b69..7f4ebb3 100644
      match_loosely(meta, spec, mut out)
      if error is .None && spec.strict_roots && spec.parquet_types.len() > 0 && df.format == .Parquet { error = resolve_roots(meta, df, spec, mut out) }
 diff --git a/pkg/tabular/table.blood b/pkg/tabular/table.blood
-index 7bb8c2b..ebd001d 100644
+index e024e45..9f79df4 100644
 --- a/pkg/tabular/table.blood
 +++ b/pkg/tabular/table.blood
-@@ -162,6 +162,8 @@ pub struct Table {
+@@ -169,6 +169,8 @@ pub struct Table {
      pub parquet_types: Vec<(i32, Vec<ParquetType>)> = [],
      /// Restricted fields must be unique primitive roots, matched by name.
      pub strict_roots: bool = false,

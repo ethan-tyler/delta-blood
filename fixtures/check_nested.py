@@ -10,8 +10,8 @@ import pyarrow.parquet as pq
 from check_iceblood import query, source
 
 
-def field(name, typ):
-    return dict(name=name, type=typ, nullable=True, metadata={})
+def field(name, typ, nullable=True):
+    return dict(name=name, type=typ, nullable=nullable, metadata={})
 
 
 def check(binary, table):
@@ -39,8 +39,14 @@ def check(binary, table):
           [dict(x=x,later=None) for x in [4,None,None]])
     query(binary, f"select items, labels from {scan} order by id",
           [dict(items="[3, NULL]",labels="{x=7, y=NULL}"),dict(items="[]",labels="{}"),dict(items=None,labels=None)])
+    # Parquet compact Thrift: change only the key repetition from REQUIRED (0) to OPTIONAL (1).
+    raw = data.read_bytes()
+    key = b"\x15\x0c\x25\x00\x18\x03key"
+    assert raw.count(key) == 1
+    data.write_bytes(raw.replace(key, key.replace(b"\x00", b"\x02")))
+    query(binary, f"select labels from {scan}", error="nullable map key")
     write(pa.int32())
-    query(binary, f"select info.x from {scan}")
+    query(binary, f"select info.x from {scan}", error="disallowed Parquet type INT32")
     # The retired type is unsupported when requested, but must not block version 1.
     write(pa.int64())
     first = log / "00000000000000000000.json"
@@ -77,7 +83,75 @@ def check_case(binary, table):
     print("PASS nested names in another case")
 
 
+def required_children(table):
+    """Use external files so Spark's write constraints cannot mask its read behaviour."""
+    log = table / "_delta_log"
+    log.mkdir(parents=True)
+    info = dict(type="struct", fields=[field("x", "long", False), field("y", "long")])
+    schema = dict(type="struct", fields=[field("id", "long"), field("info", info)])
+    meta = dict(id="required", format=dict(provider="parquet", options={}), partitionColumns=[],
+                configuration={}, schemaString=json.dumps(schema))
+    protocol = dict(minReaderVersion=1, minWriterVersion=2)
+    for version, (ids, values) in enumerate([
+        ([1, 2, 3], [dict(x=7, y=8), None, dict(x=None, y=None)]),
+        ([4], [dict(y=9)]),
+    ]):
+        data = table / f"{version}.parquet"
+        pq.write_table(pa.table({"id": ids, "info": values}), data, row_group_size=1)
+        add = dict(path=data.name, size=data.stat().st_size, modificationTime=1, partitionValues={}, dataChange=True)
+        actions = [] if version else [dict(protocol=protocol), dict(metaData=meta)]
+        actions.append(dict(add=add))
+        (log / f"{version:020}.json").write_text("".join(json.dumps(a) + "\n" for a in actions))
+
+
+def check_required(binary, table):
+    required_children(table)
+    for cols in ("info", "info.x", "id, info.x"):
+        query(binary, f"SELECT {cols} FROM {source(table)}", error="missing required nested field x")
+    scan = source(table, 0)
+    query(binary, f"SELECT info.x AS x FROM {scan} ORDER BY id", [dict(x=x) for x in (7, None, None)])
+    query(binary, f"SELECT id, info IS NULL AS absent, info.y AS y FROM {scan} ORDER BY id",
+          [dict(id=i, absent=i == 2, y=y) for i, y in enumerate((8, None, None), 1)])
+    print("PASS required children and null parents")
+
+
+def check_depth(binary, table):
+    log = table / "_delta_log"
+    log.mkdir()
+    data = table / "data.parquet"
+    typ, value = "long", 42
+    for _ in range(32):
+        typ = dict(type="array", elementType=typ, containsNull=True)
+        value = [value]
+    pq.write_table(pa.table({"deep": [value, None]}), data)
+    add = dict(path=data.name, size=data.stat().st_size, modificationTime=1, partitionValues={}, dataChange=True)
+
+    def write(kind, partitions=()):
+        schema = dict(type="struct", fields=[field("deep", kind)])
+        meta = dict(id="depth", format=dict(provider="parquet", options={}), partitionColumns=partitions,
+                    configuration={}, schemaString=json.dumps(schema))
+        actions = [dict(protocol=dict(minReaderVersion=1, minWriterVersion=2)), dict(metaData=meta), dict(add=add)]
+        (log / f"{0:020}.json").write_text("".join(json.dumps(a) + "\n" for a in actions))
+
+    sql = f"SELECT deep FROM {source(table)} ORDER BY deep IS NULL"
+    write(typ)
+    query(binary, sql, [dict(deep=str(value)), dict(deep=None)])
+    write(dict(type="array", elementType=typ, containsNull=True))
+    query(binary, sql, error="oversized nested Delta type")
+    write(typ, ["deep"])
+    query(binary, sql, error="Delta partition column deep")
+    child = field("x", "long")
+    child["metadata"]["delta.typeChanges"] = []
+    write(dict(type="struct", fields=[child]))
+    query(binary, sql, error="nested type widening")
+    print("PASS nesting depth, partition and widening refusals")
+
+
 if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as temp:
+        check_depth(sys.argv[1], Path(temp))
+    with tempfile.TemporaryDirectory() as temp:
+        check_required(sys.argv[1], Path(temp))
     with tempfile.TemporaryDirectory() as temp:
         check(sys.argv[1],Path(temp))
     with tempfile.TemporaryDirectory() as temp:

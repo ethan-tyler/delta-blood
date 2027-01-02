@@ -190,7 +190,7 @@ priv fn scan_snapshot(root: str, move snapshot: delta.Snapshot, trust_requested:
         for part in f.parts {
             if next == std.i32.MIN { fail unsupported(root, "too many nested fields") }
             let form: tabular.Form = match part.form { .Struct => .Struct, .Map => .Map, .List => .List, .Value => .Value }
-            parts.push(tabular.Part { name: part.name.clone(), form: form, typ: scan_type(part.typ), size: part.size, id: next })
+            parts.push(tabular.Part { name: part.name.clone(), form: form, required: !part.nullable, typ: scan_type(part.typ), size: part.size, id: next })
             next -= 1
         }
         fields.push(tabular.Field {
