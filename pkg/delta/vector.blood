@@ -46,7 +46,10 @@ pub fn vector_descriptor(kind: str, value: str, offset: Option<i64>, size: i64, 
         let cut = value.len() - 20
         for b in std.bytes.of_str(value) { if b >= 128 { fail refused("deletionVectors", "non-ASCII vector prefix") } }
         if cut > 0 {
-            let prefix = file_identity(value[0..cut])?
+            let prefix = file_identity(value[0..cut]) catch {
+                Error.Unsupported { what, .. } => fail refused("deletionVectors", what)
+                e => fail e
+            }
             if prefix.contains("/") || prefix.contains("?") || prefix.contains("#") { fail refused("deletionVectors", "Delta vector prefix") }
             path = "$prefix/"
         }

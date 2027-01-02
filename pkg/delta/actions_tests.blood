@@ -168,4 +168,30 @@ test "each refusal that is about a table feature names it" {
     let p = Protocol { reader: 3, writer: 7, reader_features: .Some(["future"]), writer_features: .Some(["future"]) }
     assert (try from_checkpoint(CLASSIC, action_rows(p, full_metadata(), false), "", [])) is .Err(.Unsupported { what: "Delta reader feature future", feature: .Some("future") })
     for kind in ["p", "x"] { assert (try vector_descriptor(kind, "a", .None, 8, 1)) is .Err(.Unsupported { feature: .Some("deletionVectors"), .. }) }
+    // A vector's prefix goes through the check of data file paths, which are about no feature themselves.
+    for prefix in ["..", "a:b"] {
+        let Result.Err(e) = try vector_descriptor("u", "${prefix}00000000000000000000", .None, 8, 1) else { assert false; return }
+        assert e is .Unsupported { feature: .Some("deletionVectors"), .. } && why_refused(e) == "unsupported: the file path $prefix, which isn't a plain relative one"
+    }
+    assert (try vector_descriptor("u", "%zz00000000000000000000", .None, 8, 1)) is .Err(.Corrupt { what: "a broken escape in the file path part %zz" })
+    assert refused_feature(["$PROTOCOL_JSON\n${contract_meta()}\n${contract_add("../a")}"]) == "none"
+    // The reader supports V2 checkpoints, but not every layout of their sidecars.
+    let doc: str = "{\"checkpointMetadata\":{\"version\":1}}\n$V2_PROTOCOL\n${full_meta()}\n{\"sidecar\":{\"path\":\"s3://other/a.parquet\",\"sizeInBytes\":1,\"modificationTime\":1}}\n"
+    assert (try from_checkpoint(UUID_JSON, [], doc, [])) is .Err(.Unsupported { what: "non-local sidecar name", feature: .None })
+}
+
+test "the size of a snapshot's metadata counts large values and long lists" {
+    let plain = published("${features_line("\"a\"")}\n${full_meta()}")?.metadata_bytes()
+    let large: str = "x".repeat(100_000)
+    for (from, to) in [("\"b\":\"2\"", "\"b\":\"$large\""), ("\"b\":", "\"$large\":"), ("All orders", large.clone()), ("\"orders\"", "\"$large\""),
+        ("\"schemaString\":\"{", "\"schemaString\":\"{\\\"note\\\":\\\"$large\\\",")] {
+        let more = published("${features_line("\"a\"")}\n${full_meta().replace(from, to)}")?.metadata_bytes()
+        assert more > plain + 99_000 && more < plain + 101_000
+    }
+    let names: str = std.text.join(["\"feature$i\"" for i in 0..1000], ",")
+    assert published("${features_line(names)}\n${full_meta()}")?.metadata_bytes() > plain + 8_000
+    let both = Protocol { reader: 3, writer: 7, reader_features: .Some(["v2Checkpoint"]), writer_features: .Some(["v2Checkpoint"]) }
+    let one = Protocol { reader: 1, writer: 7, writer_features: .Some(["v2Checkpoint"]) }
+    let sizes: Vec<u64> = [from_checkpoint(CLASSIC, action_rows(p, full_metadata(), false), "", [])?.metadata_bytes() for p in [both, one]]
+    assert sizes[0] > sizes[1]
 }

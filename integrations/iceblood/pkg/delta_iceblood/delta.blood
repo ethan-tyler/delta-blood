@@ -266,7 +266,7 @@ priv fn scan_snapshot(root: str, move snapshot: delta.Snapshot, trust_requested:
         bytes += 384 + root.len() + 1 + f.path.len() + 48 * f.partition.len()
         for d in f.partition { if d is .Text(s) { bytes += s.len() } }
     }
-    bytes += snapshot.pruning_bytes() + snapshot.metadata().schema.len()
+    bytes += snapshot.pruning_bytes() + snapshot.metadata_bytes()
     let version: str = "${snapshot.table_id()}:${snapshot.version()}"
     scan.OpenTable { table: move t, state: Delta { root: root.clone(), snapshot: move snapshot, counts_fit: counts_fit, trust_log_stats: trust_log_stats }, version: move version, bytes: bytes }
 }

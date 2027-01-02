@@ -5,7 +5,8 @@ pub enum Error {
     /// The log contradicts itself or the protocol.
     Corrupt { what: str }
     /// The table may be fine, but this reader can't answer for it. If that is about a table feature, `feature` is its
-    /// name in the protocol: one that isn't supported, or one that is missing or used in a way that isn't.
+    /// name in the protocol: one that isn't supported, or one that is missing or used in a way that isn't. A limit on how
+    /// a checkpoint or its sidecars are laid out is about no feature, as `v2Checkpoint` itself is supported.
     Unsupported { what: str, feature: Option<str> = .None }
     /// There is no log entry at all.
     NoTable
