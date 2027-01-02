@@ -108,7 +108,7 @@ priv const UUID_JSON: str = "00000000000000000001.checkpoint.80a083e8-7026-4e79-
 priv const CLASSIC: str = "00000000000000000001.checkpoint.parquet"
 
 priv fn coordinated_rows(features: Vec<str>, config: Vec<(str, Option<str>)>, v2: bool, swap: bool) -> Vec<Result<CheckpointRow, Error>> {
-    let p = CheckpointProtocol { reader: 1, writer: 7, writer_features: .Some(features.clone()) }
+    let p = Protocol { reader: 1, writer: 7, writer_features: .Some(features.clone()) }
     if v2 {
         p.reader = 3
         p.reader_features = .Some(["v2Checkpoint"])
@@ -117,7 +117,7 @@ priv fn coordinated_rows(features: Vec<str>, config: Vec<(str, Option<str>)>, v2
         p.writer_features = .Some(move writes)
     }
     let protocol = CheckpointRow { protocol: .Some(move p) }
-    let metadata = CheckpointRow { metadata: .Some(CheckpointMetadata {
+    let metadata = CheckpointRow { metadata: .Some(Metadata {
         id: "table", schema: CONTRACT_SCHEMA, partition_columns: ["city", "ok", "big", "day", "n"], provider: "parquet", configuration: config.clone(),
     }) }
     let rows: Vec<Result<CheckpointRow, Error>> = []
@@ -178,8 +178,8 @@ test "a coordinator is refused from a classic checkpoint of a table with reader 
         (.Some(["columnMapping"]), [mode.clone()], "nothing"),
     ]
     for (features, config, why) in cases {
-        let protocol = CheckpointRow { protocol: .Some(CheckpointProtocol { reader: 2, writer: if features is .None { 5 } else { 7 }, writer_features: features.clone() }) }
-        let metadata = CheckpointRow { metadata: .Some(CheckpointMetadata { id: "table", schema: schema.clone(), partition_columns: [], provider: "parquet", configuration: config.clone() }) }
+        let protocol = CheckpointRow { protocol: .Some(Protocol { reader: 2, writer: if features is .None { 5 } else { 7 }, writer_features: features.clone() }) }
+        let metadata = CheckpointRow { metadata: .Some(Metadata { id: "table", schema: schema.clone(), partition_columns: [], provider: "parquet", configuration: config.clone() }) }
         let orders: Vec<Vec<Result<CheckpointRow, Error>>> = [[.Ok(protocol.clone()), .Ok(metadata.clone())], [.Ok(metadata.clone()), .Ok(protocol.clone())]]
         for rows in orders {
             for whole in [false, true] { assert based_refusal(CLASSIC, rows, "", [], whole)? == why }

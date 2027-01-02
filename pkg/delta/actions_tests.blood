@@ -1,0 +1,197 @@
+/// The protocol and metadata that a snapshot exposes, and the features that refusals name.
+namespace delta
+
+priv const FULL_META: str = "{\"metaData\":{\"id\":\"table\",\"name\":\"orders\",\"description\":\"All orders\",\"format\":{\"provider\":\"Parquet\",\"options\":{}},\"schemaString\":\"SCHEMA\",\"partitionColumns\":[\"city\"],\"configuration\":{\"b\":\"2\",\"a\":\"\",\"none\":null},\"createdTime\":1700000000123}}"
+priv const V2_PROTOCOL: str = "{\"protocol\":{\"minReaderVersion\":3,\"minWriterVersion\":7,\"readerFeatures\":[\"v2Checkpoint\"],\"writerFeatures\":[\"appendOnly\",\"v2Checkpoint\"]}}"
+
+priv fn full_meta() -> str { FULL_META.replace("SCHEMA", CONTRACT_SCHEMA.replace("\"", "\\\"")) }
+
+priv fn full_metadata() -> Metadata {
+    Metadata {
+        id: "table", name: .Value("orders"), description: .Value("All orders"), provider: "Parquet", schema: CONTRACT_SCHEMA,
+        partition_columns: ["city"], configuration: [("b", .Some("2")), ("a", .Some("")), ("none", .None)], created_time: .Value(1700000000123),
+    }
+}
+
+priv fn v2_protocol() -> Protocol {
+    Protocol { reader: 3, writer: 7, reader_features: .Some(["v2Checkpoint"]), writer_features: .Some(["appendOnly", "v2Checkpoint"]) }
+}
+
+/// The snapshot of a checkpoint of version 1 and the commits `tail`. The checkpoint is `doc`, or `rows` without one.
+priv fn from_checkpoint(name: str, rows: Vec<Result<CheckpointRow, Error>>, doc: str, tail: Vec<str>) -> Snapshot fails { Error } {
+    let names: Vec<str> = [name.clone()]
+    for i in 0..tail.len() { names.push("0000000000000000000${i + 2}.json") }
+    let plan = plan_log(names, .None)?
+    let .Some(base) = plan.checkpoint() else { fail .NoTable }
+    let entries = plan.commits()
+    let state = if doc.len() > 0 { json_checkpoint(base, doc)? } else {
+        let fed = begin_checkpoint(base, 0)
+        fed.feed(rows)
+        move fed
+    }
+    let replay = CheckpointReplay.finish(move state, move plan)?
+    for i in 0..entries.len() { replay = Replay.apply(move replay, entries[i], tail[i])? }
+    Replay.finish(move replay)?
+}
+
+priv fn action_rows(protocol: Protocol, metadata: Metadata, v2: bool) -> Vec<Result<CheckpointRow, Error>> {
+    let rows: Vec<Result<CheckpointRow, Error>> = [.Ok(CheckpointRow { protocol: .Some(protocol.clone()) }), .Ok(CheckpointRow { metadata: .Some(metadata.clone()) })]
+    if v2 { rows.push(.Ok(CheckpointRow { checkpoint_version: .Some(1) })) }
+    rows
+}
+
+test "protocol and metadata are the same from commits, a classic checkpoint and both kinds of V2 checkpoint" {
+    let uuid_parquet: str = UUID_JSON.replace(".json", ".parquet")
+    let doc: str = "{\"checkpointMetadata\":{\"version\":1}}\n$V2_PROTOCOL\n${full_meta()}\n"
+    for snapshot in [
+        from_commits(["$V2_PROTOCOL\n${full_meta()}"], .None)?,
+        from_checkpoint(CLASSIC, action_rows(v2_protocol(), full_metadata(), false), "", [])?,
+        from_checkpoint(CLASSIC, action_rows(v2_protocol(), full_metadata(), true), "", [])?,
+        from_checkpoint(uuid_parquet, action_rows(v2_protocol(), full_metadata(), true), "", [])?,
+        from_checkpoint(UUID_JSON, [], doc, [])?,
+    ] {
+        assert snapshot.protocol() == v2_protocol()
+        assert snapshot.metadata() == full_metadata()
+        assert snapshot.table_id() == "table"
+    }
+}
+
+test "a later commit replaces the protocol and the metadata, each on its own" {
+    let next: str = full_meta().replace("orders", "sales").replace("\"b\":\"2\"", "\"b\":\"3\"").replace("\"description\":\"All sales\",", "")
+    let renamed = Metadata {
+        name: .Value("sales"), description: .Absent, configuration: [("b", .Some("3")), ("a", .Some("")), ("none", .None)], ..full_metadata()
+    }
+    let doc: str = "{\"checkpointMetadata\":{\"version\":1}}\n$V2_PROTOCOL\n${full_meta()}\n"
+    for kind in 0..3 {
+        let tails: Vec<Vec<str>> = [[next.clone()], [PROTOCOL_JSON.clone()], [next.clone(), "{\"commitInfo\":{}}", PROTOCOL_JSON.clone()]]
+        for i in 0..3 {
+            let snapshot = if kind == 0 {
+                let commits: Vec<str> = ["$V2_PROTOCOL\n${full_meta()}"]
+                commits.append_cloned(tails[i])
+                from_commits(commits, .None)?
+            } else if kind == 1 { from_checkpoint(CLASSIC, action_rows(v2_protocol(), full_metadata(), false), "", tails[i])? }
+            else { from_checkpoint(UUID_JSON, [], doc, tails[i])? }
+            assert if i == 1 { snapshot.metadata() == full_metadata() } else { snapshot.metadata() == renamed }
+            assert snapshot.protocol() == (if i == 0 { v2_protocol() } else { Protocol { reader: 1, writer: 2 } })
+        }
+    }
+}
+
+test "absent and empty feature lists stay apart in the snapshot" {
+    let meta: str = contract_meta()
+    for (line, want) in [
+        (PROTOCOL_JSON.clone(), Protocol { reader: 1, writer: 2 }),
+        ("{\"protocol\":{\"minReaderVersion\":1,\"minWriterVersion\":2,\"writerFeatures\":null}}", Protocol { reader: 1, writer: 2 }),
+        ("{\"protocol\":{\"minReaderVersion\":1,\"minWriterVersion\":7,\"writerFeatures\":[]}}", Protocol { reader: 1, writer: 7, writer_features: .Some([]) }),
+        ("{\"protocol\":{\"minReaderVersion\":3,\"minWriterVersion\":7,\"readerFeatures\":[],\"writerFeatures\":[]}}", Protocol { reader: 3, writer: 7, reader_features: .Some([]), writer_features: .Some([]) }),
+    ] {
+        assert from_commits(["$line\n$meta"], .None)?.protocol() == want
+        assert from_checkpoint(CLASSIC, action_rows(want, full_metadata(), false), "", [])?.protocol() == want
+    }
+    assert Protocol { reader: 1, writer: 7 } != Protocol { reader: 1, writer: 7, writer_features: .Some([]) }
+}
+
+test "an optional metadata field is absent only where the log was read and has none" {
+    // A checkpoint projection that doesn't ask for them.
+    let partial = Metadata { id: "table", provider: "parquet", schema: CONTRACT_SCHEMA, partition_columns: [], configuration: [] }
+    let m = from_checkpoint(CLASSIC, action_rows(Protocol { reader: 1, writer: 2 }, partial, false), "", ["{\"commitInfo\":{}}"])?.metadata()
+    assert m.name == .NotLoaded && m.description == .NotLoaded && m.created_time == .NotLoaded
+    // A later commit was read in full.
+    let m = from_checkpoint(CLASSIC, action_rows(Protocol { reader: 1, writer: 2 }, partial, false), "", [contract_meta()])?.metadata()
+    assert m.name == .Absent && m.description == .Absent && m.created_time == .Absent
+    let m = published("$PROTOCOL_JSON\n${full_meta().replace("\"orders\"", "null").replace("\"All orders\"", "\"\"").replace("1700000000123", "null")}")?.metadata()
+    assert m.name == .Absent && m.description == .Value("") && m.created_time == .Absent
+    // What isn't of the field's type never was a reason to refuse a table, and isn't absent.
+    let m = published("$PROTOCOL_JSON\n${full_meta().replace("\"orders\"", "5").replace("\"All orders\"", "{}").replace("1700000000123", "\"x\"")}")?.metadata()
+    assert m.name == .NotLoaded && m.description == .NotLoaded && m.created_time == .NotLoaded
+}
+
+test "configuration keeps every property, and values that aren't strings as their JSON text" {
+    let m = published("$PROTOCOL_JSON\n${config_line("\"t\":true,\"n\":1e3,\"\\u006f\":{\"a\": [1]},\"s\":\"\\\"q\\\"\"")}")?.metadata()
+    assert m.configuration == [("t", .Some("true")), ("n", .Some("1e3")), ("o", .Some("{\"a\": [1]}")), ("s", .Some("\"q\""))]
+}
+
+test "duplicate configuration keys are refused from commits and every checkpoint" {
+    let twice: str = config_line("\"k\":\"1\",\"\\u006b\":\"1\"")
+    assert first_refusal("$PROTOCOL_JSON\n$twice") == "corrupt: Delta line 2: duplicate object key"
+    assert based_refusal(UUID_JSON, [], "{\"checkpointMetadata\":{\"version\":1}}\n$V2_PROTOCOL\n$twice\n", [])? == "passed over: corrupt: duplicate object key"
+    let repeated = Metadata { configuration: [("k", .Some("1")), ("k", .None)], ..full_metadata() }
+    for v2 in [false, true] {
+        assert based_refusal(CLASSIC, action_rows(v2_protocol(), repeated, v2), "", [])? == "passed over: corrupt: duplicate key in checkpoint configuration"
+    }
+}
+
+/// The feature that the refusal of a table with these commits names.
+priv fn refused_feature(commits: Vec<str>) -> str {
+    let _ = from_commits(commits, .None) catch {
+        Error.Unsupported { feature, .. } => return feature ?? "none"
+        Error.Corrupt { .. } | Error.NoTable | Error.NoVersion { .. } => return "another error"
+    }
+    "no error"
+}
+
+priv fn typed_meta(typ: str) -> str { mode_meta("none", struct_of([plain_field("x", typ)])) }
+
+test "each refusal that is about a table feature names it" {
+    let (meta, mapped): (str, str) = (contract_meta(), mode_meta("name", struct_of([mapped_field("x", "long", "p", "1")])))
+    let changed: str = "{\"name\":\"x\",\"type\":\"long\",\"nullable\":true,\"metadata\":{\"delta.typeChanges\":[]}}"
+    let two: str = "${protocol_line(TWO_SEVEN, ",\"writerFeatures\":[\"columnMapping\",\"typeWidening\"]")}\n$mapped"
+    for (commit, want) in [
+        ("${three("\"future\"", "\"future\"")}\n$meta", "future"),
+        ("${three("", "\"deletionVectors\"")}\n$meta", "deletionVectors"),
+        (move two, "typeWidening"),
+        ("${features_line("\"catalogManaged\"")}\n$meta", "catalogManaged"),
+        ("${features_line("\"catalogOwned-preview\"")}\n$meta", "catalogOwned-preview"),
+        ("${features_line("\"$COORDINATED\"")}\n$meta", COORDINATED.clone()),
+        ("$PROTOCOL_JSON\n${typed_meta("timestamp_ntz")}", "timestampNtz"),
+        ("$PROTOCOL_JSON\n${mode_meta("none", struct_of([changed.clone()]))}", "typeWidening"),
+        ("$PROTOCOL_JSON\n${mode_meta("none", struct_of(["{\"name\":\"s\",\"nullable\":true,\"type\":${struct_of([changed.clone()])}}"]))}", "typeWidening"),
+        ("$PROTOCOL_JSON\n$mapped", "columnMapping"),
+        ("${protocol_line(TWO_FIVE)}\n${mapped.replace("\"name\"}", "\"id\"}")}", "columnMapping"),
+        ("${three("\"columnMapping\"", "\"columnMapping\"")}\n${mapped.replace("\"name\"}", "\"id\"}")}", "columnMapping"),
+        ("${three("", "")}\n$mapped", "columnMapping"),
+        ("${protocol_line(TWO_FIVE.replace("5", "4"))}\n$mapped", "columnMapping"),
+        ("${protocol_line(TWO_SEVEN, ",\"writerFeatures\":[]")}\n$mapped", "columnMapping"),
+        (named(struct_of([mapped_field("x", "long", "p", "1").replace("\"long\"", "{\"type\":\"struct\",\"fields\":[]}")])), "columnMapping"),
+        // About no feature: a version, a property, a type and the format of the data.
+        ("${protocol_line(TWO_FIVE)}\n$meta", "none"),
+        ("{\"protocol\":{\"minReaderVersion\":4,\"minWriterVersion\":7}}\n$meta", "none"),
+        ("$PROTOCOL_JSON\n${coordinated_meta()}", "none"),
+        ("$PROTOCOL_JSON\n${typed_meta("variant")}", "none"),
+        ("$PROTOCOL_JSON\n${meta.replace("parquet", "orc")}", "none"),
+        ("$PROTOCOL_JSON\n${meta.replace("\"n\"]", "\"n\",\"n\"]")}", "another error"),
+    ] { assert refused_feature([commit.clone()]) == want }
+    let plain: str = struct_of([plain_field("x", "long")])
+    assert refused_feature(["${protocol_line(TWO_FIVE)}\n$mapped", "$PROTOCOL_JSON\n${mode_meta("none", plain)}"]) == "columnMapping"
+    assert refused_feature(["$PROTOCOL_JSON\n${mode_meta("none", plain)}", "${protocol_line(TWO_FIVE)}\n${mode_meta("name", struct_of([mapped_field("y", "long", "x", "1")]))}"]) == "columnMapping"
+    // From a checkpoint as from a commit.
+    let p = Protocol { reader: 3, writer: 7, reader_features: .Some(["future"]), writer_features: .Some(["future"]) }
+    assert (try from_checkpoint(CLASSIC, action_rows(p, full_metadata(), false), "", [])) is .Err(.Unsupported { what: "Delta reader feature future", feature: .Some("future") })
+    for kind in ["p", "x"] { assert (try vector_descriptor(kind, "a", .None, 8, 1)) is .Err(.Unsupported { feature: .Some("deletionVectors"), .. }) }
+    // A vector's prefix goes through the check of data file paths, which are about no feature themselves.
+    for prefix in ["..", "a:b"] {
+        let Result.Err(e) = try vector_descriptor("u", "${prefix}00000000000000000000", .None, 8, 1) else { assert false; return }
+        assert e is .Unsupported { feature: .Some("deletionVectors"), .. } && why_refused(e) == "unsupported: the file path $prefix, which isn't a plain relative one"
+    }
+    assert (try vector_descriptor("u", "%zz00000000000000000000", .None, 8, 1)) is .Err(.Corrupt { what: "a broken escape in the file path part %zz" })
+    assert refused_feature(["$PROTOCOL_JSON\n${contract_meta()}\n${contract_add("../a")}"]) == "none"
+    // The reader supports V2 checkpoints, but not every layout of their sidecars.
+    let doc: str = "{\"checkpointMetadata\":{\"version\":1}}\n$V2_PROTOCOL\n${full_meta()}\n{\"sidecar\":{\"path\":\"s3://other/a.parquet\",\"sizeInBytes\":1,\"modificationTime\":1}}\n"
+    assert (try from_checkpoint(UUID_JSON, [], doc, [])) is .Err(.Unsupported { what: "non-local sidecar name", feature: .None })
+}
+
+test "the size of a snapshot's metadata counts large values and long lists" {
+    let plain = published("${features_line("\"a\"")}\n${full_meta()}")?.metadata_bytes()
+    let large: str = "x".repeat(100_000)
+    for (from, to) in [("\"b\":\"2\"", "\"b\":\"$large\""), ("\"b\":", "\"$large\":"), ("All orders", large.clone()), ("\"orders\"", "\"$large\""),
+        ("\"schemaString\":\"{", "\"schemaString\":\"{\\\"note\\\":\\\"$large\\\",")] {
+        let more = published("${features_line("\"a\"")}\n${full_meta().replace(from, to)}")?.metadata_bytes()
+        assert more > plain + 99_000 && more < plain + 101_000
+    }
+    let names: str = std.text.join(["\"feature$i\"" for i in 0..1000], ",")
+    assert published("${features_line(names)}\n${full_meta()}")?.metadata_bytes() > plain + 8_000
+    let both = Protocol { reader: 3, writer: 7, reader_features: .Some(["v2Checkpoint"]), writer_features: .Some(["v2Checkpoint"]) }
+    let one = Protocol { reader: 1, writer: 7, writer_features: .Some(["v2Checkpoint"]) }
+    let sizes: Vec<u64> = [from_checkpoint(CLASSIC, action_rows(p, full_metadata(), false), "", [])?.metadata_bytes() for p in [both, one]]
+    assert sizes[0] > sizes[1]
+}
