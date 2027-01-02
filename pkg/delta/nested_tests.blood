@@ -90,3 +90,9 @@ test "type and metadata errors keep their precedence at each level" {
     let ambiguous = outer.replace("\"x\"", "\"x.y\"")
     assert schema_refusal(ambiguous)? == "ambiguous nested Delta column x.y"
 }
+
+test "nested partition refusal retains its original type label" {
+    let array = "{\"type\":\"array\",\"containsNull\":true,\"elementType\":\"long\"}"
+    let doc = struct_of(["{\"name\":\"p\",\"type\":$array,\"nullable\":true}"])
+    assert (try published(unmapped(doc, "[\"p\"]"))) is .Err(.Unsupported { what: "the Delta partition column p of type FieldType.Nested" })
+}

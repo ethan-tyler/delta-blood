@@ -26,18 +26,21 @@ priv fn parse_fields(move it: std.json.Cursor, mapped: bool, depth: u64, mut cou
             fail Error.Unsupported { what: if nested { "ambiguous nested Delta column $name" } else { "ambiguous Delta column $name" } }
         }
         // Nested fields check metadata and nullability before decoding their type.
-        if nested { check_widening(f, name, true)? } else { count = 0 }
+        if nested { check_widening(f, name, true)? }
         let kind = f.field("type")?
-        let container = kind.kind()? != .Str
-        if mapped && container { fail refused(MAPPING, "nested mapped Delta column $name") }
-        let nullable = if nested || container { f.field("nullable")?.as_bool()? } else { false }
-        let typ = parse_type(kind, name, depth, mut count)?
+        let nullable = false
+        let typ = if !nested && kind.kind()? == .Str { scalar_type(kind.as_str()?, name)? } else {
+            if mapped { fail refused(MAPPING, "nested mapped Delta column $name") }
+            if !nested { count = 0 }
+            nullable = f.field("nullable")?.as_bool()?
+            parse_type(kind, name, depth, mut count)?
+        }
         if !nested {
             if fields.len() >= 65536 { fail Error.Unsupported { what: "over 65536 Delta fields" } }
             check_widening(f, name, false)?
         }
         let mapping: Option<Mapping> = if mapped { .Some(mapping_of(f, name)?) } else { .None }
-        if !nested && !container { nullable = f.field("nullable")?.as_bool()? }
+        if !nested { nullable = f.field("nullable")?.as_bool()? }
         fields.push(Field { name: move name, typ: move typ, nullable: nullable, mapping: move mapping })
     }
     if fields.len() == 0 { fail Error.Unsupported { what: if nested { "empty nested Delta struct" } else { "an empty Delta schema" } } }
