@@ -488,6 +488,7 @@ def run(binary):
                 except Exception:
                     logger.exception("FAIL %s", case)
                     failures.append(case)
+            # The coordinator stays registered in this session, so its case is the last one.
             for case in ("vacuum", "coordinated"):
                 table = Path(tmp).resolve() / case
                 try:
