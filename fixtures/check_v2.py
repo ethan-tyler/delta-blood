@@ -2,7 +2,7 @@
 import json
 import sys
 from pathlib import Path
-from shutil import copytree
+from shutil import copy, copytree
 from tempfile import TemporaryDirectory
 
 import pyarrow as pa
@@ -46,6 +46,17 @@ def run(binary, parent, suffix):
     sql = f"select sum(amount) as total from {source(table)}"
     query(binary,sql,[{"total":330}])
     query(binary,f"select sum(amount) as total from {source(table,1)}",[{"total":350}])
+    # A coordinator that only the checkpoint names is refused, though all commits are there and say nothing of it.
+    first = copy(ROOT / "orders" / "_delta_log" / f"{0:020}.json", log)
+    marked = dict(protocol, writerFeatures=["v2Checkpoint","coordinatedCommits-preview"])
+    config = {"delta.coordinatedCommits.commitCoordinator-preview":"in-memory"}
+    owned = dict(meta, configuration=config if suffix.endswith("json") else list(config.items()))
+    for actions in [[top[0],{"protocol":marked},*top[2:]], [*top[:2],{"metaData":owned},*top[3:]]]:
+        write(actions)
+        query(binary,sql,error="a commit coordinator")
+    write(top)
+    query(binary,sql,[{"total":330}])
+    Path(first).unlink()
     qualified = {"sidecar":dict(top[-1]["sidecar"],path=file.as_uri())}
     write(top[:-1]+[qualified])
     query(binary,sql,[{"total":330}])
