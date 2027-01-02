@@ -1,0 +1,59 @@
+/// The actions of a Delta log that make a snapshot, the same from a commit and from every kind of checkpoint.
+namespace delta
+
+@derive(Eq, Show)
+pub struct Protocol {
+    pub reader: i64,
+    pub writer: i64,
+    /// Missing lists and present empty lists have distinct protocol semantics.
+    pub reader_features: Option<Vec<str>> = .None,
+    pub writer_features: Option<Vec<str>> = .None,
+}
+
+/// A field that a table needn't have, and that what has read the log may not have asked for.
+@derive(Copy, Eq, Show)
+pub enum Loaded<T> {
+    /// It wasn't read, or isn't of its type. This doesn't say that the table has none.
+    NotLoaded
+    Absent
+    Value(T)
+}
+
+@derive(Eq, Show)
+pub struct Metadata {
+    pub id: str,
+    pub name: Loaded<str> = .NotLoaded,
+    pub description: Loaded<str> = .NotLoaded,
+    /// The data format.
+    pub provider: str,
+    pub format_options: Vec<(str, Option<str>)> = [],
+    /// The schema as its JSON text.
+    pub schema: str,
+    pub partition_columns: Vec<str>,
+    /// In the order of the log. A commit's value that is neither a string nor null is here as its JSON text.
+    pub configuration: Vec<(str, Option<str>)>,
+    /// Milliseconds since 1970-01-01 UTC.
+    pub created_time: Loaded<i64> = .NotLoaded,
+}
+
+pub struct Add {
+    pub path: str,
+    pub size: i64,
+    pub partition_values: Vec<(str, Option<str>)>,
+    /// Optional JSON statistics text from add.stats.
+    pub stats: Option<str> = .None,
+    pub vector: Option<Vector> = .None,
+}
+
+pub struct Remove {
+    pub path: str,
+    pub vector: Option<Vector> = .None,
+}
+
+priv const MODE_KEY: str = "delta.columnMapping.mode"
+
+/// The column mapping mode, or "none" without one.
+priv fn mapping_mode(m: Metadata) -> str {
+    for (key, value) in m.configuration { if key == MODE_KEY { return value.clone() ?? "" } }
+    "none"
+}

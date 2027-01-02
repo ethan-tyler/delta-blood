@@ -59,13 +59,14 @@ priv fn checkpoint_pairs(c: scan.Cell, name: str, counts_only: bool = false) -> 
     out
 }
 
-priv fn checkpoint_meta(c: scan.Cell) -> delta.CheckpointMetadata fails { delta.Error } {
+priv fn checkpoint_meta(c: scan.Cell) -> delta.Metadata fails { delta.Error } {
     let id: str = checkpoint_text(c.field(0), "metaData.id")?
     let schema: str = checkpoint_text(c.field(1), "schemaString")?
     let .List(cols) = c.field(2) else { fail .Corrupt { what: "missing checkpoint partitionColumns" } }
     let by: Vec<str> = [checkpoint_text(col, "partition column")? for col in cols]
     let opts: scan.Cell = c.field(4).field(1)
-    delta.CheckpointMetadata {
+    // The projection has no name, description or createdTime, so these stay not loaded.
+    delta.Metadata {
         id: move id, schema: move schema, partition_columns: move by,
         configuration: checkpoint_pairs(c.field(3), "configuration")?,
         provider: checkpoint_text(c.field(4).field(0), "format.provider")?,
@@ -73,10 +74,10 @@ priv fn checkpoint_meta(c: scan.Cell) -> delta.CheckpointMetadata fails { delta.
     }
 }
 
-priv fn checkpoint_protocol(c: scan.Cell) -> delta.CheckpointProtocol fails { delta.Error } {
+priv fn checkpoint_protocol(c: scan.Cell) -> delta.Protocol fails { delta.Error } {
     let .Some(reader) = c.field(0).int() else { fail .Corrupt { what: "missing checkpoint minReaderVersion" } }
     let .Some(writer) = c.field(2).int() else { fail .Corrupt { what: "missing checkpoint minWriterVersion" } }
-    delta.CheckpointProtocol {
+    delta.Protocol {
         reader: reader, writer: writer,
         reader_features: checkpoint_features(c.field(1), "reader feature")?,
         writer_features: checkpoint_features(c.field(3), "writer feature")?,
@@ -90,14 +91,20 @@ priv fn checkpoint_features(c: scan.Cell, label: str) -> Option<Vec<str>> fails 
     .Some(move out)
 }
 
-priv fn checkpoint_add(c: scan.Cell) -> delta.CheckpointAdd fails { delta.Error } {
+priv fn checkpoint_add(c: scan.Cell) -> delta.Add fails { delta.Error } {
+    let vector: Option<delta.Vector> = checkpoint_vector(c.field(3))?
     let path: str = checkpoint_text(c.field(0), "add.path")?
     let .Some(size) = c.field(1).int() else { fail .Corrupt { what: "missing checkpoint add.size" } }
     let partition: Vec<(str, Option<str>)> = checkpoint_pairs(c.field(2), "partitionValues")?
     let stats: Option<str> = if c.field(4) is .One(.Text(bytes)) {
         match (try std.text.from_utf8(bytes)) { .Ok(s) => .Some(move s), .Err(_) => .None }
     } else { .None }
-    delta.CheckpointAdd { path: move path, size: size, partition_values: move partition, stats: move stats }
+    delta.Add { path: move path, size: size, partition_values: move partition, stats: move stats, vector: move vector }
+}
+
+priv fn checkpoint_remove(c: scan.Cell) -> delta.Remove fails { delta.Error } {
+    let vector: Option<delta.Vector> = checkpoint_vector(c.field(1))?
+    delta.Remove { path: checkpoint_text(c.field(0), "remove.path")?, vector: move vector }
 }
 
 priv fn checkpoint_vector(c: scan.Cell) -> Option<delta.Vector> fails { delta.Error } {
@@ -129,11 +136,10 @@ priv fn checkpoint_row(r: Vec<scan.Cell>) -> delta.CheckpointRow fails { delta.E
         }
     }
     delta.CheckpointRow {
-        vector: if r[2].is_null() { checkpoint_vector(r[3].field(1))? } else { checkpoint_vector(r[2].field(3))? },
         protocol: if r[0].is_null() { .None } else { .Some(checkpoint_protocol(r[0])?) },
         metadata: if r[1].is_null() { .None } else { .Some(checkpoint_meta(r[1])?) },
         add: if r[2].is_null() { .None } else { .Some(checkpoint_add(r[2])?) },
-        remove: if r[3].is_null() { .None } else { .Some(checkpoint_text(r[3].field(0), "remove.path")?) },
+        remove: if r[3].is_null() { .None } else { .Some(checkpoint_remove(r[3])?) },
     }
 }
 
